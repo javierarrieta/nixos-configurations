@@ -43,6 +43,45 @@ in
     SOPS_AGE_KEY_FILE = "${userOptions.userHome}/.config/sops/age/keys.txt";
   };
 
+  # omlx's CLI shim (`omlx`, `omlx-cluster-python`) lives in ~/.omlx/bin, and the
+  # oMLX app puts it on PATH by editing shell rc files itself. That is incompatible
+  # with this repo: HM renders ~/.zshrc as a symlink into the store, and omlx's
+  # write replaced it with a plain file (measured 2026-11-28 21:41). A plain file
+  # where HM wants a link makes every later switch die in `checkLinkTargets` with
+  # "Existing file '~/.zshrc' would be clobbered", and because HM repoints the
+  # profile *before* activating, that abort is what leaves the running shell with a
+  # ~/.nix-profile/bin holding one entry -- the atuin/starship "Unknown command" on
+  # every prompt. `home-manager switch -b <suffix>` (what `hm-apply` passes) moves
+  # the file aside, but the conflict came back on every omlx CLI reinstall.
+  #
+  # Two pieces, both host-local because omlx only runs on the MacBooks.
+  #
+  # 1. The PATH entry, declared properly, for every shell HM renders a session env
+  #    for (zsh, fish, bash). Fish never got it from omlx at all -- the app's own
+  #    list of files to patch is .zshrc, .zprofile, .zshenv, .bashrc, .bash_profile
+  #    and .profile (read out of /Applications/oMLX.app/Contents/MacOS/oMLX with
+  #    `strings`), no fish config.
+  home.sessionPath = [ "${userOptions.userHome}/.omlx/bin" ];
+
+  # 2. omlx's own marker block, verbatim, so its "did I already do this?" check
+  #    finds the markers and leaves the symlink alone. The block is a no-op here --
+  #    the `case` guard sees ~/.omlx/bin already on PATH from (1) and skips -- it
+  #    exists only to be grepped. Reproduced byte-for-byte from the same binary
+  #    strings read, including the `oMLX:` prefix and the two-space indent.
+  #
+  #    mkBefore is load-bearing, not style: the shared initContent in
+  #    modules/home-manager/shell.nix ends with `exec fish -l`, so anything merged
+  #    after it is unreachable. `programs.zsh.initContent` is types.lines, which is
+  #    why ordering works on it at all rather than erroring as a duplicate str.
+  programs.zsh.initContent = lib.mkBefore ''
+    # oMLX: CLI shim path begin
+    case ":$PATH:" in
+      *":$HOME/.omlx/bin:"*) ;;
+      *) export PATH="$HOME/.omlx/bin:$PATH" ;;
+    esac
+    # oMLX: CLI shim path end
+  '';
+
   programs.fish.shellAliases = {
     "sshk" = "ssh-add -D && ssh-add -t 18h";
   };
