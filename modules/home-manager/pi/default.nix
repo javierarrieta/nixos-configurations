@@ -93,6 +93,62 @@ let
       "npm:@penumbral-labs/pi-copy-code@0.4.0"
       # superpowers v6.4.1
       "git:github.com/obra/superpowers@5bf4e78011075bcfc0dc295f0724994cd123ee71"
+      # Two review extensions that share a name and do different jobs (issue
+      # #192). pi-review adds `/review`: it forks the current conversation onto
+      # a branch and reviews that fork once, as a maintainer, with the user and
+      # assistant text of the branch as context; `/review-back` returns to the
+      # reviewed branch with the findings in the editor. pi-review-loop adds
+      # `/review-start` -- it keeps re-prompting the *same* agent until it
+      # reports nothing left to fix -- plus `/review-plan`, `/review-max`,
+      # `/review-status`, `/review-exit`, `/review-auto`, `/review-fresh`, the
+      # `review_loop` tool, and the `/double-check` and `/double-check-plan`
+      # prompt templates.
+      #
+      # Neither one interrupts anything unasked. pi-review-loop's `autoTrigger`
+      # defaults to false, so "implement the plan" does not start a loop on its
+      # own. That is a claim about the default, not about a keystroke being
+      # required: `review_loop` is model-callable, so the agent can start the
+      # loop or arm `autoTrigger` for the rest of a session. It cannot persist
+      # that -- nothing in the package writes settings.json, and `session_start`
+      # re-reads it and clears review mode -- so any arming dies with the session.
+      #
+      # pi-review is the only package here whose peer range excludes the pi these
+      # hosts run: it declares `@earendil-works/pi-coding-agent: ^0.80.7` where
+      # docs/packages.md asks for `"*"`. pi-subagents above is the array's other
+      # non-star peer (`@earendil-works/pi-ai: >=0.86.1`) and the running pi
+      # satisfies that one. The mismatch is cosmetic for a stronger reason than
+      # it looks: pi installs managed npm packages with `npm install
+      # --legacy-peer-deps` (dist/core/package-manager.js), so the peer range is
+      # never solved at all rather than merely tolerated, and the import resolves
+      # to the host's own pi. The typebox failure above is therefore unreachable
+      # from this pin, not merely avoided. Both were loaded under pi 1.5.2 on
+      # 2026-11-30 to check.
+      #
+      # Keep the two failure modes apart, because the quiet one is the install: an
+      # extension that fails to LOAD exits the run, so a clean startup proves it
+      # loaded, while a package that fails to INSTALL only warns and is skipped
+      # (docs/packages.md). `pi list` shows the declaration, not the install;
+      # `pi update --extensions` is what reconciles and reports a failed install.
+      #
+      # One cost that is not obvious from the word "review": `/review`'s own prompt
+      # tells the model to delegate broad changes to subagents -- reconnaissance,
+      # then scoped reviews, then validators, scaled to risk (pi-review
+      # src/index.ts). Those children are requests against the same halogen slots
+      # budgeted further down this file, so a `/review` over a wide diff spends more
+      # of them than a single reviewer pass implies.
+      #
+      # Their knobs stay at upstream defaults on purpose -- pi-review's
+      # thinkingLevel, read from ~/.pi/agent/pi-review.json and overridden per
+      # checkout by `.pi/pi-review.json`, and pi-review-loop's `reviewerLoop` block
+      # in settings.json. That file is merged rather than replaced, so a
+      # hand-written `reviewerLoop` there survives every switch; declare it here
+      # only if the machines should stop being allowed to differ.
+      #
+      # pi-review-loop also imports `@sinclair/typebox` as a value without
+      # declaring it and resolves it through pi's own loader alias -- a pi that
+      # drops that alias breaks this pin at load time.
+      "npm:pi-review@1.2.1"
+      "npm:pi-review-loop@0.4.4"
     ];
   };
 
