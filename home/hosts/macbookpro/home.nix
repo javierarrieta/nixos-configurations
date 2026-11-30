@@ -54,13 +54,14 @@ in
   # every prompt. `home-manager switch -b <suffix>` (what `hm-apply` passes) moves
   # the file aside, but the conflict came back on every omlx CLI reinstall.
   #
-  # Two pieces, both host-local because omlx only runs on the MacBooks.
+  # Three pieces, both host-local because omlx only runs on the MacBooks.
   #
   # 1. The PATH entry, declared properly, for every shell HM renders a session env
-  #    for (zsh, fish, bash). Fish never got it from omlx at all -- the app's own
-  #    list of files to patch is .zshrc, .zprofile, .zshenv, .bashrc, .bash_profile
-  #    and .profile (read out of /Applications/oMLX.app/Contents/MacOS/oMLX with
-  #    `strings`), no fish config.
+  #    for (zsh, fish -- programs.bash is never enabled on this host, so no
+  #    .bashrc is rendered and bash is not in that set). Fish never got it from
+  #    omlx at all -- the app's own list of files to patch is .zshrc, .zprofile,
+  #    .zshenv, .bashrc, .bash_profile and .profile (read out of
+  #    /Applications/oMLX.app/Contents/MacOS/oMLX with `strings`), no fish config.
   home.sessionPath = [ "${userOptions.userHome}/.omlx/bin" ];
 
   # 2. omlx's own marker block, verbatim, so its "did I already do this?" check
@@ -74,6 +75,23 @@ in
   #    after it is unreachable. `programs.zsh.initContent` is types.lines, which is
   #    why ordering works on it at all rather than erroring as a duplicate str.
   programs.zsh.initContent = lib.mkBefore ''
+    # oMLX: CLI shim path begin
+    case ":$PATH:" in
+      *":$HOME/.omlx/bin:"*) ;;
+      *) export PATH="$HOME/.omlx/bin:$PATH" ;;
+    esac
+    # oMLX: CLI shim path end
+  '';
+
+  # 3. The same marker block in .zshenv. omlx's patch list covers .zshenv as well,
+  #    and .zshenv is an HM symlink into the store in this config -- the same
+  #    clobbering the initContent block above silences for .zshrc would recur
+  #    there on the next omlx CLI reinstall. envExtra is appended to the .zshenv
+  #    text (after the session-vars source) and carries no ordering constraint
+  #    like initContent does -- .zshenv has no `exec fish` to cross. The case
+  #    guard makes it a no-op there too, since hm-session-vars.sh already put
+  #    ~/.omlx/bin on PATH.
+  programs.zsh.envExtra = ''
     # oMLX: CLI shim path begin
     case ":$PATH:" in
       *":$HOME/.omlx/bin:"*) ;;
