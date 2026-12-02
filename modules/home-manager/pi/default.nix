@@ -65,6 +65,20 @@ let
   # package, and they leave this flag alone.
   piEnable = piCfg.enable or true;
 
+  # The only remote models allowed in pi's model list. `opencode-go` serves both
+  # zero-data-retention and retaining endpoints, and the catalog pi ships lists
+  # the retaining ones alongside them (measured 2026-12-07 with `pi --list-models
+  # opencode`: claude-haiku-5-5, gpt-6-luna, gemini-4-argon, grok-4.7 and about
+  # twenty more), so "use opencode-go" is not by itself a retention policy. These
+  # four are the endpoints the operator treats as ZDR; anything else has to be
+  # added here deliberately, by the person who reads the provider's terms.
+  piZdrRemoteModels = [
+    "opencode-go/kimi-k3"
+    "opencode-go/kimi-k3.1-pro"
+    "opencode-go/glm-5.3"
+    "opencode-go/qwen4-max"
+  ];
+
   piSettings = {
     theme = "dark";
     defaultProvider = "llm01-halogen";
@@ -73,6 +87,33 @@ let
       enabled = true;
       reserveTokens = 65536;
     };
+    # Model whitelist: every self-hosted provider this flake declares, plus the
+    # ZDR remote models above. Everything else pi can reach leaves the /model
+    # list and the Ctrl+P cycle.
+    #
+    # The local half is derived, not copied: `builtins.attrNames piModels.providers`
+    # is exactly the providers declared below (plus a host's `pi.extraProviders`),
+    # so a new self-hosted endpoint joins the whitelist by being declared, and no
+    # pattern ever matches nothing -- an unmatched pattern is a startup warning,
+    # and `local-omlx/*` would be that warning on six of the seven hosts.
+    #
+    # This narrows, it does not enforce. `enabledModels` scopes startup selection
+    # and cycling; the /model picker can still be toggled to show everything
+    # (dist/modes/interactive/components/model-selector.js: `scope = "scoped" | "all"`).
+    # The enforcement is ./extensions/sops-routing-guard.ts, which gates on the
+    # provider of the model that is actually running, however it got selected.
+    #
+    # pi writes this key itself when a model is saved as default with Ctrl+S
+    # (core/agent-session.js appends the reference to enabledModels). settings.json
+    # is merged with the declared value winning, so every switch re-asserts the
+    # whitelist -- the same contract `packages` below has for `pi install`.
+    enabledModels =
+      map (name: "${name}/*") (builtins.attrNames piModels.providers)
+      ++ piZdrRemoteModels
+      # A host that needs one more remote model in the cycle adds it under
+      # `pi.extraEnabledModels` in its userOptions.nix, as a considered exception
+      # rather than by editing the whitelist here.
+      ++ (piCfg.extraEnabledModels or [ ]);
     # Pinned to the versions this machine had installed. pi auto-installs these
     # into ~/.pi/agent/{npm,git} on startup; the array is replaced wholesale on
     # every switch, so a runtime `pi install` does not survive a rebuild -- add
@@ -149,6 +190,22 @@ let
       # drops that alias breaks this pin at load time.
       "npm:pi-review@1.2.1"
       "npm:pi-review-loop@0.4.4"
+      # The outbound half of the same concern as ./extensions/sops-routing-guard.ts:
+      # that one stops secrets reaching a *model*, this one stops them reaching
+      # *git*. It intercepts `git commit` and `git push`, regex-scans the diff, and
+      # then asks the session's own model to review what the regex missed -- no
+      # extra API key, no extra provider, and nothing runs unless a commit or push
+      # is attempted.
+      #
+      # Worth knowing before bumping the pin: it imports its values from the old
+      # package name, `@mariozechner/pi-coding-agent`, and an extension that fails
+      # to load exits the run rather than warning. It works because pi still maps
+      # that name to its own entry (dist/core/extensions/loader.js:74 in 1.7.0).
+      # Its peerDependency on the same old name is never solved -- managed npm
+      # packages install with `--legacy-peer-deps`, see the pi-review note above --
+      # so the alias is the only thing that has to hold, and it is the one thing a
+      # future pi might drop.
+      "npm:pi-secret-guard@1.2.15"
     ];
   };
 
@@ -635,7 +692,15 @@ let
   # Named for where summaries go, not for the model that produces them: the model
   # ids live in the extension's SUMMARIZERS list, and a file named after one of
   # them goes stale the first time the catalog changes. It already has once.
-  piExtensionNames = [ "compaction-openrouter.ts" ];
+  #
+  # sops-routing-guard.ts gates read/bash on the *provider* of the running model,
+  # so secrets read under a self-hosted endpoint cannot ride into a remote
+  # provider's context on a /model switch. It needs to know which providers are
+  # self-hosted; that answer is generated below rather than hardcoded in the .ts.
+  piExtensionNames = [
+    "compaction-openrouter.ts"
+    "sops-routing-guard.ts"
+  ];
 
   # Extensions another tool owns: it installs them and it updates them in place,
   # so this repo names them without linking them. Deliberately *not* added to
@@ -658,7 +723,37 @@ let
   # holds an index.ts/index.js -- a `subagent` directory holding one JSON file is
   # inert to the loader -- so this buys a truthful sibling entry rather than an
   # exemption for something pi might execute.
-  piExtensionDirNames = lib.optionals (piSubagentsPackage != null) [ "subagent" ];
+  #
+  # `sops-routing-guard` holds the provider classification the guard extension
+  # reads, so it is named here for the same reason `subagent` is.
+  piExtensionDirNames = lib.optionals (piSubagentsPackage != null) [ "subagent" ] ++ [
+    "sops-routing-guard"
+  ];
+
+  # Provider classification for ./extensions/sops-routing-guard.ts. Derived from
+  # the same attrset as `enabledModels` above, for the same reason: the extension
+  # must not carry a second copy of "which providers are mine" that a switch
+  # cannot keep honest. A host that runs a self-hosted endpoint pi knows about
+  # natively (a llama.cpp router, say) adds it under `pi.secretGuardLocalProviders`.
+  #
+  # Written into extensions/sops-routing-guard/config.json -- a subdirectory, not
+  # a bare file next to the extension -- because that is the shape the loader
+  # ignores (see the note above) and the shape `subagent/config.json` already uses.
+  # The extension resolves it from the agent directory, not from its own file's
+  # location: it is a symlink into the store, so a path relative to the extension
+  # would point inside the store and find nothing.
+  piSecretGuardConfig = {
+    localProviders = builtins.attrNames piModels.providers ++ (piCfg.secretGuardLocalProviders or [ ]);
+  };
+
+  piSecretGuardFiles = {
+    ".pi/agent/extensions/sops-routing-guard/config.json" = {
+      source = jsonFormat.generate "pi-sops-routing-guard.json" piSecretGuardConfig;
+      # Same reason as the extension links: a hand-made file here would otherwise
+      # make the whole generation refuse to switch.
+      force = true;
+    };
+  };
 
   piExtensionFiles = builtins.listToAttrs (
     map (
@@ -693,7 +788,7 @@ in
   # Vendored skills -- see `piVendoredSkills` above. They route to pi, so
   # they go when pi does; Home Manager unlinks the ones it managed.
   home.file = lib.mkIf piEnable (
-    piSkillFiles // piExtensionFiles // piEgm.agentFiles // piSubagentConfigFiles
+    piSkillFiles // piExtensionFiles // piEgm.agentFiles // piSubagentConfigFiles // piSecretGuardFiles
   );
 
   home.activation = lib.mkIf piEnable {
