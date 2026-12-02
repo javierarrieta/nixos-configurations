@@ -1,0 +1,325 @@
+// Behavioural tests for modules/home-manager/pi/extensions/sops-routing-guard.ts.
+//
+// Why this exists: the guard's dangerous failures are all silent. A taint that is
+// cleared on resume still lets the operator work -- until one /model switch ships
+// an SSH key to a remote provider. A config read that falls back to a remembered
+// provider list looks like "the guard is on" while it is granting secret reads to
+// providers that host no longer declares. None of that shows up at build time, and
+// `nix flake check` does not load the .ts at all, so this file is the only thing
+// that exercises it.
+//
+// Run it with scripts/pi-secret-guard-tests.sh (that wrapper finds bun and the pi
+// module). It touches no real state: the agent directory is a temp dir holding a
+// synthetic models.json, and every model, provider and path is synthetic too.
+//
+// Design doc: docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
+
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const PI_MODULE = process.env.PI_MODULE ?? "@earendil-works/pi-coding-agent";
+const GUARD = process.env.GUARD_PATH;
+if (!GUARD) throw new Error("GUARD_PATH must point at sops-routing-guard.ts");
+
+const { isToolCallEventType, discoverAndLoadExtensions } = await import(PI_MODULE);
+const guard = (await import(GUARD)).default;
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+
+function check(name, ok, detail) {
+	if (ok) {
+		pass++;
+		console.log(`  ok    ${name}`);
+	} else {
+		fail++;
+		failures.push(name + (detail ? ` -- ${detail}` : ""));
+		console.log(`  FAIL  ${name}${detail ? ` -- ${detail}` : ""}`);
+	}
+}
+
+/**
+ * A temp agent dir whose models.json declares `providers`. Passing `null` writes
+ * no file at all, which is the missing-configuration case.
+ */
+function agentDirWith(providers) {
+	const dir = mkdtempSync(join(tmpdir(), "guard-test-"));
+	if (providers !== null) {
+		writeFileSync(
+			join(dir, "models.json"),
+			JSON.stringify({ providers: Object.fromEntries(providers.map((p) => [p, {}])) }),
+		);
+	}
+	return dir;
+}
+
+/**
+ * A harness around one loaded copy of the extension: drives the handlers the way
+ * pi does and records what the extension asked for.
+ */
+function harness(agentDir, initialModel) {
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	const handlers = {};
+	let model = initialModel;
+	const notes = [];
+	let status = undefined;
+	const ctx = {
+		cwd: "/home/operator/project",
+		get model() {
+			return model;
+		},
+		sessionManager: { buildContextEntries: () => harness.entries ?? [] },
+		ui: {
+			notify: (message, level) => notes.push({ level, message }),
+			setStatus: (_key, value) => {
+				status = value;
+			},
+		},
+	};
+	const setModelCalls = [];
+	const pi = {
+		on: (name, fn) => {
+			handlers[name] = fn;
+		},
+		// pi's contract: returns false when the provider has no auth, and the
+		// nested model_select fires before this resolves.
+		setModel: async (next) => {
+			setModelCalls.push(next);
+			if (harness.setModelFails) return false;
+			const previous = model;
+			model = next;
+			await handlers.model_select({ model: next, previousModel: previous, source: "set" }, ctx);
+			return true;
+		},
+	};
+	guard(pi);
+	const api = {
+		ctx,
+		notes,
+		status: () => status,
+		model: () => model,
+		setModelCalls,
+		start: (reason, entries) => {
+			harness.entries = entries;
+			return handlers.session_start({ reason }, ctx);
+		},
+		call: async (toolName, input) => {
+			const event = { toolName, toolCallId: "t", input };
+			if (!isToolCallEventType(toolName, event)) throw new Error(`harness: ${toolName} is not a tool_call event`);
+			const result = await handlers.tool_call(event, ctx);
+			return result?.block === true ? result : undefined;
+		},
+		select: (next, previous) => {
+			// pi fires model_select after the switch has already happened, so the
+			// harness moves the model first and lets the handler revert it.
+			model = next;
+			return handlers.model_select({ model: next, previousModel: previous, source: "cycle" }, ctx);
+		},
+	};
+	return api;
+}
+
+const LOCAL = { provider: "local-selfhosted", id: "model-a" };
+const REMOTE = { provider: "remote-hosted", id: "model-b" };
+
+// A transcript as pi records it: assistant messages whose content carries toolCall
+// blocks with `name` and `arguments`.
+const transcriptWithSecret = [
+	{ message: { role: "user", content: "read the key" } },
+	{
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "~/.ssh/id_ed25519" } }],
+		},
+	},
+];
+const transcriptClean = [
+	{ message: { role: "user", content: "why is CI red" } },
+	{
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "git status" } }],
+		},
+	},
+];
+
+console.log("\nconfiguration source");
+{
+	const dir = agentDirWith(["local-selfhosted"]);
+	const h = harness(dir, LOCAL);
+	await h.start("startup");
+	check("provider set comes from models.json", (await h.call("read", { path: "~/.ssh/id_ed25519" })) === undefined);
+
+	const h2 = harness(agentDirWith(null), LOCAL);
+	await h2.start("startup");
+	const blocked = await h2.call("read", { path: "~/.ssh/id_ed25519" });
+	check("missing models.json treats every provider as remote", blocked !== undefined);
+	check(
+		"missing models.json is reported, not silent",
+		h2.notes.some((n) => n.level === "error" && /could not read providers/.test(n.message)),
+	);
+
+	const h3 = harness(agentDirWith([]), LOCAL);
+	await h3.start("startup");
+	check("empty provider set blocks rather than trusting a fallback list", (await h3.call("read", { path: "~/.ssh/id_ed25519" })) !== undefined);
+	rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\nlocal provider: allow and taint");
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	check("read of an SSH key is allowed", (await h.call("read", { path: "~/.ssh/id_ed25519" })) === undefined);
+	check("session is now tainted", h.status() === "secrets in context");
+	check("taint is announced once", h.notes.filter((n) => /now holds secret material/.test(n.message)).length === 1);
+	await h.call("bash", { command: "sops -d secrets.yaml" });
+	check("sops decrypt allowed under a local provider", h.notes.length > 0);
+}
+
+console.log("\ntainted session switching to remote");
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	await h.select(REMOTE, LOCAL);
+	check("switch reverted back to the local model", h.model().provider === "local-selfhosted");
+	check("revert fired exactly once", h.setModelCalls.length === 1, `calls=${h.setModelCalls.length}`);
+	check("refusal explained to the operator", h.notes.some((n) => n.level === "error" && /Refusing to hand that/.test(n.message)));
+}
+
+console.log("\nrevert target when model_select has no previous model");
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	// pi documents previousModel as undefined on the first selection; a resumed or
+	// forked session has none either. The guard must fall back to the model that was
+	// running when the taint happened.
+	await h.select(REMOTE, undefined);
+	check("falls back to the model captured at taint time", h.model().provider === "local-selfhosted");
+	check("fallback revert fired once", h.setModelCalls.length === 1);
+}
+
+console.log("\nrevert that does not happen");
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	harness.setModelFails = true;
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	await h.select(REMOTE);
+	check(
+		"a false return from setModel is reported (pi does not throw)",
+		h.notes.some((n) => n.level === "error" && /did not happen/.test(n.message)),
+	);
+	check("and the session really is still on the remote model", h.model().provider === "remote-hosted");
+	harness.setModelFails = false;
+}
+
+console.log("\nremote provider blocks");
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("startup");
+	const cases = [
+		["read", { path: "~/.ssh/id_ed25519" }],
+		["read", { path: "~/.config/sops/age/keys.txt" }],
+		["read", { path: "~/.pi/agent/auth.json" }],
+		["read", { path: "secrets.dec.yaml" }],
+		["read", { path: "/run/secrets/host/network_env" }],
+		["bash", { command: "sops -d secrets.yaml" }],
+		["bash", { command: "cat ~/.ssh/id_ed25519" }],
+		["bash", { command: "printenv" }],
+		["bash", { command: "gh auth token" }],
+		["bash", { command: "cat $HOME/.ssh/id_ed25519" }],
+		["bash", { command: "cat --env-file=.env" }],
+		["bash", { command: "sops -e secrets.dec.yaml > out" }],
+	];
+	for (const [tool, input] of cases) {
+		check(`blocks ${tool} ${JSON.stringify(input)}`, (await h.call(tool, input)) !== undefined);
+	}
+	check(
+		"block reason names a provider that is local here",
+		(await h.call("read", { path: "~/.ssh/id_ed25519" })).reason.includes("local-selfhosted"),
+	);
+}
+
+console.log("\nordinary work still runs");
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("startup");
+	const cases = [
+		["bash", { command: "git status" }],
+		["bash", { command: "nix flake check" }],
+		["bash", { command: "cat --env-file=flags.txt" }],
+		["bash", { command: "sops updatekeys secrets.yaml -y" }],
+		["bash", { command: "sops -e notes.yaml > out.enc" }],
+		["read", { path: "modules/home-manager/pi/default.nix" }],
+		["read", { path: "src/key-handler.ts" }],
+	];
+	for (const [tool, input] of cases) {
+		check(`allows ${tool} ${JSON.stringify(input)}`, (await h.call(tool, input)) === undefined);
+	}
+}
+
+console.log("\nsession lifecycle");
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	check("tainted after a secret read", h.status() === "secrets in context");
+	await h.start("new");
+	check("a new session starts clean", h.status() === undefined);
+	check("and a remote switch is allowed from it", ((await h.select(REMOTE), h.model().provider) === "remote-hosted"));
+}
+{
+	// The leak the lifecycle is about: reload/resume/fork carry the previous
+	// conversation into fresh module state.
+	for (const reason of ["reload", "resume", "fork"]) {
+		const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+		await h.start("startup");
+		await h.call("read", { path: "~/.ssh/id_ed25519" });
+		await h.start(reason, transcriptWithSecret);
+		check(`${reason} re-derives taint from the transcript`, h.status() === "secrets in context");
+		await h.select(REMOTE, LOCAL);
+		check(`${reason} then refuses the remote switch`, h.model().provider === "local-selfhosted");
+	}
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("resume", transcriptClean);
+	check("a clean transcript does not come back tainted", h.status() === undefined);
+	const prose = [{ message: { role: "user", content: "we should rename secrets.dec.yaml to something else" } }];
+	const h2 = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h2.start("resume", prose);
+	check("prose that merely names a secret file does not taint", h2.status() === undefined);
+}
+{
+	// Resume straight onto a remote model: nothing has been sent yet, but the next
+	// message would ship the secret, so the operator has to be told.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("resume", transcriptWithSecret);
+	check(
+		"resuming tainted onto a remote model warns",
+		h.notes.some((n) => n.level === "error" && /still holds them/.test(n.message)),
+	);
+	check("and the status line says so", h.status() === "secrets in context + REMOTE model");
+}
+
+console.log("\nextension loads in pi's own loader");
+{
+	const dir = agentDirWith(["local-selfhosted"]);
+	const extDir = join(dir, "extensions");
+	mkdirSync(extDir, { recursive: true });
+	writeFileSync(join(extDir, "noop-throw.ts"), "throw new Error('deliberate load failure');\n");
+	const loaded = await discoverAndLoadExtensions([], process.cwd(), dir);
+	check(
+		"the loader reports a broken extension (the check is sensitive)",
+		loaded.errors.length > 0,
+		JSON.stringify(loaded.errors.map((e) => e.error)),
+	);
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
+if (fail > 0) {
+	console.log(failures.map((f) => `  - ${f}`).join("\n"));
+	process.exit(1);
+}
