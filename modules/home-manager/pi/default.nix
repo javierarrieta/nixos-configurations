@@ -67,11 +67,14 @@ let
 
   # The only remote models allowed in pi's model list. `opencode-go` serves both
   # zero-data-retention and retaining endpoints, and the catalog pi ships lists
-  # the retaining ones alongside them (measured 2026-12-07 with `pi --list-models
+  # the retaining ones alongside them (measured 2026-12-02 with `pi --list-models
   # opencode`: claude-haiku-5-5, gpt-6-luna, gemini-4-argon, grok-4.7 and about
   # twenty more), so "use opencode-go" is not by itself a retention policy. These
   # four are the endpoints the operator treats as ZDR; anything else has to be
   # added here deliberately, by the person who reads the provider's terms.
+  #
+  # Design doc, including what this narrowing does not enforce:
+  # docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
   piZdrRemoteModels = [
     "opencode-go/kimi-k3"
     "opencode-go/kimi-k3.1-pro"

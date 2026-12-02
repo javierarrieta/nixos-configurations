@@ -5,6 +5,8 @@
  * modules/home-manager/pi/default.nix (`piExtensionNames`). Edit the repo copy;
  * the linked file cannot be edited.
  *
+ * Design doc: docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
+ *
  * WHY
  *
  * pi sends the whole conversation to whichever model is selected. A session that
