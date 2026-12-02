@@ -103,8 +103,12 @@ let
     # This narrows, it does not enforce. `enabledModels` scopes startup selection
     # and cycling; the /model picker can still be toggled to show everything
     # (dist/modes/interactive/components/model-selector.js: `scope = "scoped" | "all"`).
-    # The enforcement is ./extensions/sops-routing-guard.ts, which gates on the
-    # provider of the model that is actually running, however it got selected.
+    # Nothing checks a remote model id against piZdrRemoteModels -- not this list
+    # and not ./extensions/sops-routing-guard.ts, which gates on the *provider* of
+    # the running model and only ever refuses a switch out of a tainted session. So
+    # the ZDR list is a scope, not a boundary: toggling the picker reaches every
+    # retaining endpoint, and an untainted session may use them. Recorded as such
+    # in the design doc's goal section.
     #
     # pi writes this key itself when a model is saved as default with Ctrl+S
     # (core/agent-session.js appends the reference to enabledModels). settings.json
@@ -698,8 +702,9 @@ let
   #
   # sops-routing-guard.ts gates read/bash on the *provider* of the running model,
   # so secrets read under a self-hosted endpoint cannot ride into a remote
-  # provider's context on a /model switch. It needs to know which providers are
-  # self-hosted; that answer is generated below rather than hardcoded in the .ts.
+  # provider's context on a /model switch. It learns which providers are local by
+  # reading models.json -- the same generated file pi reads -- so there is exactly
+  # one list of providers in the system, not two that a switch must keep in step.
   piExtensionNames = [
     "compaction-openrouter.ts"
     "sops-routing-guard.ts"
@@ -727,36 +732,10 @@ let
   # inert to the loader -- so this buys a truthful sibling entry rather than an
   # exemption for something pi might execute.
   #
-  # `sops-routing-guard` holds the provider classification the guard extension
-  # reads, so it is named here for the same reason `subagent` is.
-  piExtensionDirNames = lib.optionals (piSubagentsPackage != null) [ "subagent" ] ++ [
-    "sops-routing-guard"
-  ];
-
-  # Provider classification for ./extensions/sops-routing-guard.ts. Derived from
-  # the same attrset as `enabledModels` above, for the same reason: the extension
-  # must not carry a second copy of "which providers are mine" that a switch
-  # cannot keep honest. A host that runs a self-hosted endpoint pi knows about
-  # natively (a llama.cpp router, say) adds it under `pi.secretGuardLocalProviders`.
-  #
-  # Written into extensions/sops-routing-guard/config.json -- a subdirectory, not
-  # a bare file next to the extension -- because that is the shape the loader
-  # ignores (see the note above) and the shape `subagent/config.json` already uses.
-  # The extension resolves it from the agent directory, not from its own file's
-  # location: it is a symlink into the store, so a path relative to the extension
-  # would point inside the store and find nothing.
-  piSecretGuardConfig = {
-    localProviders = builtins.attrNames piModels.providers ++ (piCfg.secretGuardLocalProviders or [ ]);
-  };
-
-  piSecretGuardFiles = {
-    ".pi/agent/extensions/sops-routing-guard/config.json" = {
-      source = jsonFormat.generate "pi-sops-routing-guard.json" piSecretGuardConfig;
-      # Same reason as the extension links: a hand-made file here would otherwise
-      # make the whole generation refuse to switch.
-      force = true;
-    };
-  };
+  # `subagent` is the only extra directory: sops-routing-guard.ts no longer ships a
+  # config file of its own -- it reads the provider set from models.json, which the
+  # activation already installs (see the guard extension's header).
+  piExtensionDirNames = lib.optionals (piSubagentsPackage != null) [ "subagent" ];
 
   piExtensionFiles = builtins.listToAttrs (
     map (
@@ -791,7 +770,7 @@ in
   # Vendored skills -- see `piVendoredSkills` above. They route to pi, so
   # they go when pi does; Home Manager unlinks the ones it managed.
   home.file = lib.mkIf piEnable (
-    piSkillFiles // piExtensionFiles // piEgm.agentFiles // piSubagentConfigFiles // piSecretGuardFiles
+    piSkillFiles // piExtensionFiles // piEgm.agentFiles // piSubagentConfigFiles
   );
 
   home.activation = lib.mkIf piEnable {

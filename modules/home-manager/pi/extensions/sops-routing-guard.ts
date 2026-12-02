@@ -2,8 +2,8 @@
  * Provider-aware secret routing: keep decrypted secrets out of remote model context.
  *
  * Managed by home-manager -- linked read-only into ~/.pi/agent/extensions/ by
- * modules/home-manager/pi/default.nix (`piExtensionNames`). Edit the repo copy;
- * the linked file cannot be edited.
+ * modules/home-manager/pi/extensions/../default.nix (`piExtensionNames`). Edit the
+ * repo copy; the linked file cannot be edited.
  *
  * Design doc: docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
  *
@@ -13,8 +13,8 @@
  * read a SOPS secret, an SSH key or `printenv` while driving a local model keeps
  * that text in its context, and switching to a remote model with /model ships all
  * of it to that provider on the next request. Nothing in pi tracks this:
- * `docs/security.md` warns about extensions and project trust, not about the
- * model switch itself, and `model_select` is documented as a notification.
+ * `model_select` is documented as a notification, and pi's own `docs/security.md`
+ * says plainly that watching the transcript does not create a security boundary.
  *
  * So the gate is the model's provider:
  *
@@ -24,29 +24,39 @@
  *
  * WHAT COUNTS AS LOCAL
  *
- * `localProviders` is read from `<agentDir>/extensions/sops-routing-guard/config.json`,
- * which the flake generates from the providers it declares in models.json -- the
- * self-hosted endpoints (halogen on llm01, omlx on the laptop). Nothing is
- * hardcoded here except a fallback for when that file is missing, so a new
- * self-hosted provider becomes local by being declared, not by an edit here.
- * A provider that is neither listed nor known is treated as remote: the gate
- * fails closed, including when `ctx.model` is undefined.
+ * `localProviders` is `Object.keys(providers)` of `<agentDir>/models.json` -- the
+ * same file home-manager already generates from the providers this flake declares,
+ * read at the path pi itself reads it from. There is no second list anywhere: a new
+ * self-hosted provider becomes local by being declared, and nothing in this file
+ * names a host.
+ *
+ * If that file is missing or unreadable the set is EMPTY, which makes every
+ * provider remote and blocks every secret read, with one visible notify. A guard
+ * that cannot see its configuration trusts nothing.
+ *
+ * The predicate is really "declared in this flake", not "self-hosted": anything
+ * added to `piModels.providers` (or to the models.json hook) becomes local, and a
+ * hosted endpoint declared there would be trusted with secret reads. That is the
+ * intended trust boundary, not an oversight -- but it is why the list is derived
+ * and printed rather than curated here.
  *
  * LIMITS, STATED RATHER THAN LEFT IMPLIED
  *
- * - `read` and `bash` only. `grep`/`find`/`ls` can still name a secret path under
- *   a remote model; they cannot put its contents in the context, which is what
- *   leaks.
+ * - `read` and `bash` only. pi's `grep` is a ripgrep wrapper that returns matching
+ *   line *content*, so a remote model can still pull secret bytes through it
+ *   (`grep -e BEGIN ~/.ssh/id_ed25519`). Gating its path argument is the obvious
+ *   next change and is deliberately not made here; `find` and `ls` are name-only
+ *   and are genuinely not a content path.
  * - `write` and `edit` are not gated. This guards the inbound direction (what a
  *   model is shown). The outbound direction (a secret reaching git) is
  *   pi-secret-guard's job, and it is declared alongside this file.
- * - `session_start` clears the taint, so a resumed session does not remember a
- *   secret read before it was saved. Start a new session after secret work
- *   rather than resuming out of it.
  * - A secret reached through expansion (`echo $TOKEN`, `$(...)`) is invisible
- *   here: the guard sees the command text, not what the shell expands it to.
- *   `printenv` and `export -p` are blocked because they are the expansion that
- *   an agent reaches for most often.
+ *   here: the guard sees command text, not what the shell expands it to.
+ *   `printenv` and `export -p` are blocked because they are a common way to dump
+ *   the environment; the class is not covered.
+ * - The gate matches text. `python -c 'open(...)'`, `base64 -d`, `openssl enc -d`
+ *   and any secret store not enumerated here slip through. This is a heuristic
+ *   against an unguarded default, not an adversary-resistant control.
  */
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -55,9 +65,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const STATUS_KEY = "secret-guard";
-
-/** Used only when the generated config is absent, so the guard still fails closed. */
-const FALLBACK_LOCAL_PROVIDERS = ["llm01-halogen", "llm01-halogen-public", "local-omlx"];
 
 /**
  * Same rule as pi's own `getAgentDir()`: `PI_CODING_AGENT_DIR` (set by
@@ -70,26 +77,32 @@ function agentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
-function readLocalProviders(): string[] {
+/**
+ * The provider set, read from the models.json home-manager already installs.
+ * Returns an empty set when the file is absent or unreadable: every provider is
+ * then remote, which blocks secret reads instead of trusting a remembered list.
+ * The second element reports whether the read succeeded, so the failure is visible
+ * rather than silent.
+ */
+function readLocalProviders(): { providers: string[]; readable: boolean } {
 	try {
-		const raw = readFileSync(join(agentDir(), "extensions", "sops-routing-guard", "config.json"), "utf8");
-		const parsed = JSON.parse(raw) as { localProviders?: unknown };
-		if (Array.isArray(parsed.localProviders)) {
-			const list = parsed.localProviders.filter((name): name is string => typeof name === "string" && name.length > 0);
-			if (list.length > 0) return list;
-		}
+		const raw = readFileSync(join(agentDir(), "models.json"), "utf8");
+		const parsed = JSON.parse(raw) as { providers?: unknown };
+		const providers = (parsed.providers ?? {}) as Record<string, unknown>;
+		const list = Object.keys(providers).filter((name) => typeof name === "string" && name.length > 0);
+		return { providers: list, readable: true };
 	} catch {
-		// Missing or unreadable config falls through to the fallback on purpose:
-		// a guard that disables itself because one file is absent is worse than a
-		// guard that keeps a stale, conservative list.
+		return { providers: [], readable: false };
 	}
-	return FALLBACK_LOCAL_PROVIDERS;
 }
 
 /**
- * Paths whose *contents* are secret material. The left boundary is a
- * non-alphanumeric class rather than `^|/` so a bash token like
- * `--env-file=.env` matches without pre-splitting the argument.
+ * Paths whose *contents* are secret material. Most patterns carry a left boundary
+ * of `(^|[^A-Za-z0-9])` rather than `^|/` so a bash token like `--env-file=.env`
+ * matches without pre-splitting the argument; the exceptions are the extension
+ * suffixes (`*.pem`, `*.key`, ...), `age-key` and `sops-nix/secrets`, which match
+ * anywhere in the string. Matching is component-based, not home-anchored: a
+ * project-local `.ssh/` directory is matched too.
  */
 const SECRET_PATH_PATTERNS: Array<{ re: RegExp; why: string }> = [
 	{ re: /(^|[^A-Za-z0-9])\.ssh([/.]|$)/, why: "SSH directory" },
@@ -115,7 +128,10 @@ const SECRET_PATH_PATTERNS: Array<{ re: RegExp; why: string }> = [
 
 /**
  * Commands that put secrets into a tool result without naming a path this guard
- * would recognise. Each is matched against the raw command text.
+ * would recognise. Each is matched against the raw command text. The `sops` rule
+ * matches any flag containing a `d`, not specifically a decrypt flag, so
+ * `sops -e f --output-dir out` is blocked as a false positive; that direction is
+ * the cheap one.
  */
 const SECRET_COMMAND_PATTERNS: Array<{ re: RegExp; why: string }> = [
 	{ re: /\bsops\b[^|;&\n]*\s-{1,2}[a-z]*d[a-z]*\b/i, why: "sops decryption" },
@@ -132,15 +148,38 @@ const SECRET_COMMAND_PATTERNS: Array<{ re: RegExp; why: string }> = [
 ];
 
 let localProviders: Set<string> | undefined;
+let configReadable = true;
 let sessionTaintedWithSecrets = false;
+/** The local model in use when the session was tainted -- the revert target when
+ *  `model_select` has no `previousModel` (documented as undefined on first
+ *  selection, and absent after a resume or fork). */
+let taintedFromModel: { provider: string; id: string } | undefined;
 let revertingModel = false;
 
-function ensureConfig(): void {
-	localProviders ??= new Set(readLocalProviders());
+function ensureConfig(ctx?: ExtensionContext): void {
+	if (localProviders === undefined) {
+		const read = readLocalProviders();
+		localProviders = new Set(read.providers);
+		configReadable = read.readable;
+	}
+	if (!configReadable && ctx) {
+		configReadable = true; // warn once, not on every tool call
+		ctx.ui.notify(
+			"secret-guard: could not read providers from models.json, so every provider is treated as remote. " +
+				"Secret reads are blocked until it is readable again.",
+			"error",
+		);
+	}
 }
 
 function isLocalProvider(provider: string | undefined): boolean {
-	return provider !== undefined && (localProviders ?? new Set(readLocalProviders())).has(provider);
+	return provider !== undefined && (localProviders ?? new Set(readLocalProviders().providers)).has(provider);
+}
+
+/** What to suggest when a read is blocked: a provider that is actually local here. */
+function localHint(): string {
+	const names = localProviders ? [...localProviders] : [];
+	return names.length > 0 ? names.join(" or ") : "a local model";
 }
 
 function expandPath(candidate: string, cwd: string): string {
@@ -163,15 +202,59 @@ function secretCommandReason(command: string, cwd: string): string | undefined {
 	for (const { re, why } of SECRET_COMMAND_PATTERNS) {
 		if (re.test(command)) return why;
 	}
-	// Split on shell syntax, then test each word as a path. `$HOME/.ssh/id_ed25519`
-	// arrives as `HOME`, `.ssh`, `id_ed25519` -- the expansion is gone, but the
-	// path components still name the secret, which is enough to block it.
+	// Split on shell syntax, then test each token as a path. The split class does
+	// NOT break on `/`, so `$HOME/.ssh/id_ed25519` arrives as the single token
+	// `HOME/.ssh/id_ed25519` (the `$` is a separator, the slashes are not). The
+	// expansion is gone, but the token still contains `.ssh/` and ends in
+	// `id_ed25519`, so the anchored patterns hit without any component splitting.
 	for (const token of command.split(/[\s;|&()<>`"'$\t\n]+/)) {
 		if (!token) continue;
 		const reason = secretPathReason(token, cwd);
 		if (reason) return reason;
 	}
 	return undefined;
+}
+
+/**
+ * Re-derive taint from the transcript after a reload, resume or fork.
+ *
+ * `session_start` fires for all three with the previous conversation intact, and
+ * pi does not replay tool calls into extension state, so a module-level flag would
+ * come back false while the context still holds the secret. Replaying the recorded
+ * tool-call inputs through the same matcher is the difference between a disclosed
+ * limitation and a leak path.
+ *
+ * Only tool-call inputs are replayed, not message prose: a session that merely
+ * *discusses* `secrets.dec.yaml` must not come back tainted. If pi's entry shape
+ * ever stops matching this walk, the result is "not derived", which is today's
+ * behaviour rather than a crash.
+ */
+function taintFromTranscript(ctx: ExtensionContext): boolean {
+	type ContentItem = { type?: string; name?: string; arguments?: Record<string, unknown> };
+	type Entry = { message?: { role?: string; content?: unknown } };
+	let entries: unknown;
+	try {
+		entries = ctx.sessionManager.buildContextEntries();
+	} catch {
+		return false;
+	}
+	if (!Array.isArray(entries)) return false;
+	for (const entry of entries as Entry[]) {
+		const content = entry?.message?.content;
+		if (!Array.isArray(content)) continue;
+		for (const item of content as ContentItem[]) {
+			if (item?.type !== "toolCall" || !item.arguments) continue;
+			const args = item.arguments as Record<string, unknown>;
+			const reason =
+				item.name === "bash"
+					? secretCommandReason(String(args.command ?? ""), ctx.cwd)
+					: item.name === "read"
+						? secretPathReason(String(args.path ?? ""), ctx.cwd)
+						: undefined;
+			if (reason) return true;
+		}
+	}
+	return false;
 }
 
 function updateStatus(ctx: ExtensionContext): void {
@@ -184,16 +267,31 @@ function updateStatus(ctx: ExtensionContext): void {
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.on("session_start", async (_event, ctx) => {
-		localProviders = new Set(readLocalProviders());
-		// A new session has a new context, so the taint does not carry over. This is
-		// also why a *resumed* session starts clean -- see the limits in the header.
-		sessionTaintedWithSecrets = false;
+	pi.on("session_start", async (event, ctx) => {
+		localProviders = undefined;
+		ensureConfig(ctx);
+		const reason = (event as { reason?: string }).reason;
+		if (reason === "reload" || reason === "resume" || reason === "fork") {
+			// Same conversation, fresh module state: derive, do not assume clean.
+			sessionTaintedWithSecrets = taintFromTranscript(ctx);
+			taintedFromModel = undefined;
+			if (sessionTaintedWithSecrets && !isLocalProvider(ctx.model?.provider)) {
+				ctx.ui.notify(
+					`secret-guard: this ${reason}ed session read secrets earlier and its context still holds them, ` +
+						`but ${ctx.model?.provider ?? "the current provider"} is remote. Do not send another message ` +
+						`on this model; switch to a local model or start /new.`,
+					"error",
+				);
+			}
+		} else {
+			sessionTaintedWithSecrets = false;
+			taintedFromModel = undefined;
+		}
 		updateStatus(ctx);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
-		ensureConfig();
+		ensureConfig(ctx);
 
 		let reason: string | undefined;
 		if (isToolCallEventType("read", event)) {
@@ -209,6 +307,7 @@ export default function (pi: ExtensionAPI) {
 		if (isLocalProvider(provider)) {
 			if (!sessionTaintedWithSecrets) {
 				sessionTaintedWithSecrets = true;
+				taintedFromModel = ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined;
 				ctx.ui.notify(
 					`secret-guard: ${provider} is local, so ${reason} was allowed. This session now holds secret material: switching to a remote model will be refused until you start /new.`,
 					"warning",
@@ -222,36 +321,51 @@ export default function (pi: ExtensionAPI) {
 			block: true,
 			reason:
 				`secret-guard: ${provider ?? "unknown provider"} is remote and ${reason} would put secret material in its context. ` +
-				`Read it under a local model (llm01-halogen) instead, or ask the operator to provide the value.`,
+				`Read it under ${localHint()} instead, or ask the operator to provide the value.`,
 		};
 	});
 
 	pi.on("model_select", async (event, ctx) => {
-		ensureConfig();
+		ensureConfig(ctx);
 		const next = event.model;
 		if (!sessionTaintedWithSecrets || revertingModel || isLocalProvider(next?.provider)) {
 			updateStatus(ctx);
 			return undefined;
 		}
 
-		const previous = event.previousModel;
+		// `previousModel` is documented as undefined on the first selection, and a
+		// resumed or forked session has no previous model in this process either.
+		// Falling back to the model that was running when the taint happened keeps
+		// the revert working in exactly the case the event cannot describe.
+		const target = event.previousModel ?? taintedFromModel;
 		ctx.ui.notify(
 			`secret-guard: this session read secrets while a local model was selected, so its context holds secret material. ` +
 				`Refusing to hand that to ${next?.provider}/${next?.id}.` +
-				(previous ? ` Reverting to ${previous.provider}/${previous.id}.` : "") +
+				(target ? ` Reverting to ${target.provider}/${target.id}.` : " No revert target is known -- switch back manually.") +
 				` Start /new for a clean session before using a remote model.`,
 			"error",
 		);
-		if (previous) {
+		if (target) {
 			revertingModel = true;
+			let reverted = false;
 			try {
 				// The revert emits model_select again; the guard above makes that
 				// nested call fall through instead of recursing.
-				await pi.setModel(previous);
+				// pi reports a failed revert by RETURNING false -- it does not throw,
+				// so the boolean is the only way to learn the switch did not happen.
+				reverted = (await pi.setModel(target)) !== false;
 			} catch {
-				// Nothing to do but tell the operator, which the notify above did.
+				reverted = false;
 			} finally {
 				revertingModel = false;
+			}
+			if (!reverted) {
+				ctx.ui.notify(
+					`secret-guard: the revert to ${target.provider}/${target.id} did not happen (no auth for that provider). ` +
+						`The secret material is still in this context: do not send another message on ` +
+						`${next?.provider}/${next?.id}. Switch back by hand, or start /new.`,
+					"error",
+				);
 			}
 		}
 		updateStatus(ctx);

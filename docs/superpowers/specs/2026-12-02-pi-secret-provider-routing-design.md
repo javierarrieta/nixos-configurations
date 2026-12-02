@@ -1,231 +1,385 @@
 # Provider-Aware Secret Routing for pi
 
 **Date:** 2026-12-02
-**Status:** Implemented in PR #199 (commit `e89deb5`), documented after the fact at the
-operator's request. The design decisions below are the ones actually taken; where the
-implementation revealed a limit that the design had not stated, the limit is recorded in
-§8 rather than smoothed over.
-**Touches:** `modules/home-manager/pi/default.nix`,
-`modules/home-manager/pi/extensions/sops-routing-guard.ts`
+**Status:** Implemented in PR #199. Revised the same day after a Goldfish review
+(`../evidence/2026-12-02-pi-secret-provider-routing-review.md`) found five statements in
+the first version that were simply false, and three ways the gate failed open. §12
+records what changed, what was rejected, and why.
 
 ## 1. Problem
 
-pi sends the entire conversation to whichever model is selected. Tool results are part of
-that conversation, so any secret an agent read — a decrypted SOPS file, `~/.ssh/id_ed25519`,
-the output of `printenv` — is in the context of every later request.
+pi sends the entire conversation to whichever model is selected. Tool results are part
+of that conversation, so any secret an agent read — a decrypted SOPS file,
+`~/.ssh/id_ed25519`, the output of `printenv` — is in the context of every later
+request.
 
-Nothing in pi tracks that. `docs/security.md` warns about extensions and project trust, not
-about the model switch, and `model_select` is documented as a notification. So the ordinary
-workflow of "do the infra work on the local model, then switch to a bigger remote model to
-think" silently ships whatever the local session learned to the remote provider.
+Nothing in pi treats the model switch as a data-boundary event. `model_select` is a
+notification, and pi's own `docs/security.md` is explicit that watching the transcript
+does not create a security boundary: safety comes from limiting what the process can
+reach. This design works inside that limitation rather than pretending to escape it.
 
-The remote provider in use is `opencode-go`, whose catalog makes this worse than a single
-policy decision would suggest. It serves zero-data-retention and retaining endpoints
-side by side: measured 2026-12-02 with `pi --list-models opencode`, the same list that
-contains `kimi-k3` and `glm-5.3` also contains `claude-haiku-5-5`, `gpt-6-luna`,
-`gemini-4-argon` and `grok-4.7`. "Use opencode-go" is therefore not a retention policy.
+The remote provider in use is `opencode-go`, whose catalog makes a single policy
+decision insufficient. Measured 2026-12-02 with `pi --list-models opencode`: the same
+list that contains `kimi-k3` and `glm-5.3` also contains `claude-haiku-5-5`,
+`gpt-6-luna`, `gemini-4-argon` and `grok-4.7`. One provider name covers both retention
+classes, so choosing a provider cannot express the policy.
 
-Two separate things were missing:
+Two things were missing:
 
 1. no statement of which remote models are acceptable at all, and
-2. no gate that stops a session's secret material from crossing from a self-hosted provider
-   to a remote one.
+2. no gate that stops a session's secret material from crossing from a self-hosted
+   provider to a remote one.
 
-## 2. Goal
+The first is delivered as a scope (§4 decision 4). The second is what the extension
+enforces.
 
-- Remote models are limited to the endpoints the operator treats as zero-data-retention.
-- A secret read under a self-hosted provider cannot reach a remote provider's context in
-  the same session; the switch is refused and the operator is told what to do.
-- Both properties hold on every host that runs pi, from one declaration, and survive a
-  switch — nothing that makes them work may live in `~/.pi/agent` as hand-made state.
+## 2. Goals
 
-**Non-goals.**
+- **G1 — declared scope.** The remote models offered by pi are limited to the endpoints
+  the operator treats as zero-data-retention. This is a narrowing of the picker and the
+  cycling list, not a boundary; §4 decision 4 states exactly what enforces it (nothing).
+- **G2 — no crossing.** A secret read under a self-hosted provider cannot reach a
+  remote provider's context in the same session. The switch is refused and reverted,
+  and the operator is told what to do.
 
-- This is not a defence against a malicious extension or a compromised pi. Extensions run
-  in-process with the agent's own permissions; `docs/security.md` is explicit that project
-  trust is the boundary there.
-- No secret is managed here. `OPENCODE_API_KEY` and `~/.pi/agent/auth.json` stay outside
-  Nix and SOPS, exactly as `modules/home-manager/pi/default.nix` already declares in its
-  "Deliberately NOT declared" block.
-- Outbound leakage to *git* is a different problem with a different mechanism
-  (`pi-secret-guard`), included in the same change but not designed here.
+**Constraints.** Both properties hold on every host that runs pi, from one declaration,
+and survive a Nix switch. Nothing that makes them work may live in `~/.pi/agent` as
+state Nix did not generate.
 
-## 3. Design decisions
+## 2a. Non-goals
+
+- **Not a security boundary against a hostile model or a malicious extension.**
+  Extensions run in-process with the agent's own OS permissions; pi's `docs/security.md`
+  says so directly, and names container or VM isolation as the strongest practical
+  option. §8 weighs that alternative.
+- **No secret is managed here.** `OPENCODE_API_KEY` and `~/.pi/agent/auth.json` stay
+  outside Nix and SOPS, as `modules/home-manager/pi/default.nix` already declares.
+- **Outbound leakage to git is a different mechanism.** `pi-secret-guard` is installed
+  in the same change (§6.3) but is not designed here.
+
+## 3. Terms this document depends on
+
+**provider.** A named entry in the `providers` map of `~/.pi/agent/models.json`. A model
+reference is `provider/model`, and an `enabledModels` entry is either `provider/*` (every
+model of that provider) or a full `provider/model`. Example: provider `llm01-halogen`,
+model `halogen-flash`, giving the `enabledModels` entry `llm01-halogen/*`.
+
+**`piModels`.** An attrset built inside `modules/home-manager/pi/default.nix` (a `let`,
+not a public option) whose `providers` key holds every provider this flake declares. A
+host adds to it through `pi.extraProviders` in its own `userOptions.nix`. It is rendered
+to `~/.pi/agent/models.json` by the activation. Because it is not an option, it cannot be
+read back with `nix eval`; the observable is the `pi-models.json` store path named in the
+generation's `activate` script, and §10 measures through that.
+
+**ZDR.** Zero-data-retention: the provider keeps no copy of the prompt and cannot be
+compelled to produce one. Which `opencode-go` models qualify is the operator's
+assertion, not something measured from the provider (§12).
+
+**pruner.** The activation step in `modules/home-manager/pi/default.nix` that removes
+files from `~/.pi/agent/extensions/` whose names are not in `piExtensionNames` or
+`piExtensionDirNames`. A file missing from those lists is deleted on the next Nix switch,
+which is why both lists are updated with the extension.
+
+**drift.** Two copies of one fact disagreeing after one of them is edited. Avoiding it is
+the reason the provider list is read rather than copied.
+
+**Nix switch** means `home-manager switch` / `nixos-rebuild switch`. **Model switch**
+means `/model`, `Ctrl+P`, or `pi.setModel()`. The document never uses "switch" alone.
+
+References: pi 1.7.0 as shipped by nixos-unstable (`piPkg` in `flake.nix`); pi's
+`docs/extensions.md`, `docs/security.md`, `docs/models.md`.
+
+## 4. Design decisions
 
 | # | Decision | Choice | Why not the alternative |
 |---|---|---|---|
-| 1 | What is the gate keyed on | **the provider of the running model** | Keying on the *model id* means a list per model that rots on every catalog refresh. Keying on "is the baseUrl private" misclassifies `llm01-halogen-public`, which is a self-hosted endpoint reached over the public internet. |
-| 2 | Where local providers are defined | **generated from `builtins.attrNames piModels.providers`** | A second hardcoded list in the `.ts` is a second source of truth a switch cannot keep honest, and it silently rots the day a host adds a provider. |
-| 3 | Remote-model restriction | **`settings.enabledModels`, derived the same way** | Overriding the `opencode-go` provider in `models.json` to hide the non-ZDR half would mean redeclaring `baseUrl`/`api`/auth for a built-in provider pi already configures correctly. |
-| 4 | Enforcement vs. narrowing | **both, and say which is which** | `enabledModels` alone is not enforcement: the `/model` picker can be toggled to `all` (`model-selector.js`, `scope = "scoped" \| "all"`). The extension is the gate; the whitelist only removes the path of least resistance. |
+| 1 | What the gate is keyed on | **the provider of the running model** | Keying on the model id means a list that rots on every catalog refresh. Keying on "is the baseUrl private" misclassifies `llm01-halogen-public`, a self-hosted endpoint reached over the public internet. |
+| 2 | Where the local list comes from | **`Object.keys(providers)` of the `models.json` home-manager already installs** | A generated `config.json` of our own (the first version) was a second artifact carrying a list the first artifact already contained, plus a directory entry, plus a fallback list to keep honest. Reading the file pi itself reads leaves one list in the system. |
+| 3 | Remote-model scope | **`settings.enabledModels`, derived the same way** | Overriding the `opencode-go` provider in `models.json` to hide the non-ZDR half would mean redeclaring `baseUrl`, `api` and auth for a built-in provider pi already configures correctly. |
+| 4 | What actually enforces G1 | **nothing, and this is stated rather than glossed** | `enabledModels` scopes startup selection and the `Ctrl+P` cycle; the `/model` picker can be toggled to `all` (`dist/modes/interactive/components/model-selector.js`, `scope = "scoped" \| "all"`), and pi appends to the list when a model is saved with `Ctrl+S`. The extension enforces G2 only — it never inspects a remote model id. Promoting the ZDR list into an enforced allowlist was considered and left to the operator, because a stale list would lock out the operator's own chosen models with no recourse. |
 | 5 | Unknown provider | **treated as remote (fail closed)** | The failure mode of the opposite choice is a silent leak on the day someone adds a provider. |
-| 6 | Tainted → remote switch | **notify + revert via `pi.setModel(event.previousModel)`** | `model_select` is notification-only; there is no `{ block: true }` to return. Reverting is the closest thing to a refusal pi offers. |
-| 7 | Taint lifetime | **cleared on `session_start`** | A new session has a new context, so the flag should die with the old one. The cost — a *resumed* session also starts clean — is stated in §8. |
-| 8 | Which tools are gated | **`read` and `bash`** | Those are the two that put file contents into context. `grep`/`find`/`ls` can name a path but do not return its contents. |
-| 9 | Generated config location | **`extensions/sops-routing-guard/config.json`** | pi's loader treats `extensions/*` as an extension only when it is `.ts`/`.js` or a directory holding `index.ts`/`index.js` (`dist/core/extensions/loader.js`); a bare `.json` sibling is inert but reads like an extension. This is also the shape `extensions/subagent/config.json` already uses. |
-| 10 | How the extension finds its config | **`$PI_CODING_AGENT_DIR` else `~/.pi/agent`** | It cannot resolve a path relative to itself: the extension is a symlink into the store, so `import.meta.url` points inside the store and finds nothing next to it. |
+| 6 | Tainted → model switch | **notify + revert**, target = `event.previousModel` else the model captured at taint time | `model_select` is notification-only; there is no `{ block: true }` to return. Reverting is the closest thing to a refusal pi offers. `previousModel` is documented as undefined on the first selection, and a resumed or forked session has none either, so a captured fallback is what makes the revert work in those cases. |
+| 7 | Taint lifetime | **cleared on `startup` and `new`; re-derived on `reload`, `resume` and `fork`** | `session_start` fires for all five reasons and the last three carry the previous conversation. Clearing unconditionally — the first version's behaviour — let `/fork` or a resume produce an untainted session holding the secret. Re-derivation replays the transcript's recorded tool calls through the same matcher. |
+| 8 | Which tools are gated | **`read` and `bash`** | Those are the two that put file contents into context through a path or command the guard can read. pi's `grep` also returns content (§9 bullet 1) and is not gated; that is an accepted hole with a named fix, not an oversight. |
+| 9 | Configuration file | **none** | Decision 2 removed the need. The extension reads one file that already exists. |
+| 10 | How the extension finds it | **`$PI_CODING_AGENT_DIR` else `~/.pi/agent`** | It cannot resolve a path relative to itself: the extension is a symlink into the store, so `import.meta.url` points inside the store and finds nothing beside it. Same rule pi's own `getAgentDir()` uses. |
 
-## 4. Architecture
+## 5. Architecture
 
 ```
                     tool_call(read | bash)
                              |
                     matches a secret pattern?
-                     no -> allow            (ordinary work is untouched)
-                    yes |
+                  yes                       no -> allow
+                    |                    (ordinary work untouched)
              provider in localProviders?
-              yes |                    | no (remote, or unknown)
-     sessionTaintedWithSecrets = true   BLOCK { reason }
-     notify once, status "secrets in context"
+              yes                    |            no (remote or unknown)
+                |                             |
+   taint the session              BLOCK { reason }
+   remember the model
+                |
+   model_switch ->  tainted and target remote?
+                      notify + revert to previousModel or the remembered model
+                      (revert's own model_switch falls through the re-entrancy guard)
+                      revert returned false -> second notify: do not send another message
 
-  model_select ->  tainted && target is remote ?
-                     notify "start /new"  +  pi.setModel(previousModel)
-                     (re-entrancy guard: the revert's own model_select falls through)
-
-  session_start -> sessionTaintedWithSecrets = false, config re-read
+   session_start(startup|new)   -> taint cleared
+   session_start(reload|resume|fork) -> taint re-derived from the transcript
 ```
 
-The provider classification is produced at eval time and travels with the generation:
+The provider classification has one source and one reader:
 
 ```
-piModels.providers  --attrNames-->  piSecretGuardConfig.localProviders
-        |                                    |
-        |                                    +--> ~/.pi/agent/extensions/sops-routing-guard/config.json
+piModels.providers  --rendered-->  ~/.pi/agent/models.json  --read at session_start-->  guard
         |
         +--attrNames--> "${p}/*" --> settings.enabledModels  ++ piZdrRemoteModels
 ```
 
-One declaration, two consumers, neither of which can drift from the other.
+If `models.json` cannot be read, the set is empty: every provider is remote, every
+secret read is blocked, and one error notify says so. A guard that cannot see its
+configuration trusts nothing.
 
-## 5. Components
+## 6. Components
 
-### 5.1 `extensions/sops-routing-guard.ts`
+### 6.1 `modules/home-manager/pi/extensions/sops-routing-guard.ts`
 
-Module state: `localProviders` (lazily read), `sessionTaintedWithSecrets`, `revertingModel`.
+Module state: the provider set, the taint flag, the model captured at taint time, and a
+re-entrancy flag for the revert.
 
-Two pattern tables, both data rather than logic:
+Two regex tables drive the gate; they are normative in the source and not reproduced
+here, because a second copy of a pattern list is a drift generator rather than
+documentation. The classes they cover:
 
-- `SECRET_PATH_PATTERNS` — age keys (`age-key`, `keys.txt`), `~/.ssh`, `~/.gnupg`,
-  `~/.config/sops`, cloud SDK credential dirs, `.netrc`/`.npmrc`/`.pypirc`/
-  `.git-credentials`, `.pi/agent/auth.json`, `/run/secrets*`, `/run/agenix*`,
-  `**/sops-nix/secrets/**`, `.env*` and `.envrc`, `*.pem`/`*.key`/`*.p12`/`*.pfx`/
-  `*.jks`, `id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`, and `secrets.dec.yaml` (the
-  plaintext scratch file this repo's own SOPS workflow creates).
-  The left boundary is `(^|[^A-Za-z0-9])` rather than `^|/` so a bash token like
-  `--env-file=.env` matches without pre-splitting the argument.
-- `SECRET_COMMAND_PATTERNS` — `sops` with a decrypt flag, `age -d`, `gpg --decrypt`,
-  `printenv`, bare `env`, `export -p`, `security find-generic-password`/`dump-keychain`
-  (the MacBooks read their pi key from the login keychain, so this is a live path),
-  `gh auth token`, `coder external-auth access-token`, `kubectl get secret`,
-  `vault read`/`kv get`.
+- **paths** — SSH and GnuPG directories, cloud SDK credential directories, `sops`'s age
+  key, credential dotfiles, pi's own `auth.json`, the `/run/secrets` and `/run/agenix`
+  mounts, dotenv files, private-key file extensions, age key files, and
+  `secrets.dec.yaml` (the plaintext scratch file this repo's own SOPS workflow creates).
+  Matching is component-based rather than home-anchored, so a project-local `.ssh/` is
+  matched too.
+- **commands** — `sops`/`age`/`gpg` decryption, environment dumps (`printenv`, bare
+  `env`, `export -p`), the macOS keychain, `gh auth token`, Coder external auth,
+  `kubectl get secret`, and `vault read`.
 
-For `bash`, the command is matched against the command table, then split on shell syntax
-and each word tested against the path table. `$HOME/.ssh/id_ed25519` arrives as `HOME`,
-`.ssh`, `id_ed25519` — the expansion is gone, but the components still name the secret,
-which is enough to block it.
+For `bash` the command is matched against the command table, then split on shell syntax
+and each token tested as a path. The split class does not break on `/`, so
+`$HOME/.ssh/id_ed25519` arrives as the single token `HOME/.ssh/id_ed25519` — the `$` is
+a separator, the slashes are not. The token still contains `.ssh/` and ends in
+`id_ed25519`, so the anchored patterns hit without any component splitting.
 
-### 5.2 `modules/home-manager/pi/default.nix`
+Both tables overmatch in the cheap direction and undermatch in the expensive one; §9
+names the consequences rather than claiming the tables are a classifier.
+
+### 6.2 `modules/home-manager/pi/default.nix`
 
 - `piZdrRemoteModels` — the four `opencode-go` ids the operator treats as ZDR:
   `kimi-k3`, `kimi-k3.1-pro`, `glm-5.3`, `qwen4-max`. Adding a fifth is a deliberate act
-  by whoever reads the provider's terms, which is the point of it being a named list.
+  by whoever reads the provider's terms.
 - `settings.enabledModels` — derived local patterns + the ZDR list + `pi.extraEnabledModels`.
-- `piSecretGuardConfig` / `piSecretGuardFiles` — the generated `config.json`, plus
-  `pi.secretGuardLocalProviders` as the per-host escape hatch for a self-hosted endpoint
-  pi knows about natively (a llama.cpp router, say).
-- `piExtensionNames += "sops-routing-guard.ts"`, `piExtensionDirNames += "sops-routing-guard"`
-  so the startup pruner reports neither as drift.
+- `piExtensionNames += "sops-routing-guard.ts"` so the pruner does not delete it.
 - `packages += "npm:pi-secret-guard@1.2.15"`.
 
-## 6. Failure handling
+The first version also generated `extensions/sops-routing-guard/config.json` and carried
+two per-host escape hatches (`pi.secretGuardLocalProviders`, and `pi.extraEnabledModels`
+in the guard's path). Both were removed with decision 2: the escape hatch had no
+consumer, and it fed the guard's local set without feeding `enabledModels`, which is a
+way to diverge the two consumers that §5 says are one.
 
-| Situation | Behaviour |
-|---|---|
-| `config.json` missing or unparseable | falls back to a compiled-in conservative list; the guard stays on rather than disabling itself |
-| `ctx.model` undefined | treated as remote: blocked |
-| provider unknown to the list | treated as remote: blocked |
-| `pi.setModel(previous)` fails (no auth) | the operator has already been told to start `/new`; the tool gate still blocks further secret reads |
-| revert triggers `model_select` again | `revertingModel` makes the nested call fall through — verified to fire exactly once |
-| a host opts out of pi (`pi.enable = false`) | no extension, no config, no whitelist — the whole block is gated on `piEnable` |
-
-## 7. Why pi-secret-guard is in the same change
+### 6.3 Companion pin: pi-secret-guard
 
 `sops-routing-guard` guards the inbound direction: what a model is shown.
 `pi-secret-guard@1.2.15` guards the outbound one: it intercepts `git commit` and
-`git push`, regex-scans the diff, then asks the session's own model to review what the
-regex missed. No extra key, no extra provider, and nothing runs unless a commit or push is
-attempted.
+`git push`, regex-scans the diff, then asks the session's current model to review what
+the regex missed. No extra key, no extra provider, and no scan runs unless a commit or
+push is attempted.
 
-The pin carries a real dependency risk, recorded at the pin: it imports its *values* from
-the old package name `@mariozechner/pi-coding-agent`, and an extension that fails to load
-exits the run rather than warning. It works because pi still aliases that name to its own
-entry (`dist/core/extensions/loader.js:74` in 1.7.0). Its `peerDependency` on the same old
-name is never solved — managed npm packages install with `--legacy-peer-deps` — so the
-alias is the only thing that has to hold, and it is the one thing a future pi could drop.
+Two consequences of that design are worth stating:
 
-## 8. What this does not stop
+- The diff is reviewed by **whatever model is selected**. A secret-bearing diff can
+  therefore be sent to a non-ZDR remote model, since G1 is a scope and not a boundary.
+  Accepted: the guard's own value is highest when the session is on a local model, which
+  is where commits happen.
+- The pin imports its values from the old package name `@mariozechner/pi-coding-agent`,
+  and an extension that fails to load exits the run rather than warning. It works
+  because pi still maps that legacy name to its own entry — pi's docs state the mapping
+  as a stable fact, which is the thing to rely on; a `loader.js` line number in a
+  specific build is not. The pin lives in `default.nix`, where a version bump is
+  reviewed.
 
-Stated because a guard whose limits are unknown is trusted too broadly.
+## 7. Failure handling
 
-- **`enabledModels` is a narrowing, not a wall.** The `/model` picker can be toggled to show
-  every model, and pi appends to `enabledModels` when a model is saved as default with
-  `Ctrl+S`. A switch re-asserts the declared list; between switches the operator can leave
-  it. The extension is what enforces.
-- **A resumed session starts untainted.** `session_start` clears the flag, and pi does not
-  replay history into extension state. Resuming a session that had read secrets does not
-  re-taint it. The rule for the operator is: start `/new` after secret work, do not resume
-  out of it.
-- **Expansion is invisible.** `echo $TOKEN` or `$(...)` never shows the value to the guard,
-  which sees command text. `printenv` and `export -p` are blocked because they are the
-  expansion an agent reaches for most often, not because the class is covered.
-- **`write` and `edit` are not gated**, and `grep`/`find`/`ls` can still name a secret path
-  under a remote model. They cannot put its contents in context, which is what leaks.
-- **A secret already in the transcript from before this change** is not retroactively found.
-- **Payload-level egress is not inspected.** pi's `before_provider_request` can replace the
-  outbound payload and would be the place for a second, content-matching gate. It is not
-  implemented, and it is not a complete substitute anyway: providers that continue from a
-  previous response may send only the new part, so the payload is not always the transcript.
+| Situation | Behaviour |
+|---|---|
+| `models.json` missing, unparseable, or naming no providers | provider set is empty, so every provider is remote and every secret read is blocked; one error notify says the configuration could not be read |
+| `ctx.model` undefined | treated as remote: blocked |
+| provider not in the set | treated as remote: blocked |
+| `model_select` with no `previousModel` | reverts to the model captured at taint time; if that is also unknown, the operator is told to switch back by hand |
+| `pi.setModel()` returns `false` (no auth for that provider) | pi reports failure by return value, not by throwing. The return is checked; a failed revert produces a second error notify telling the operator not to send another message, because the secret is still in context and only a manual switch or `/new` stops it |
+| revert triggers `model_select` again | the re-entrancy flag makes the nested call fall through — asserted by the harness, which counts the calls |
+| print or JSON mode (`pi -p`) | `ctx.hasUI` is false, so `notify` and `setStatus` do nothing: the revert still happens and the block still happens, silently. Accepted — the headless operator is a script, and a refusal it can read is the block reason |
+| a host opts out of pi (`pi.enable = false`) | nothing new is written. A `settings.json` merged earlier keeps its `enabledModels` until removed by hand |
+| a Nix switch changes the provider set mid-session | the set is read at `session_start`, so a running pi keeps the previous set until the next session |
 
-## 9. Verification (measured, not assumed)
+## 8. Alternatives considered
 
-- **40 behavioural checks** driving the extension through pi's own `isToolCallEventType`:
-  local allows `sops -d` and `~/.ssh/id_ed25519` then taints; remote blocks every listed
-  path and command; `git status`, `nix flake check`, `--env-file`, `sops updatekeys` and
-  `sops -e` still pass; the tainted→remote revert fires exactly once and lands back on the
-  local model; unknown and missing providers block.
-- **Load test through `discoverAndLoadExtensions`**: 0 errors for the guard and for
-  `pi-secret-guard@1.2.15` installed as a package. The negative control — a deliberate
-  top-level `throw` — *is* reported as a load error, so the check is sensitive rather than
-  vacuous. (A broken *named import* is not reported; Bun resolves the aliased entry
-  loosely. Worth knowing before trusting this test to catch that class of breakage.)
-- **`nix flake check --no-build`** → rc 0. All seven home configurations dry-run OK.
-  `nixfmt` clean.
-- **Derived per-host `localProviders`**: macbookpro 3 (`llm01-halogen`, `-public`,
-  `local-omlx`), macbookair 2, coder-workspace / coder-workspace-titan / vps 1. oracle
-  (`pi.enable = false`) and llm01 (pi not imported into its home config) get none.
-- **Generated `settings.json`** on coder-workspace:
-  `enabledModels = ["llm01-halogen/*", "opencode-go/kimi-k3", "opencode-go/kimi-k3.1-pro",
-  "opencode-go/glm-5.3", "opencode-go/qwen4-max"]`, `packages` ends with
-  `npm:pi-secret-guard@1.2.15`.
+**Isolation instead of an in-process gate.** Two pi profiles — one holding the age key
+and `~/.ssh` and only local providers, one with neither — enforce retention at the
+filesystem rather than at a hook. pi's own security doc recommends container, VM or
+profile isolation as the strongest practical option, and `--agent-dir` is already
+relied on elsewhere in this module. Rejected for this change, not in principle: the
+workflow that motivated it is editing `secrets.dec.yaml` and `.sops.yaml` in the same
+session, and a second profile makes the handoff between "can see secrets" and "can think"
+manual for every task rather than at the one moment a model switch happens. If the gate
+proves annoying in practice this is the alternative to reach for, and it subsumes it.
 
-## 10. Files touched
+**Never let the agent decrypt.** Render secrets through sops-nix templates the agent
+cannot read, so decryption is a human step and taint is impossible. Rejected: this repo's
+SOPS workflow is agent-driven on purpose (`sops -d`, edit, `sops -e`), and the
+bootstrap paths in `AGENTS.md` depend on the agent being able to read the plaintext
+scratch file.
+
+**Narrowing only, no extension.** `piZdrRemoteModels` plus `enabledModels` is about ten
+lines of Nix and delivers G1's scope. It delivers nothing of G2: an untainted session
+that toggles the picker reaches every retaining endpoint, and a session that read a
+secret has no reminder that switching ships it. The extension is what turns G2 from a
+habit into a refusal.
+
+## 9. What this does not stop
+
+Each limit is marked **accepted** (will not be fixed), **mitigated** (something reduces
+it), or **deferred** (§12).
+
+1. **`grep` returns file contents and is not gated.** pi's grep is a ripgrep wrapper
+   that returns matching line text, so `grep -e BEGIN ~/.ssh/id_ed25519` under a remote
+   model puts the key in context through a tool the guard never inspects. **Deferred** —
+   gating its path argument is one more branch reusing the same matcher, and it was left
+   out of this change's scope. `find` and `ls` are name-only and genuinely are not a
+   content path.
+2. **G1 is a scope, not a boundary.** The picker can be toggled to `all` and `Ctrl+S`
+   appends to `enabledModels`. **Accepted** for the same reason as decision 4: enforcing
+   it would lock the operator out on a stale list.
+3. **The gate matches text, so an evasive caller is not stopped.** `python -c 'open(...)'`,
+   `base64 -d`, `openssl enc -d`, `curl file://`, and any secret store not enumerated
+   here slip through. **Accepted** — this is a heuristic over an unguarded default.
+4. **Expansion is invisible.** `echo $TOKEN` and `$(...)` never show their value to a
+   guard that reads command text. `printenv` and `export -p` are blocked because they are
+   a common way to dump the environment, not because the class is covered. **Accepted.**
+5. **Overmatch costs ordinary work.** `sops` plus any flag containing a `d` is treated as
+   a decrypt; bare `env` matches `cd env`; `.env([.#]|$)` blocks `.env.example`.
+   **Accepted** — each is a refusal the operator can see and route around, which is the
+   cheap direction compared with a silent leak.
+6. **Taint is per process.** A delegated subagent runs its own pi with its own copy of
+   the extension, so its own reads are gated by its own model — but a child reading under
+   a local model can hand content back to a parent already on a remote model.
+   **Accepted**, narrow.
+7. **A secret already in a transcript from before this change** is not retroactively
+   found. **Accepted.**
+8. **Payload-level egress is not inspected.** pi's `before_provider_request` can replace
+   the outbound payload and would be the place for a content-matching gate. **Deferred,
+   with a reason**: providers that continue from a previous response may send only the
+   part that is new, so the payload is not reliably the transcript. It would supplement
+   the tool gate, not replace it.
+9. **No operator override.** Clearing taint means `/new`, which discards the conversation.
+   Deliberately not added in this change: an override with no logging is a way to stop
+   noticing the guard rather than a way to use it knowingly. **Accepted** for now; see §12.
+
+## 10. Verification
+
+All of it is reproducible from the repo.
+
+```
+scripts/pi-secret-guard-tests.sh          # 49 behavioural checks
+nix flake check --no-build                # rc 0
+nix build --no-link --impure --expr \
+  'builtins.getFlake (toString ./.).homeConfigurations.<host>.activationPackage'
+```
+
+`scripts/pi-secret-guard-tests.sh` needs `bun` and a resolvable copy of pi (it looks in
+the usual global-install locations; `PI_MODULE_DIR` overrides). It builds a temp agent
+directory with a synthetic `models.json`, so no real provider, path or model is touched.
+The 49 checks cover: the provider set coming from `models.json`; a missing or empty
+`models.json` blocking everything and announcing itself; local allow plus taint; the
+refusal and single revert on a tainted model switch; the revert fallback when
+`previousModel` is absent; a `setModel` returning `false` being reported; eleven blocked
+path and command cases under a remote provider; seven ordinary-work cases; the full
+session lifecycle including `reload`, `resume` and `fork` re-derivation, a clean
+transcript not coming back tainted, and prose that merely names a secret file not
+tainting; and a negative control proving pi's loader reports a broken extension, so the
+load check is sensitive rather than vacuous.
+
+Measured 2026-12-02 on the coder-workspace generation: `models.json` providers
+`["llm01-halogen"]`; `settings.json` `enabledModels`
+`["llm01-halogen/*", "opencode-go/kimi-k3", "opencode-go/kimi-k3.1-pro",
+"opencode-go/glm-5.3", "opencode-go/qwen4-max"]`; `packages` ending in
+`npm:pi-secret-guard@1.2.15`; `~/.pi/agent/extensions/` containing `sops-routing-guard.ts`
+and no guard config directory.
+
+Per-host provider sets. The two coder workspaces are read from the generated
+`models.json` inside each built generation. The laptops are read from their own
+`userOptions.nix` instead, because a darwin activation cannot be built on this Linux
+machine and claiming a measured number for them would be a lie about the method:
+
+| host | providers | how it was read |
+|---|---|---|
+| `coder-workspace` | `llm01-halogen` | generated `models.json` |
+| `coder-workspace-titan` | `llm01-halogen` | generated `models.json` |
+| `vps` | `llm01-halogen` | declares no pi overrides; not rebuilt in this pass |
+| `macbookpro` | `llm01-halogen`, `llm01-halogen-public`, `local-omlx` | `home/hosts/macbookpro/userOptions.nix` |
+| `macbookair` | `llm01-halogen`, `llm01-halogen-public` | `home/hosts/macbookair/userOptions.nix` |
+| `oracle` | none — `pi.enable = false` | host config |
+
+**Coverage that is easy to miss.** The guard installs wherever
+`modules/home-manager/base.nix` is imported, which is not only the `homeConfigurations`
+in `flake.nix`: `hosts/wsl/configuration.nix` imports it for its `javier` user, so the
+WSL NixOS configuration gets the extension, the pin and a `models.json` of its own. It
+was missing from the first version's host list.
+
+## 11. Files touched
 
 | File | Change |
 |---|---|
-| `modules/home-manager/pi/extensions/sops-routing-guard.ts` | new — the gate |
-| `modules/home-manager/pi/default.nix` | `piZdrRemoteModels`, `enabledModels`, guard config generation, `piExtensionNames`, `piExtensionDirNames`, `pi-secret-guard` pin |
+| `modules/home-manager/pi/extensions/sops-routing-guard.ts` | the gate |
+| `modules/home-manager/pi/default.nix` | `piZdrRemoteModels`, `enabledModels`, extension declaration, `pi-secret-guard` pin |
+| `scripts/pi-secret-guard-tests.mjs` | the behavioural suite |
+| `scripts/pi-secret-guard-tests.sh` | its entry point (finds bun and pi) |
 | `docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md` | this document |
 
-## 11. Open follow-ups (not in this change)
+## 12. Review outcome and open follow-ups
 
-- **Payload gate.** A `before_provider_request` handler that scans the outbound payload for
-  secret material when the provider is remote — defence in depth for §8's last bullet.
-- **Resume-aware taint.** On `session_start` with `reason: "resume" | "fork"`, scan the
-  session transcript for earlier secret reads and re-taint. The data is reachable through
-  `ctx.sessionManager`; it was left out to keep this change's surface small.
-- **`pi-secret-guard` alias watch.** If a pi upgrade drops the `@mariozechner` alias, that
-  extension stops loading and takes the run with it. A load smoke test in CI would catch it
-  at the pin rather than at the switch.
-- **ZDR list provenance.** The four `opencode-go` ids are the operator's assertion about
-  retention, not something measured from the provider. If opencode publishes a machine-readable
-  retention flag, `piZdrRemoteModels` should be derived from it rather than maintained.
+The review's blockers against the first version, and what happened to each:
+
+| Finding | Resolution |
+|---|---|
+| `grep` claimed not to return content | claim corrected here (§9 bullet 1); gating it deferred |
+| G1 enforced by nothing while the goal said otherwise | goal restated as a scope (§2, decision 4); enforcement left to the operator |
+| taint cleared on `reload`/`resume`/`fork` | fixed — re-derived from the transcript (decision 7) |
+| `pi.setModel()` returns `false`, does not throw | fixed — return checked, failure escalated (§7) |
+| verification existed in no file | fixed — `scripts/pi-secret-guard-tests.*` |
+| fail-open fallback provider list | fixed — empty set, everything remote (decision 2, §5) |
+| no rule when `previousModel` is undefined | fixed — model captured at taint time (decision 6) |
+| pi's `docs/security.md` misattributed | corrected (§1, §2a) |
+| `provider` and `piModels` never defined | §3 added |
+
+Two simplifications the review argued for, one taken and one held:
+
+- **Read locality from `models.json`** — taken as decision 2. It deleted a generated
+  artifact, two design decisions, the fail-open fallback and a pruner entry.
+- **Derive taint from the session on every check instead of holding a flag** — held. The
+  re-derivation at `session_start` already closes the resume, reload and fork holes;
+  recomputing on every `model_select` would remove one variable at an unmeasured cost on
+  long sessions. Worth revisiting if the flag causes another bug.
+
+Open, in the order they should be taken:
+
+1. **Gate `grep`.** One more `isToolCallEventType` branch reusing the path matcher, plus
+   a harness case. Closes §9 bullet 1.
+2. **Decide G1.** Either feed `piZdrRemoteModels` into the same revert that enforces G2,
+   or accept permanently that the ZDR list is a convenience and say so in the goal. The
+   worst state is the current one, where the list looks like a policy.
+3. **Operator override with a record.** A `pi.registerCommand` that clears the taint
+   behind a confirm, so a knowing override is possible and visible.
+4. **`pi-secret-guard` alias watch.** A load smoke test in CI that asserts the handlers
+   registered, not merely that loading raised — the harness here already shows a broken
+   named import is *not* reported as a load error.
+5. **ZDR provenance.** The four ids are an assertion. If opencode publishes a
+   machine-readable retention flag, `piZdrRemoteModels` should be derived from it.
+6. **Payload gate** — §9 bullet 8, deferred with its reason.
