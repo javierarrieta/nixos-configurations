@@ -4,7 +4,8 @@
 **Status:** Implemented in PR #199. Revised the same day after a Goldfish review
 (`../evidence/2026-12-02-pi-secret-provider-routing-review.md`) found five statements in
 the first version that were simply false, and three ways the gate failed open. §12
-records what changed, what was rejected, and why.
+records what changed, what was rejected, and why. The first follow-up it named -- gating
+`grep` -- is now in place; see §9 bullet 1.
 
 ## 1. Problem
 
@@ -100,14 +101,14 @@ References: pi 1.7.0 as shipped by nixos-unstable (`piPkg` in `flake.nix`); pi's
 | 5 | Unknown provider | **treated as remote (fail closed)** | The failure mode of the opposite choice is a silent leak on the day someone adds a provider. |
 | 6 | Tainted → model switch | **notify + revert**, target = `event.previousModel` else the model captured at taint time | `model_select` is notification-only; there is no `{ block: true }` to return. Reverting is the closest thing to a refusal pi offers. `previousModel` is documented as undefined on the first selection, and a resumed or forked session has none either, so a captured fallback is what makes the revert work in those cases. |
 | 7 | Taint lifetime | **cleared on `startup` and `new`; re-derived on `reload`, `resume` and `fork`** | `session_start` fires for all five reasons and the last three carry the previous conversation. Clearing unconditionally — the first version's behaviour — let `/fork` or a resume produce an untainted session holding the secret. Re-derivation replays the transcript's recorded tool calls through the same matcher. |
-| 8 | Which tools are gated | **`read` and `bash`** | Those are the two that put file contents into context through a path or command the guard can read. pi's `grep` also returns content (§9 bullet 1) and is not gated; that is an accepted hole with a named fix, not an oversight. |
+| 8 | Which tools are gated | **`read`, `bash` and `grep`** | Those are the three that put file contents into context. `grep` needs a different rule from a path check, because a recursive search returns matching lines from files it never names (§9 bullet 1). `find` and `ls` are name-only and genuinely are not a content path. |
 | 9 | Configuration file | **none** | Decision 2 removed the need. The extension reads one file that already exists. |
 | 10 | How the extension finds it | **`$PI_CODING_AGENT_DIR` else `~/.pi/agent`** | It cannot resolve a path relative to itself: the extension is a symlink into the store, so `import.meta.url` points inside the store and finds nothing beside it. Same rule pi's own `getAgentDir()` uses. |
 
 ## 5. Architecture
 
 ```
-                    tool_call(read | bash)
+                 tool_call(read | bash | grep)
                              |
                     matches a secret pattern?
                   yes                       no -> allow
@@ -168,6 +169,13 @@ a separator, the slashes are not. The token still contains `.ssh/` and ends in
 
 Both tables overmatch in the cheap direction and undermatch in the expensive one; §9
 names the consequences rather than claiming the tables are a classifier.
+
+`grep` is gated on what the search can sweep up rather than on the path it was handed,
+because its `path` argument is optional -- an omitted path means "search wherever pi was
+started from". The rule: refuse if the search root matches the path table, or if the root
+is a directory whose top level holds a secret-named file; otherwise allow. The sweep check
+is one `readdir` of the search root, not a tree walk, and §9 bullet 1 states what that
+leaves open.
 
 ### 6.2 `modules/home-manager/pi/default.nix`
 
@@ -248,12 +256,17 @@ habit into a refusal.
 Each limit is marked **accepted** (will not be fixed), **mitigated** (something reduces
 it), or **deferred** (§12).
 
-1. **`grep` returns file contents and is not gated.** pi's grep is a ripgrep wrapper
-   that returns matching line text, so `grep -e BEGIN ~/.ssh/id_ed25519` under a remote
-   model puts the key in context through a tool the guard never inspects. **Deferred** —
-   gating its path argument is one more branch reusing the same matcher, and it was left
-   out of this change's scope. `find` and `ls` are name-only and genuinely are not a
-   content path.
+1. **`grep` is gated on its search root, not on the whole tree.** pi's grep is a ripgrep
+   wrapper that returns matching line text, so a recursive search can disclose a file it
+   never names: `grep -r password .` returns lines from `secrets.dec.yaml` without ever
+   mentioning it. The gate refuses a root matching the path table, or a directory whose
+   **top level** holds a secret-named file. A plaintext secret below the top level of the
+   searched tree still gets through -- `grep -r password .` in a repo whose
+   `secrets.dec.yaml` sits in `secrets/` is allowed. **Accepted**, because the alternative
+   is a tree walk on every grep or refusing recursive search outright, and the second is
+   the kind of blunt refusal that gets a guard switched off. Asserted as a test, so the
+   hole is on the record rather than a surprise. `find` and `ls` are name-only and
+   genuinely are not a content path.
 2. **G1 is a scope, not a boundary.** The picker can be toggled to `all` and `Ctrl+S`
    appends to `enabledModels`. **Accepted** for the same reason as decision 4: enforcing
    it would lock the operator out on a stale list.
@@ -287,7 +300,7 @@ it), or **deferred** (§12).
 All of it is reproducible from the repo.
 
 ```
-scripts/pi-secret-guard-tests.sh          # 49 behavioural checks
+scripts/pi-secret-guard-tests.sh          # 61 behavioural checks
 nix flake check --no-build                # rc 0
 nix build --no-link --impure --expr \
   'builtins.getFlake (toString ./.).homeConfigurations.<host>.activationPackage'
@@ -296,15 +309,17 @@ nix build --no-link --impure --expr \
 `scripts/pi-secret-guard-tests.sh` needs `bun` and a resolvable copy of pi (it looks in
 the usual global-install locations; `PI_MODULE_DIR` overrides). It builds a temp agent
 directory with a synthetic `models.json`, so no real provider, path or model is touched.
-The 49 checks cover: the provider set coming from `models.json`; a missing or empty
+The 61 checks cover: the provider set coming from `models.json`; a missing or empty
 `models.json` blocking everything and announcing itself; local allow plus taint; the
 refusal and single revert on a tainted model switch; the revert fallback when
 `previousModel` is absent; a `setModel` returning `false` being reported; eleven blocked
-path and command cases under a remote provider; seven ordinary-work cases; the full
-session lifecycle including `reload`, `resume` and `fork` re-derivation, a clean
-transcript not coming back tainted, and prose that merely names a secret file not
-tainting; and a negative control proving pi's loader reports a broken extension, so the
-load check is sensitive rather than vacuous.
+path and command cases under a remote provider; the grep rule, including a directory
+holding `secrets.dec.yaml`, an omitted path falling back to the cwd, and the below-top-level
+hole asserted as allowed; seven ordinary-work cases; the full session lifecycle including
+`reload`, `resume` and `fork` re-derivation, a clean transcript not coming back tainted,
+and prose that merely names a secret file not tainting; and a negative control proving
+pi's loader reports a broken extension, so the load check is sensitive rather than
+vacuous.
 
 Measured 2026-12-02 on the coder-workspace generation: `models.json` providers
 `["llm01-halogen"]`; `settings.json` `enabledModels`
@@ -349,7 +364,7 @@ The review's blockers against the first version, and what happened to each:
 
 | Finding | Resolution |
 |---|---|
-| `grep` claimed not to return content | claim corrected here (§9 bullet 1); gating it deferred |
+| `grep` claimed not to return content | claim corrected, and `grep` is now gated on its search root (§9 bullet 1) |
 | G1 enforced by nothing while the goal said otherwise | goal restated as a scope (§2, decision 4); enforcement left to the operator |
 | taint cleared on `reload`/`resume`/`fork` | fixed — re-derived from the transcript (decision 7) |
 | `pi.setModel()` returns `false`, does not throw | fixed — return checked, failure escalated (§7) |
@@ -370,16 +385,14 @@ Two simplifications the review argued for, one taken and one held:
 
 Open, in the order they should be taken:
 
-1. **Gate `grep`.** One more `isToolCallEventType` branch reusing the path matcher, plus
-   a harness case. Closes §9 bullet 1.
-2. **Decide G1.** Either feed `piZdrRemoteModels` into the same revert that enforces G2,
+1. **Decide G1.** Either feed `piZdrRemoteModels` into the same revert that enforces G2,
    or accept permanently that the ZDR list is a convenience and say so in the goal. The
    worst state is the current one, where the list looks like a policy.
-3. **Operator override with a record.** A `pi.registerCommand` that clears the taint
+2. **Operator override with a record.** A `pi.registerCommand` that clears the taint
    behind a confirm, so a knowing override is possible and visible.
-4. **`pi-secret-guard` alias watch.** A load smoke test in CI that asserts the handlers
+3. **`pi-secret-guard` alias watch.** A load smoke test in CI that asserts the handlers
    registered, not merely that loading raised — the harness here already shows a broken
    named import is *not* reported as a load error.
-5. **ZDR provenance.** The four ids are an assertion. If opencode publishes a
+4. **ZDR provenance.** The four ids are an assertion. If opencode publishes a
    machine-readable retention flag, `piZdrRemoteModels` should be derived from it.
-6. **Payload gate** — §9 bullet 8, deferred with its reason.
+5. **Payload gate** — §9 bullet 8, deferred with its reason.

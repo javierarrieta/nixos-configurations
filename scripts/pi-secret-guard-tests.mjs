@@ -244,6 +244,74 @@ console.log("\nremote provider blocks");
 	);
 }
 
+console.log("\ngrep is gated on what the search can sweep up");
+{
+	const root = mkdtempSync(join(tmpdir(), "secret-guard-grep-"));
+	const clean = join(root, "src");
+	const dirty = join(root, "repo");
+	const deep = join(root, "deep");
+	mkdirSync(clean, { recursive: true });
+	mkdirSync(dirty, { recursive: true });
+	mkdirSync(join(deep, "nested"), { recursive: true });
+	writeFileSync(join(clean, "main.ts"), "export const x = 1;\n");
+	writeFileSync(join(dirty, "secrets.dec.yaml"), "plaintext: yes\n");
+	writeFileSync(join(deep, "nested", "keys.txt"), "AGE-SECRET-KEY-...\n");
+
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("startup");
+	check(
+		"grep of an SSH key is refused",
+		(await h.call("grep", { pattern: "BEGIN", path: "~/.ssh/id_ed25519" })) !== undefined,
+	);
+	check(
+		"grep of the SSH directory is refused",
+		(await h.call("grep", { pattern: "x", path: "~/.ssh" })) !== undefined,
+	);
+	check(
+		"grep of a clean single file is allowed",
+		(await h.call("grep", { pattern: "x", path: join(clean, "main.ts") })) === undefined,
+	);
+	check(
+		"grep of a clean directory is allowed",
+		(await h.call("grep", { pattern: "x", path: clean })) === undefined,
+	);
+	check(
+		"grep of a directory holding secrets.dec.yaml is refused",
+		(await h.call("grep", { pattern: "password", path: dirty })) !== undefined,
+	);
+	// An omitted path means "search the cwd", so the cwd is what gets checked.
+	h.ctx.cwd = dirty;
+	check(
+		"grep with no path is refused when the cwd holds secrets",
+		(await h.call("grep", { pattern: "password" })) !== undefined,
+	);
+	h.ctx.cwd = clean;
+	check(
+		"grep with no path is allowed when the cwd is clean",
+		(await h.call("grep", { pattern: "x" })) === undefined,
+	);
+	// Asserted so the hole stays documented instead of becoming a surprise: the sweep
+	// check is one readdir of the search root, not a tree walk.
+	check(
+		"a secret below the top level of the searched tree still gets through",
+		(await h.call("grep", { pattern: "AGE", path: deep })) === undefined,
+	);
+	check(
+		"a nonexistent root is left for grep to fail on",
+		(await h.call("grep", { pattern: "x", path: join(root, "nope") })) === undefined,
+	);
+
+	// Under a local provider the same search taints rather than being refused.
+	const l = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await l.start("startup");
+	check(
+		"grep of a secret path is allowed under a local provider",
+		(await l.call("grep", { pattern: "BEGIN", path: "~/.ssh/id_ed25519" })) === undefined,
+	);
+	check("and it taints the session", l.status() === "secrets in context");
+	rmSync(root, { recursive: true, force: true });
+}
+
 console.log("\nordinary work still runs");
 {
 	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
@@ -256,6 +324,7 @@ console.log("\nordinary work still runs");
 		["bash", { command: "sops -e notes.yaml > out.enc" }],
 		["read", { path: "modules/home-manager/pi/default.nix" }],
 		["read", { path: "src/key-handler.ts" }],
+		["grep", { pattern: "TODO", path: "src" }],
 	];
 	for (const [tool, input] of cases) {
 		check(`allows ${tool} ${JSON.stringify(input)}`, (await h.call(tool, input)) === undefined);

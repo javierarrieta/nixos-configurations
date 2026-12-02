@@ -42,11 +42,13 @@
  *
  * LIMITS, STATED RATHER THAN LEFT IMPLIED
  *
- * - `read` and `bash` only. pi's `grep` is a ripgrep wrapper that returns matching
- *   line *content*, so a remote model can still pull secret bytes through it
- *   (`grep -e BEGIN ~/.ssh/id_ed25519`). Gating its path argument is the obvious
- *   next change and is deliberately not made here; `find` and `ls` are name-only
- *   and are genuinely not a content path.
+ * - `read`, `bash` and `grep`. grep is a ripgrep wrapper that returns matching line
+ *   *content*, so it is gated on its search root: the root matching the path table,
+ *   or the searched directory's top level holding a secret-named file. The second
+ *   rule is what catches `grep -r password .` in a tree that happens to contain
+ *   secrets.dec.yaml, which never names the file. A secret below the top level of the
+ *   searched directory still gets through; `find` and `ls` are name-only and are
+ *   genuinely not a content path.
  * - `write` and `edit` are not gated. This guards the inbound direction (what a
  *   model is shown). The outbound direction (a secret reaching git) is
  *   pi-secret-guard's job, and it is declared alongside this file.
@@ -60,7 +62,7 @@
  */
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -216,6 +218,49 @@ function secretCommandReason(command: string, cwd: string): string | undefined {
 }
 
 /**
+ * Why a grep would put secret material in context, or undefined if it would not.
+ *
+ * grep returns the text of every matching line, so naming no secret is not the same as
+ * reading none: `grep -r password .` hands over whatever secrets.dec.yaml contains
+ * without ever naming it. So the check is about what the search can sweep up, not only
+ * the path it was handed:
+ *
+ *   - the search root itself matches the path table -> refuse
+ *   - the root is a directory whose top level holds a secret-named file -> refuse
+ *   - anything else -> allow
+ *
+ * The second rule is one readdir of the search root, not a tree walk, so a plaintext
+ * secret below the top level still slips through. Naming the matched file in the reason
+ * is deliberate: it is a filename the operator can act on, not content.
+ */
+function secretGrepReason(rawPath: string | undefined, cwd: string): string | undefined {
+	const root = expandPath(rawPath ?? ".", cwd);
+
+	const direct = secretPathReason(root, cwd);
+	if (direct) return `grep searches ${direct}`;
+
+	let isDir: boolean;
+	try {
+		isDir = statSync(root).isDirectory();
+	} catch {
+		// A root that does not exist makes grep fail on its own; there is nothing to sweep.
+		return undefined;
+	}
+	if (!isDir) return undefined;
+
+	let names: string[];
+	try {
+		names = readdirSync(root);
+	} catch {
+		return `grep searches ${root}, which could not be listed`;
+	}
+	for (const name of names) {
+		if (secretPathReason(name, cwd)) return `grep searches ${root}, whose top level holds ${name}`;
+	}
+	return undefined;
+}
+
+/**
  * Re-derive taint from the transcript after a reload, resume or fork.
  *
  * `session_start` fires for all three with the previous conversation intact, and
@@ -298,6 +343,13 @@ export default function (pi: ExtensionAPI) {
 			reason = secretPathReason(String(event.input.path ?? ""), ctx.cwd);
 		} else if (isToolCallEventType("bash", event)) {
 			reason = secretCommandReason(String(event.input.command ?? ""), ctx.cwd);
+		} else if (isToolCallEventType("grep", event)) {
+			// `path` is optional and defaults to the current directory, so an omitted path is
+			// not a safe default: it means "search wherever pi was started from".
+			reason = secretGrepReason(
+				typeof event.input.path === "string" ? event.input.path : undefined,
+				ctx.cwd,
+			);
 		} else {
 			return undefined;
 		}
