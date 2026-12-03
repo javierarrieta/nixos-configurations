@@ -22,6 +22,12 @@
  * catalog and has working auth (`modelRegistry.find` + `getApiKeyAndHeaders`), so a
  * machine without opencode-go login falls through to OpenRouter by itself.
  *
+ * That order is a COPY of `piZdrRemoteModels`, not a derivation of it: a .ts in
+ * the repo cannot read a `let` binding in a Nix module at runtime. scripts/
+ * pi-secret-guard-tests.sh fails if an opencode-go id appears here without also
+ * being in that list, so dropping a model from the retention decision cannot
+ * leave it summarizing sessions from a stale copy of it.
+ *
  * The OpenRouter half is kept as the fallback under the same rule it was chosen by:
  * the operator's OpenRouter guardrail only admits providers that do not store prompts,
  * and it filters the catalog itself. Measured 2026-11-13 with this machine's key:
@@ -43,12 +49,27 @@
  *
  * TAINT RULE: a session whose transcript shows secret reads is never summarized by
  * a remote model. The handler re-derives the taint with the guard's own
- * `taintFromTranscript` (relative import -- see the export contract there) and
- * falls through to Pi's default, which summarizes with the selected model; the
- * guard keeps that model local while the session is tainted. ZDR is not the
- * guard's bar -- "secrets never reach a remote provider" is -- so the ZDR
- * summarizers above only ever see untainted sessions. Compaction fires neither
- * tool_call nor model_select, so this check is the only gate this call has.
+ * `taintFromTranscript` (relative import -- see the export contract there).
+ *
+ *   selected model local   return undefined: Pi summarizes with it, locally.
+ *   selected model remote  CANCEL. Pi's default summarizer uses the selected
+ *                          model, so falling through here would be this
+ *                          extension making the remote call it exists to
+ *                          refuse. The guard cannot help: it refuses *switches*
+ *                          out of a tainted session and, on a resume that came
+ *                          back tainted with a remote model already selected,
+ *                          it only notifies -- its own status line in that
+ *                          state reads "secrets in context + REMOTE model".
+ *                          Cancelling costs a compaction (an overflow-triggered
+ *                          one fails and says so); the alternative is shipping
+ *                          the summary to a provider the operator has decided
+ *                          must not see this session's content. The notify
+ *                          names the fix.
+ *
+ * ZDR is not the guard's bar -- "secrets never reach a remote provider" is -- so
+ * the ZDR summarizers above only ever see untainted sessions. Compaction fires
+ * neither tool_call nor model_select, so this check is the only gate this call
+ * has.
  *
  * The taint check reads the RAW transcript (getEntries), not the retained
  * projection, so a secret read that an earlier compaction summarized away is
@@ -62,9 +83,20 @@
  */
 import { compact } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { taintFromTranscript } from "./sops-routing-guard.ts";
+// Sibling import, and it only resolves because home-manager installs both files
+// from ONE store directory (piExtensionStoreDir in default.nix): pi realpaths an
+// extension path before loading it, so with one store path per file this line
+// resolves inside the summarizer's own private store dir and fails, and pi then
+// loads no summarizer at all. The layout is asserted by the loader test in
+// scripts/pi-secret-guard-tests.mjs.
+import { providerIsLocal, taintFromTranscript } from "./sops-routing-guard.ts";
 
-/** Tried in order; the first one in the catalog with working auth wins. */
+/**
+ * Tried in order; the first one in the catalog with working auth wins.
+ *
+ * The opencode-go half must stay a subset of `piZdrRemoteModels`; the test
+ * wrapper enforces it by text, because nothing at runtime can.
+ */
 const SUMMARIZERS = [
 	// opencode-go, ZDR endpoints only (piZdrRemoteModels). glm-5.3 first: same
 	// class as the deepseek/glm flash models the OpenRouter half was chosen on.
@@ -94,12 +126,21 @@ export default function (pi: ExtensionAPI) {
 		const { preparation, customInstructions, signal } = event;
 		if (signal.aborted) return undefined;
 
-		// Secrets in context: no remote model may summarize them. Returning
-		// undefined lets Pi summarize with the selected model, which the guard
-		// keeps local while the session is tainted.
+		// Secrets in context: no remote model may summarize them, and Pi's own
+		// summarizer uses the selected model -- so when that model is remote the
+		// only safe answer is to not compact. See TAINT RULE in the header.
 		if (taintFromTranscript(ctx)) {
-			ctx.ui.notify("compaction: secrets in context, summarizing with the selected model", "info");
-			return undefined;
+			if (providerIsLocal(ctx.model?.provider)) {
+				ctx.ui.notify("compaction: secrets in context, summarizing with the selected local model", "info");
+				return undefined;
+			}
+			ctx.ui.notify(
+				`compaction: this session read secrets and ${ctx.model?.provider ?? "the selected provider"} is remote, ` +
+					`so nothing is summarized. A summary would carry that material to a remote provider. Switch to a ` +
+					`local model and /compact again, or start /new.`,
+				"error",
+			);
+			return { cancel: true };
 		}
 
 		for (const candidate of SUMMARIZERS) {
