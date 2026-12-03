@@ -185,21 +185,32 @@ let
   # and `secrets/` -- the whole point of the tree -- and what survives to be
   # documented is five shell scripts, one `.ts` extension and a python helper.
   # Measured 2026-10-30, not guessed: `find` over the tree reported 135 `.nix`
-  # against 5 `.sh`, and the list appears exactly once in the entire plugin.
+  # against 5 `.sh`. Re-measured at 41e31c5b: the anchor string occurs in exactly
+  # one file of the input, and that is the only one `skillDir` copies -- the same
+  # list is restated at `docs/designs/bootstrap.md`, but `docs/` never reaches
+  # `$out`.
   #
   # Unlike the harness paragraph, this one is substituted rather than appended,
   # because it is a filter the model applies mid-workflow rather than an
-  # instruction it can weigh, and because the anchor is a single unique line
-  # rather than prose upstream rewords between releases.
+  # instruction it can weigh.
   #
-  # Guarded for the same reason either way: `substituteInPlace` no-ops silently
+  # The anchor is NOT stable prose, whatever this comment used to claim. Upstream
+  # reworded it inside three weeks: 0997679a carried it as the bullet
+  # `Infrastructure / Declarative Code: .tf, .hcl, .cue`, and 41e31c5b (locked by
+  # #201) collapsed every group into one inline "Recognized Source / Schema
+  # Extensions" line and renamed the group `Infra`. That is what the guard below
+  # is for -- it is the design, not a belt: `substituteInPlace` no-ops silently
   # when the anchor moves, and a silently unpatched list is a bootstrap that
-  # quietly documents nothing and reports success. Here the build fails and says
-  # what to update -- which it did, first catching that an anchor starting with
-  # `- ` is read as a grep option. Hence the shorter anchor and the `--`.
+  # quietly documents nothing and reports success. Here the build fails and prints
+  # the line the list moved to: the grep tries the "Recognized ... Extensions"
+  # label first and falls back to a `.cue` member, so it prints the list or says
+  # the list is gone -- never silence -- cut to 1200 columns because the line is
+  # one long inline list. So the fix is a one-line edit instead of a hunt through
+  # the fetched input. Anchors go after `--` because one starting with `- ` reads
+  # as a grep option.
   skillPatches.egm-bootstrap = {
-    anchor = "Declarative Code: `.tf`, `.hcl`, `.cue`";
-    replacement = "Declarative Code: `.tf`, `.hcl`, `.cue`, `.nix`";
+    anchor = "Infra (`.tf`, `.hcl`, `.cue`)";
+    replacement = "Infra (`.tf`, `.hcl`, `.cue`, `.nix`)";
   };
 
   skillPatchScript =
@@ -213,7 +224,11 @@ let
       # bash
       ''
         if ! grep -qF -- ${lib.escapeShellArg p.anchor} $out/SKILL.md; then
-          echo "skillDir: ${name}: the anchor for the .nix patch is gone -- upstream reworded its source-extension list; update skillPatches" >&2
+          echo "skillDir: ${name}: the anchor for the .nix patch is gone -- upstream reworded its source-extension list; update skillPatches in modules/home-manager/pi/egm.nix" >&2
+          echo "skillDir: ${name}: the list now reads:" >&2
+          grep -inE 'Recognized[^:]*Extensions' $out/SKILL.md | cut -c1-1200 >&2 \
+            || grep -nF -- '`.cue`' $out/SKILL.md | cut -c1-1200 >&2 \
+            || echo "skillDir: ${name}: no extension list found in SKILL.md -- grep the egm-skills input for '.cue'" >&2
           exit 1
         fi
         substituteInPlace $out/SKILL.md --replace ${lib.escapeShellArg p.anchor} ${lib.escapeShellArg p.replacement}
