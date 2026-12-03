@@ -356,8 +356,14 @@ function secretReasonForToolCall(
  * *discusses* `secrets.dec.yaml` must not come back tainted. If pi's entry shape
  * ever stops matching this walk, the result is "not derived", which is today's
  * behaviour rather than a crash.
+ *
+ * EXPORT CONTRACT: compaction-summarizer.ts imports this by relative path from
+ * the same extensions directory, so a compaction never ships a tainted
+ * session's content to a remote summarizer. Renaming or moving this function
+ * breaks that import; pi's loader then reports the summarizer as failed to
+ * load, and scripts/pi-secret-guard-tests.sh fails on the load check.
  */
-function taintFromTranscript(ctx: ExtensionContext): boolean {
+export function taintFromTranscript(ctx: ExtensionContext): boolean {
 	type ContentItem = { type?: string; name?: string; arguments?: Record<string, unknown> };
 	type Entry = { message?: { role?: string; content?: unknown } };
 	let entries: unknown;

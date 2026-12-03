@@ -14,16 +14,19 @@
 //
 // Design doc: docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
 
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync, chmodSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync, chmodSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const PI_MODULE = process.env.PI_MODULE ?? "@earendil-works/pi-coding-agent";
 const GUARD = process.env.GUARD_PATH;
 if (!GUARD) throw new Error("GUARD_PATH must point at sops-routing-guard.ts");
+const COMPACTION = process.env.COMPACTION_PATH;
+if (!COMPACTION) throw new Error("COMPACTION_PATH must point at compaction-summarizer.ts");
 
 const { isToolCallEventType, discoverAndLoadExtensions } = await import(PI_MODULE);
 const guard = (await import(GUARD)).default;
+const compaction = (await import(COMPACTION)).default;
 
 let pass = 0;
 let fail = 0;
@@ -512,6 +515,57 @@ console.log("\nsession lifecycle");
 	check("and the status line says so", h.status() === "secrets in context + REMOTE model");
 }
 
+console.log("\ncompaction summarizer is taint-aware");
+{
+	// The summarizer imports the guard's taintFromTranscript by relative path --
+	// this block is what proves that cross-import resolves and behaves.
+	const handlers = {};
+	compaction({ on: (name, fn) => { handlers[name] = fn; } });
+	const event = { preparation: { tokensBefore: 1234 }, customInstructions: undefined, signal: { aborted: false } };
+	const mkCtx = (entries) => {
+		const registryCalls = [];
+		const notes = [];
+		const ctx = {
+			cwd: "/home/operator/project",
+			model: { provider: "llm01-halogen", id: "halogen-qwen3.8-flash-next" },
+			sessionManager: { buildContextEntries: () => entries },
+			modelRegistry: {
+				find: (p, id) => { registryCalls.push(`${p}/${id}`); return undefined; },
+				getApiKeyAndHeaders: async () => ({ ok: false, error: "stub: no auth" }),
+			},
+			ui: { notify: (message, level) => notes.push({ level, message }) },
+		};
+		return { ctx, registryCalls, notes };
+	};
+
+	// A tainted transcript must never reach a remote summarizer: the summary
+	// would carry the secret content to that provider.
+	const tainted = mkCtx(transcriptWithSecret);
+	const rTainted = await handlers.session_before_compact(event, tainted.ctx);
+	check(
+		"tainted session tries no remote summarizer",
+		tainted.registryCalls.length === 0 && rTainted === undefined,
+		JSON.stringify(tainted.registryCalls),
+	);
+	check("and the operator is told why", tainted.notes.some((n) => /secret/i.test(n.message)));
+
+	// Same for a secret reached through the grep gate rather than read.
+	const grepTainted = mkCtx(transcriptWithGrepSecret);
+	const rGrep = await handlers.session_before_compact(event, grepTainted.ctx);
+	check("grep-tainted session also stays on the selected model", grepTainted.registryCalls.length === 0 && rGrep === undefined);
+
+	// A clean session tries every candidate in order (the stub catalog answers
+	// none, so it still falls through -- but only after trying opencode-go first).
+	const clean = mkCtx(transcriptClean);
+	const rClean = await handlers.session_before_compact(event, clean.ctx);
+	check(
+		"clean session tries opencode-go first",
+		clean.registryCalls[0] === "opencode-go/glm-5.3",
+		JSON.stringify(clean.registryCalls),
+	);
+	check("and falls through to Pi only when nothing answers", rClean === undefined && clean.registryCalls.length === 4);
+}
+
 console.log("\nextension loads in pi's own loader");
 {
 	const dir = agentDirWith(["local-selfhosted"]);
@@ -522,6 +576,21 @@ console.log("\nextension loads in pi's own loader");
 	check(
 		"the loader reports a broken extension (the check is sensitive)",
 		loaded.errors.length > 0,
+		JSON.stringify(loaded.errors.map((e) => e.error)),
+	);
+}
+
+console.log("\nboth extensions load together (the cross-import resolves under pi's loader)");
+{
+	const dir = agentDirWith(["local-selfhosted"]);
+	const extDir = join(dir, "extensions");
+	mkdirSync(extDir, { recursive: true });
+	copyFileSync(GUARD, join(extDir, "sops-routing-guard.ts"));
+	copyFileSync(COMPACTION, join(extDir, "compaction-summarizer.ts"));
+	const loaded = await discoverAndLoadExtensions([], process.cwd(), dir);
+	check(
+		"guard + summarizer load with zero errors",
+		loaded.errors.length === 0,
 		JSON.stringify(loaded.errors.map((e) => e.error)),
 	);
 }

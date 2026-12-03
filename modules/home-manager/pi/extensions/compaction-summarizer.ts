@@ -41,18 +41,25 @@
  * streamFn, so it goes through completeSimple() and those headers would be missing.
  * Kept for that reason even though the current paid entries do not need them.
  *
- * KNOWN GAP (open as of 2026-12-03): this summarization call is NOT gated by
- * sops-routing-guard. The guard gates tool_call (read/bash/grep) and model_select;
- * a compaction fires neither, so a session that read secrets under a local model
- * still has its summary -- and with it the secret content -- sent to whichever
- * remote summarizer answers first. ZDR is not the guard's bar ("secrets never reach
- * a remote provider"), so the correct fix is to summarize locally while the session
- * is tainted; that needs the guard's matcher shared between the two extensions and
- * is deliberately not done here. Branch summaries (/tree) are also not routed here;
- * they use the selected model, which the guard's model_select gate already covers.
+ * TAINT RULE: a session whose transcript shows secret reads is never summarized by
+ * a remote model. The handler re-derives the taint with the guard's own
+ * `taintFromTranscript` (relative import -- see the export contract there) and
+ * falls through to Pi's default, which summarizes with the selected model; the
+ * guard keeps that model local while the session is tainted. ZDR is not the
+ * guard's bar -- "secrets never reach a remote provider" is -- so the ZDR
+ * summarizers above only ever see untainted sessions. Compaction fires neither
+ * tool_call nor model_select, so this check is the only gate this call has.
+ *
+ * REMAINING GAP (open as of 2026-12-03): compaction blinds that derivation. After
+ * a compaction the summarized tool calls leave the model context, so neither this
+ * check nor the guard's resume replay can still see a read that was compacted
+ * away -- while the summary itself may carry the secret onward. Branch summaries
+ * (/tree) are not routed here; they use the selected model, which the guard's
+ * model_select gate already covers.
  */
 import { compact } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { taintFromTranscript } from "./sops-routing-guard.ts";
 
 /** Tried in order; the first one in the catalog with working auth wins. */
 const SUMMARIZERS = [
@@ -83,6 +90,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_before_compact", async (event, ctx) => {
 		const { preparation, customInstructions, signal } = event;
 		if (signal.aborted) return undefined;
+
+		// Secrets in context: no remote model may summarize them. Returning
+		// undefined lets Pi summarize with the selected model, which the guard
+		// keeps local while the session is tainted.
+		if (taintFromTranscript(ctx)) {
+			ctx.ui.notify("compaction: secrets in context, summarizing with the selected model", "info");
+			return undefined;
+		}
 
 		for (const candidate of SUMMARIZERS) {
 			const found = ctx.modelRegistry.find(candidate.provider, candidate.id);

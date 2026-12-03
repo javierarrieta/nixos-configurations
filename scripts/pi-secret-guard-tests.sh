@@ -14,10 +14,16 @@ set -uo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 GUARD="$REPO/modules/home-manager/pi/extensions/sops-routing-guard.ts"
+COMPACTION="$REPO/modules/home-manager/pi/extensions/compaction-summarizer.ts"
 TESTS="$REPO/scripts/pi-secret-guard-tests.mjs"
 
 if [ ! -f "$GUARD" ]; then
   echo "guard extension not found at $GUARD" >&2
+  exit 1
+fi
+
+if [ ! -f "$COMPACTION" ]; then
+  echo "compaction extension not found at $COMPACTION" >&2
   exit 1
 fi
 
@@ -57,4 +63,4 @@ echo "bun:    $BUN ($($BUN --version 2>/dev/null))"
 echo "module: $MODULE"
 echo "guard:  $GUARD"
 
-GUARD_PATH="$GUARD" PI_MODULE="$MODULE" "$BUN" "$TESTS"
+GUARD_PATH="$GUARD" COMPACTION_PATH="$COMPACTION" PI_MODULE="$MODULE" "$BUN" "$TESTS"
