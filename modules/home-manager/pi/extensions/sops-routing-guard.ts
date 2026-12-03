@@ -42,11 +42,23 @@
  *
  * LIMITS, STATED RATHER THAN LEFT IMPLIED
  *
- * - `read` and `bash` only. pi's `grep` is a ripgrep wrapper that returns matching
- *   line *content*, so a remote model can still pull secret bytes through it
- *   (`grep -e BEGIN ~/.ssh/id_ed25519`). Gating its path argument is the obvious
- *   next change and is deliberately not made here; `find` and `ls` are name-only
- *   and are genuinely not a content path.
+ * - `read`, `bash` and `grep`. grep is a ripgrep wrapper that returns matching line
+ *   *content*, so it is gated on its search root: the root -- symlink-resolved, as pi
+ *   hands it to ripgrep -- matching the path table, or the searched directory's top
+ *   level holding a secret-named file. The second rule is what catches
+ *   `grep -r password .` in a tree that happens to contain secrets.dec.yaml, which
+ *   never names the file. The sweep is the grep tool's; a recursive search run
+ *   through `bash` is not swept. Costs and holes, all accepted: a secret below the top level
+ *   still gets through; a top-level secret-named file blocks EVERY grep rooted there
+ *   under a remote provider even when `glob` or .gitignore would have excluded that
+ *   file; a root that cannot be listed is refused, failing closed. Path resolution
+ *   mirrors pi's own (unicode spaces, one leading `@`, `~`, `file://`, then a lexical
+ *   resolve), so a change to pi's normalizePath must be mirrored in expandPath. On
+ *   transcript replay a recorded grep root that can no longer be resolved taints,
+ *   failing closed where the live gate lets grep fail on its own. The read gate
+ *   matches path text and does not resolve symlinks; that gap predates the grep rule
+ *   and is not closed here. `find` and `ls` are name-only and are genuinely not a
+ *   content path.
  * - `write` and `edit` are not gated. This guards the inbound direction (what a
  *   model is shown). The outbound direction (a secret reaching git) is
  *   pi-secret-guard's job, and it is declared alongside this file.
@@ -58,11 +70,11 @@
  *   and any secret store not enumerated here slip through. This is a heuristic
  *   against an unguarded default, not an adversary-resistant control.
  */
-import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const STATUS_KEY = "secret-guard";
 
@@ -182,10 +194,35 @@ function localHint(): string {
 	return names.length > 0 ? names.join(" or ") : "a local model";
 }
 
+/**
+ * Resolve a candidate the way pi resolves a tool's path input before the tool runs.
+ * pi's `normalizePath` (`dist/utils/paths.js`) maps unicode space variants to plain
+ * spaces, strips one leading `@` (the CLI's `@file` convention), expands `~`, and
+ * converts `file://` URLs; `resolvePath` then ALWAYS lexically `path.resolve`s the
+ * result, collapsing `..` and `.` without touching the filesystem. The guard has to
+ * test the same root the tool will open, or the spelling is a bypass: to a guard that
+ * skipped the lexical resolve, `<dir>/nope/../` is a nonexistent root it allows
+ * through while ripgrep searches `<dir>`. This mirror is the coupling most likely to
+ * drift on a pi upgrade -- a change to pi's `normalizePath`/`resolvePath` must be
+ * copied here.
+ */
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
 function expandPath(candidate: string, cwd: string): string {
-	if (candidate === "~") return homedir();
-	if (candidate.startsWith("~/")) return join(homedir(), candidate.slice(2));
-	return candidate.startsWith("/") ? candidate : join(cwd, candidate);
+	let normalized = candidate.replace(UNICODE_SPACES, " ").replace(/^@/, "");
+	if (normalized === "~") return resolve(homedir());
+	if (normalized.startsWith("~/")) return resolve(homedir(), normalized.slice(2));
+	if (/^file:\/\//.test(normalized)) {
+		try {
+			normalized = fileURLToPath(normalized);
+		} catch {
+			// A malformed file:// URL makes pi's own resolution throw and the tool
+			// fails on its own; keep the raw text so the table still sees its substrings.
+		}
+	}
+	// pi's resolvePath resolves absolute candidates too; resolve() ignores cwd once
+	// it sees an absolute segment, so one call covers both branches.
+	return resolve(cwd, normalized);
 }
 
 function secretPathReason(candidate: string, cwd: string): string | undefined {
@@ -212,6 +249,97 @@ function secretCommandReason(command: string, cwd: string): string | undefined {
 		const reason = secretPathReason(token, cwd);
 		if (reason) return reason;
 	}
+	return undefined;
+}
+
+/**
+ * Why a grep would put secret material in context, or undefined if it would not.
+ *
+ * grep returns the text of every matching line, so naming no secret is not the same as
+ * reading none: `grep -r password .` hands over whatever secrets.dec.yaml contains
+ * without ever naming it. So the check is about what the search can sweep up, not only
+ * the path it was handed:
+ *
+ *   - the search root, or its symlink target, matches the path table -> refuse
+ *   - the root is a directory whose top level holds a secret-named file -> refuse
+ *   - the root is a directory that cannot be listed -> refuse, failing closed
+ *   - anything else -> allow (a root that does not exist is left for grep to fail on;
+ *     in replay mode an unresolvable root taints instead, see secretReasonForToolCall)
+ *
+ * The sweep rule is one readdir of the search root, not a tree walk, so a plaintext
+ * secret below the top level still slips through. Each entry is tested by its full path
+ * under the searched root, not as a bare name: several table entries name a file inside
+ * a directory (`.aws/credentials`, `.pi/agent/auth.json`) and can only match the full
+ * path of the entry actually found. The root is symlink-resolved because pi hands it to
+ * ripgrep unchanged and ripgrep reads the target; matching only the link name would let
+ * `ln -s ~/.ssh notes` plus `grep x notes` through. Naming the matched file in the
+ * reason is deliberate: it is a filename the operator can act on, not content.
+ */
+function secretGrepReason(rawPath: string | undefined, cwd: string, replay = false): string | undefined {
+	const root = expandPath(rawPath ?? ".", cwd);
+
+	const direct = secretPathReason(root, cwd);
+	if (direct) return `grep searches ${direct}`;
+
+	let real: string;
+	let isDir: boolean;
+	try {
+		real = realpathSync(root);
+		isDir = statSync(real).isDirectory();
+	} catch {
+		// Live: a root that does not exist makes grep fail on its own; nothing to sweep.
+		// Replay: fail closed -- the recorded search may have swept a tree that is gone
+		// now (deleted directory, broken symlink), and the transcript still holds
+		// whatever it read.
+		return replay ? `a recorded grep searched ${root}, which can no longer be resolved` : undefined;
+	}
+	if (real !== root) {
+		const viaTarget = secretPathReason(real, cwd);
+		if (viaTarget) return `grep searches ${viaTarget}`;
+	}
+	if (!isDir) return undefined;
+
+	let names: string[];
+	try {
+		names = readdirSync(real);
+	} catch {
+		return `grep searches ${real}, which could not be listed`;
+	}
+	for (const name of names) {
+		const entry = join(real, name);
+		if (secretPathReason(entry, cwd)) return `grep searches ${real}, whose top level holds ${entry}`;
+	}
+	return undefined;
+}
+
+/**
+ * The gated tool set in exactly one place. The live `tool_call` handler and the
+ * transcript replay below must gate the same tools through the same rules; two
+ * dispatchers drifting apart is how a tool taints a live session while a reload,
+ * resume or fork silently forgets it ever happened.
+ *
+ * `replay` marks the transcript-replay caller. The grep arm reads the filesystem, so
+ * live and replay cannot be identical: replay fails CLOSED where the live gate allows
+ * -- a recorded grep root that can no longer be resolved taints, because the search
+ * may have read something before the tree went away. The residual accepted limitation
+ * is filesystem state that still resolves but has changed: a recorded directory grep
+ * re-taints only while the secret-named file is still in that root, and a recorded
+ * RELATIVE root re-resolves against the CURRENT cwd at replay time, which after a
+ * resume is not necessarily the directory that was searched. The direct-path arm is
+ * stable against filesystem state.
+ */
+function secretReasonForToolCall(
+	name: string | undefined,
+	args: Record<string, unknown>,
+	cwd: string,
+	replay = false,
+): string | undefined {
+	if (name === "read") return secretPathReason(String(args.path ?? ""), cwd);
+	if (name === "bash") return secretCommandReason(String(args.command ?? ""), cwd);
+	if (name === "grep")
+		// `path` is optional and defaults to the current directory, so an omitted path is
+		// not a safe default: it means "search wherever pi was started from".
+		return secretGrepReason(typeof args.path === "string" ? args.path : undefined, cwd, replay);
 	return undefined;
 }
 
@@ -245,13 +373,7 @@ function taintFromTranscript(ctx: ExtensionContext): boolean {
 		for (const item of content as ContentItem[]) {
 			if (item?.type !== "toolCall" || !item.arguments) continue;
 			const args = item.arguments as Record<string, unknown>;
-			const reason =
-				item.name === "bash"
-					? secretCommandReason(String(args.command ?? ""), ctx.cwd)
-					: item.name === "read"
-						? secretPathReason(String(args.path ?? ""), ctx.cwd)
-						: undefined;
-			if (reason) return true;
+			if (secretReasonForToolCall(item.name, args, ctx.cwd, true)) return true;
 		}
 	}
 	return false;
@@ -293,14 +415,9 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		ensureConfig(ctx);
 
-		let reason: string | undefined;
-		if (isToolCallEventType("read", event)) {
-			reason = secretPathReason(String(event.input.path ?? ""), ctx.cwd);
-		} else if (isToolCallEventType("bash", event)) {
-			reason = secretCommandReason(String(event.input.command ?? ""), ctx.cwd);
-		} else {
-			return undefined;
-		}
+		// The gated set lives in secretReasonForToolCall, shared with the transcript
+		// replay so the live gate and the replay can never gate different tools.
+		const reason = secretReasonForToolCall(event.toolName, event.input as Record<string, unknown>, ctx.cwd);
 		if (!reason) return undefined;
 
 		const provider = ctx.model?.provider;
