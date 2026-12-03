@@ -706,7 +706,7 @@ let
   # reading models.json -- the same generated file pi reads -- so there is exactly
   # one list of providers in the system, not two that a switch must keep in step.
   piExtensionNames = [
-    "compaction-openrouter.ts"
+    "compaction-summarizer.ts"
     "sops-routing-guard.ts"
   ];
 
