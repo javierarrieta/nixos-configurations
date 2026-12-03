@@ -1,7 +1,7 @@
 {
   config,
   pkgs,
-  pkgsUnfree,
+  unstablePkgsUnfree,
   lib,
   userOptions,
   herdrPkg,
@@ -68,7 +68,13 @@ in
       # than `pkgs`, so no Rust/Zig build lands on any host.
       herdrPkg
 
-      pkgsUnfree.coder
+      # nixos-26.05 froze coder at 2.28.6 and marked it insecure
+      # (CVE-2026-137547, database password exposure via API errors), which
+      # makes any eval that touches the package fail. The CLI from
+      # nixos-unstable is not flagged; a CLI/server version mismatch is a
+      # warning, not a failure, and one CLI already serves both Coder
+      # servers (see coder.nix). Same source editors.nix takes vscode from.
+      unstablePkgsUnfree.coder
     ]
     # The JDK is gated separately because a host may manage Java outside
     # Nix -- see `jdkEnable` above.
