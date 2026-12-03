@@ -700,7 +700,7 @@ let
   # ids live in the extension's SUMMARIZERS list, and a file named after one of
   # them goes stale the first time the catalog changes. It already has once.
   #
-  # sops-routing-guard.ts gates read/bash on the *provider* of the running model,
+  # sops-routing-guard.ts gates read/bash/grep on the *provider* of the running model,
   # so secrets read under a self-hosted endpoint cannot ride into a remote
   # provider's context on a /model switch. It learns which providers are local by
   # reading models.json -- the same generated file pi reads -- so there is exactly

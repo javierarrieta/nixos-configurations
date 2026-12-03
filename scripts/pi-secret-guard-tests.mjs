@@ -14,7 +14,7 @@
 //
 // Design doc: docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
 
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -141,6 +141,29 @@ const transcriptClean = [
 		message: {
 			role: "assistant",
 			content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "git status" } }],
+		},
+	},
+];
+// The same shape for the tool gated later than the other two. The recorded grep hits
+// the table on its direct path, so replay does not depend on live filesystem state.
+const transcriptWithGrepSecret = [
+	{ message: { role: "user", content: "grep the tree for the password" } },
+	{
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "c1", name: "grep", arguments: { pattern: "BEGIN", path: "~/.ssh/id_ed25519" } }],
+		},
+	},
+];
+// A recorded grep whose root can no longer be resolved: the search may have read
+// something before the tree went away, so replay has to fail closed on it. The path
+// is synthetic (never created), which is exactly the deleted-directory case.
+const transcriptWithGrepGoneRoot = [
+	{ message: { role: "user", content: "grep the old repo for the password" } },
+	{
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "c1", name: "grep", arguments: { pattern: "password", path: "/home/operator/gone-repo" } }],
 		},
 	},
 ];
@@ -300,6 +323,92 @@ console.log("\ngrep is gated on what the search can sweep up");
 		"a nonexistent root is left for grep to fail on",
 		(await h.call("grep", { pattern: "x", path: join(root, "nope") })) === undefined,
 	);
+	// The sweep must test each entry's full path under the searched root, not the bare
+	// name: `.aws/credentials` and `.pi/agent/auth.json` name a file inside a directory
+	// and can only match when the parent component is part of the tested string.
+	const homeish = join(root, "homeish");
+	mkdirSync(join(homeish, ".aws"), { recursive: true });
+	writeFileSync(join(homeish, ".aws", "credentials"), "[default]\n");
+	mkdirSync(join(homeish, ".pi", "agent"), { recursive: true });
+	writeFileSync(join(homeish, ".pi", "agent", "auth.json"), "{}\n");
+	check(
+		"grep of a .aws directory holding credentials is refused",
+		(await h.call("grep", { pattern: "x", path: join(homeish, ".aws") })) !== undefined,
+	);
+	check(
+		"grep of a .pi/agent directory holding auth.json is refused",
+		(await h.call("grep", { pattern: "x", path: join(homeish, ".pi", "agent") })) !== undefined,
+	);
+	// The sweep tests entries under the search root, not under the cwd: a cwd whose own
+	// name matches the table (age-key matches anywhere in a string) must not poison
+	// every clean search root.
+	const cwdLookalike = join(root, "age-keys");
+	mkdirSync(cwdLookalike, { recursive: true });
+	h.ctx.cwd = cwdLookalike;
+	check(
+		"a cwd whose name matches the table does not poison a clean search root",
+		(await h.call("grep", { pattern: "x", path: clean })) === undefined,
+	);
+	h.ctx.cwd = "/home/operator/project";
+	// pi hands the search root to ripgrep unchanged, so a symlink is matched by what it
+	// points at, not by its own name.
+	mkdirSync(join(root, "elsewhere"), { recursive: true });
+	writeFileSync(join(root, "elsewhere", "id_ed25519"), "key material\n");
+	symlinkSync(join(root, "elsewhere", "id_ed25519"), join(root, "notes.txt"));
+	check(
+		"a symlink file pointing at an SSH key is refused",
+		(await h.call("grep", { pattern: "BEGIN", path: join(root, "notes.txt") })) !== undefined,
+	);
+	symlinkSync(join(root, "elsewhere"), join(root, "backup-dir"));
+	check(
+		"a symlink directory whose target's top level holds a key is refused",
+		(await h.call("grep", { pattern: "x", path: join(root, "backup-dir") })) !== undefined,
+	);
+	// pi strips a leading `@` before resolving a tool path; the guard has to strip it
+	// too or `@<dir>` is checked as `<cwd>/@<dir>` while ripgrep searches <dir>.
+	check(
+		"a grep path with pi's @ prefix is checked against the same root",
+		(await h.call("grep", { pattern: "password", path: "@" + dirty })) !== undefined,
+	);
+	// pi lexically path.resolves the root before searching, so a root that exists only
+	// after `..` collapsing must be checked as the collapsed directory: as written it
+	// does not exist, and a guard that skips the collapse allows it while ripgrep
+	// searches the real one.
+	check(
+		"a grep path that exists only after lexical .. collapsing is refused",
+		(await h.call("grep", { pattern: "password", path: join(dirty, "nope", "..") })) !== undefined,
+	);
+	mkdirSync(join(dirty, ".aws"), { recursive: true });
+	writeFileSync(join(dirty, ".aws", "credentials"), "[default]\n");
+	check(
+		"a grep path naming a secret file through a dead .. hop is refused",
+		(await h.call("grep", { pattern: "x", path: join(dirty, ".aws", "nope", "..", "credentials") })) !== undefined,
+	);
+	// pi converts a file:// URL to a path before resolving; unconverted, the URL is
+	// checked as a relative string while ripgrep searches the converted directory.
+	check(
+		"a grep path given as a file:// URL is checked against the same root",
+		(await h.call("grep", { pattern: "password", path: "file://" + dirty })) !== undefined,
+	);
+	// The fail-closed rule: a directory whose contents cannot be listed is refused
+	// rather than waved through, because the sweep cannot prove it clean.
+	const unlistable = join(root, "locked");
+	mkdirSync(unlistable, { recursive: true });
+	writeFileSync(join(unlistable, "main.ts"), "x\n");
+	chmodSync(unlistable, 0o111);
+	try {
+		if (typeof process.getuid === "function" && process.getuid() === 0) {
+			// root bypasses the directory mode, so the case would prove nothing here.
+			check("unlistable-root refusal skipped when running as root", true);
+		} else {
+			check(
+				"a directory that cannot be listed is refused, failing closed",
+				(await h.call("grep", { pattern: "x", path: unlistable })) !== undefined,
+			);
+		}
+	} finally {
+		chmodSync(unlistable, 0o755);
+	}
 
 	// Under a local provider the same search taints rather than being refused.
 	const l = harness(agentDirWith(["local-selfhosted"]), LOCAL);
@@ -316,6 +425,12 @@ console.log("\nordinary work still runs");
 {
 	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
 	await h.start("startup");
+	// The grep case points at a directory that really exists and really is clean: a
+	// relative "src" would pass through the nonexistent-root path instead, which is not
+	// the allow path this case is here to exercise.
+	const dir = mkdtempSync(join(tmpdir(), "guard-ordinary-"));
+	mkdirSync(join(dir, "src"), { recursive: true });
+	writeFileSync(join(dir, "src", "main.ts"), "export const x = 1;\n");
 	const cases = [
 		["bash", { command: "git status" }],
 		["bash", { command: "nix flake check" }],
@@ -324,11 +439,12 @@ console.log("\nordinary work still runs");
 		["bash", { command: "sops -e notes.yaml > out.enc" }],
 		["read", { path: "modules/home-manager/pi/default.nix" }],
 		["read", { path: "src/key-handler.ts" }],
-		["grep", { pattern: "TODO", path: "src" }],
+		["grep", { pattern: "TODO", path: join(dir, "src") }],
 	];
 	for (const [tool, input] of cases) {
 		check(`allows ${tool} ${JSON.stringify(input)}`, (await h.call(tool, input)) === undefined);
 	}
+	rmSync(dir, { recursive: true, force: true });
 }
 
 console.log("\nsession lifecycle");
@@ -352,6 +468,29 @@ console.log("\nsession lifecycle");
 		check(`${reason} re-derives taint from the transcript`, h.status() === "secrets in context");
 		await h.select(REMOTE, LOCAL);
 		check(`${reason} then refuses the remote switch`, h.model().provider === "local-selfhosted");
+	}
+	// The same leak through the tool gated later than the other two: a recorded grep
+	// must re-taint too, or /fork hands the transcript's grep output to a remote
+	// model unchecked.
+	for (const reason of ["reload", "resume", "fork"]) {
+		const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+		await h.start("startup");
+		await h.call("grep", { pattern: "BEGIN", path: "~/.ssh/id_ed25519" });
+		await h.start(reason, transcriptWithGrepSecret);
+		check(`${reason} re-derives taint from a recorded grep`, h.status() === "secrets in context");
+		await h.select(REMOTE, LOCAL);
+		check(`${reason} then refuses the remote switch after a grep`, h.model().provider === "local-selfhosted");
+	}
+	// Replay fails closed: a recorded grep whose root can no longer be resolved may
+	// have read anything before the tree went away, so it taints even though a live
+	// grep of the same missing root would be allowed through for grep to fail on.
+	for (const reason of ["reload", "resume", "fork"]) {
+		const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+		await h.start("startup");
+		await h.start(reason, transcriptWithGrepGoneRoot);
+		check(`${reason} taints on a recorded grep whose root is gone`, h.status() === "secrets in context");
+		await h.select(REMOTE, LOCAL);
+		check(`${reason} refuses the remote switch after a gone-root grep`, h.model().provider === "local-selfhosted");
 	}
 	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
 	await h.start("resume", transcriptClean);

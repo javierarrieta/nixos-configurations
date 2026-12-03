@@ -173,9 +173,28 @@ names the consequences rather than claiming the tables are a classifier.
 `grep` is gated on what the search can sweep up rather than on the path it was handed,
 because its `path` argument is optional -- an omitted path means "search wherever pi was
 started from". The rule: refuse if the search root matches the path table, or if the root
-is a directory whose top level holds a secret-named file; otherwise allow. The sweep check
-is one `readdir` of the search root, not a tree walk, and §9 bullet 1 states what that
-leaves open.
+is a directory whose top level holds a secret-named file (each entry tested by its full
+path, so table entries that name a file inside a directory -- `.aws/credentials`,
+`.pi/agent/auth.json` -- catch a grep of the directory holding it); otherwise allow. The
+root is symlink-resolved and both the link name and the target are matched, because pi
+hands the root to ripgrep, which reads the target. A root that cannot be listed is
+refused, failing closed; a root that does not exist is allowed through for grep to fail
+on (on transcript replay an unresolvable root taints instead, failing closed). The sweep
+check is one `readdir` of the search root, not a tree walk, and §9 bullet 1
+states what that leaves open and what it costs.
+
+The guard's path resolution deliberately mirrors pi's own: `normalizePath` plus the
+lexical resolve in `dist/utils/paths.js` (unicode spaces, one leading `@`, `~`,
+`file://`, then `path.resolve`, which collapses `..` without touching the filesystem). That
+mirror is the coupling most likely to drift silently on a pi upgrade -- a change to pi's
+resolution must be copied into `expandPath`.
+
+The gated tool set is defined once, in a dispatcher that both the live `tool_call` handler
+and the decision-7 transcript replay call, so a tool cannot be gated in one and left out
+of the other. The replay is not a byte-copy of the live gate: for a recorded grep it fails
+closed where the live gate allows -- an unresolvable recorded root taints -- and a recorded
+relative root re-resolves against the current cwd at replay time, which §9 bullet 1 marks
+**Accepted**.
 
 ### 6.2 `modules/home-manager/pi/default.nix`
 
@@ -259,14 +278,50 @@ it), or **deferred** (§12).
 1. **`grep` is gated on its search root, not on the whole tree.** pi's grep is a ripgrep
    wrapper that returns matching line text, so a recursive search can disclose a file it
    never names: `grep -r password .` returns lines from `secrets.dec.yaml` without ever
-   mentioning it. The gate refuses a root matching the path table, or a directory whose
-   **top level** holds a secret-named file. A plaintext secret below the top level of the
-   searched tree still gets through -- `grep -r password .` in a repo whose
-   `secrets.dec.yaml` sits in `secrets/` is allowed. **Accepted**, because the alternative
-   is a tree walk on every grep or refusing recursive search outright, and the second is
-   the kind of blunt refusal that gets a guard switched off. Asserted as a test, so the
-   hole is on the record rather than a surprise. `find` and `ls` are name-only and
-   genuinely are not a content path.
+   mentioning it. The gate refuses a root matching the path table -- symlink-resolved, so
+   a link cannot hide behind its own name -- or a directory whose **top level** holds a
+   secret-named file, each entry tested by its full path so table entries naming a file
+   inside a directory (`.aws/credentials`, `.pi/agent/auth.json`) catch a grep of the
+   holding directory; a root that cannot be listed is refused, failing closed.
+   Consequences, stated:
+   - A plaintext secret below the top level of the searched tree still gets through --
+     `grep -r password .` in a repo whose `secrets.dec.yaml` sits in `secrets/` is
+     allowed. **Accepted**, because the alternative is a tree walk on every grep or
+     refusing recursive search outright, and the second is the kind of blunt refusal that
+     gets a guard switched off. Asserted as a test, so the hole is on the record rather
+     than a surprise.
+   - The sweep overmatches. pi passes `--hidden` but ripgrep still honours `.gitignore`,
+     so a gitignored top-level `.env` can never appear in grep output yet blocks every
+     grep rooted there under a remote provider -- as does a `glob`-narrowed search that
+     excludes the triggering file. The refusal fires only on a remote or unknown
+     provider, so a local-provider secrets-editing session is unaffected; the cost lands
+     on any fresh remote-provider session while a scratch file sits at a searched root.
+     **Accepted** -- the cheap direction, same rule as
+     bullet 5. (This repo's SOPS workflow does put `secrets.dec.yaml` at the repo root,
+     and it is not gitignored -- a repo-root grep really would read it, so catching that
+     is the rule working, not overmatching.)
+   - Symlink resolution covers grep's root only. The `read` gate matches path text and
+     does not resolve symlinks -- the read *tool* follows a symlink named innocuously
+     and the gate misses it; that gap predates this rule and is the
+     same class as bullet 3's evasive caller. **Accepted.**
+   - The sweep is the `grep` tool's. A recursive search run through `bash` --
+     `bash grep -r password .` in the same dirty directory -- is not swept: the bash
+     gate table-tests command tokens, and `.` names the cwd without listing it.
+     **Accepted** -- the same text-matching class as bullet 3; sweeping bash would
+     mean running shell semantics over command text.
+   - Replay re-reads the filesystem for a recorded grep, so live and replay can
+     disagree on directory sweeps: a recorded directory grep re-taints only while the
+     secret-named file is still in that root (clean up `secrets.dec.yaml` before the
+     fork and the replay comes back clean while the transcript still holds the matched
+     lines); a recorded root that can no longer be resolved at all taints anyway,
+     replay failing closed where the live gate lets grep fail on its own; and a
+     recorded relative root re-resolves against the cwd at replay time, which after a
+     resume is not necessarily the directory that was searched -- when that re-resolved
+     root exists and is clean the replay comes back clean, so this residual fails
+     open. **Accepted** -- the
+     fail-closed branch covers the tree-gone case, the over-taint direction is the safe
+     one, and the stable direct-path arm carries the tested lifecycle cases.
+   `find` and `ls` are name-only and genuinely are not a content path.
 2. **G1 is a scope, not a boundary.** The picker can be toggled to `all` and `Ctrl+S`
    appends to `enabledModels`. **Accepted** for the same reason as decision 4: enforcing
    it would lock the operator out on a stale list.
@@ -300,7 +355,7 @@ it), or **deferred** (§12).
 All of it is reproducible from the repo.
 
 ```
-scripts/pi-secret-guard-tests.sh          # 61 behavioural checks
+scripts/pi-secret-guard-tests.sh          # 83 behavioural checks
 nix flake check --no-build                # rc 0
 nix build --no-link --impure --expr \
   'builtins.getFlake (toString ./.).homeConfigurations.<host>.activationPackage'
@@ -309,17 +364,23 @@ nix build --no-link --impure --expr \
 `scripts/pi-secret-guard-tests.sh` needs `bun` and a resolvable copy of pi (it looks in
 the usual global-install locations; `PI_MODULE_DIR` overrides). It builds a temp agent
 directory with a synthetic `models.json`, so no real provider, path or model is touched.
-The 61 checks cover: the provider set coming from `models.json`; a missing or empty
+The 83 checks cover: the provider set coming from `models.json`; a missing or empty
 `models.json` blocking everything and announcing itself; local allow plus taint; the
 refusal and single revert on a tainted model switch; the revert fallback when
-`previousModel` is absent; a `setModel` returning `false` being reported; eleven blocked
+`previousModel` is absent; a `setModel` returning `false` being reported; twelve blocked
 path and command cases under a remote provider; the grep rule, including a directory
-holding `secrets.dec.yaml`, an omitted path falling back to the cwd, and the below-top-level
-hole asserted as allowed; seven ordinary-work cases; the full session lifecycle including
-`reload`, `resume` and `fork` re-derivation, a clean transcript not coming back tainted,
-and prose that merely names a secret file not tainting; and a negative control proving
-pi's loader reports a broken extension, so the load check is sensitive rather than
-vacuous.
+holding `secrets.dec.yaml`, the sweep catching multi-component table entries
+(`.aws/credentials`, `.pi/agent/auth.json`), symlinked roots resolved to their targets,
+pi's `@` prefix, pi's lexical `..` collapsing and `file://` roots, a directory that
+cannot be listed being refused fail-closed, a cwd whose name matches the table not
+poisoning a clean root, an
+omitted path falling back to the cwd, and the below-top-level hole asserted as allowed;
+eight ordinary-work cases; the full session lifecycle including `reload`, `resume` and
+`fork` re-derivation from recorded `read` and `grep` calls, replay failing closed on a
+recorded grep whose root can no longer be resolved, a clean transcript not coming
+back tainted, and prose that merely names a secret file not tainting; and a negative
+control proving pi's loader reports a broken extension, so the load check is sensitive
+rather than vacuous.
 
 Measured 2026-12-02 on the coder-workspace generation: `models.json` providers
 `["llm01-halogen"]`; `settings.json` `enabledModels`
