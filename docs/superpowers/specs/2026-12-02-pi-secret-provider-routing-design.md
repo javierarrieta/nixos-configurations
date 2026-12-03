@@ -196,6 +196,18 @@ closed where the live gate allows -- an unresolvable recorded root taints -- and
 relative root re-resolves against the current cwd at replay time, which §9 bullet 1 marks
 **Accepted**.
 
+The replay walks the raw transcript (`getEntries`), not the retained projection
+(`buildContextEntries`): compaction removes summarized tool calls from the
+projection, but the raw entries stay stored, and the summary itself may carry a
+secret onward -- a replay that could no longer see a compacted-away read would let
+the next `/model` switch ship that summary to a remote provider. The cost, taint
+surviving compaction, lands only on sessions that actually read secrets (already
+pinned to local models); a clean session compacts clean, which is why "taint on any
+compaction" was rejected. An unreadable or misshapen transcript fails closed, the
+same rule as an unresolvable recorded grep root. The compaction summarizer
+(`compaction-summarizer.ts`) re-derives taint through this same function before
+trying any remote summarizer, so neither path can be blinded by a compaction.
+
 ### 6.2 `modules/home-manager/pi/default.nix`
 
 - `piZdrRemoteModels` — the four `opencode-go` ids the operator treats as ZDR:

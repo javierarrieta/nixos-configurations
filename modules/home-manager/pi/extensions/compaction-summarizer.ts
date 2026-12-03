@@ -50,12 +50,15 @@
  * summarizers above only ever see untainted sessions. Compaction fires neither
  * tool_call nor model_select, so this check is the only gate this call has.
  *
- * REMAINING GAP (open as of 2026-12-03): compaction blinds that derivation. After
- * a compaction the summarized tool calls leave the model context, so neither this
- * check nor the guard's resume replay can still see a read that was compacted
- * away -- while the summary itself may carry the secret onward. Branch summaries
- * (/tree) are not routed here; they use the selected model, which the guard's
- * model_select gate already covers.
+ * The taint check reads the RAW transcript (getEntries), not the retained
+ * projection, so a secret read that an earlier compaction summarized away is
+ * still seen: the raw entries stay stored, and the summary may carry the secret
+ * onward. The guard's resume replay walks the same raw entries, so the
+ * switch-back-to-remote path is covered by the same property -- compaction
+ * blinds neither of them any more.
+ *
+ * Branch summaries (/tree) are not routed here; they use the selected model,
+ * which the guard's model_select gate already covers.
  */
 import { compact } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";

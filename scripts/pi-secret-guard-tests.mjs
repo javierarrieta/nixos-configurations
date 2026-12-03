@@ -73,7 +73,13 @@ function harness(agentDir, initialModel) {
 		get model() {
 			return model;
 		},
-		sessionManager: { buildContextEntries: () => harness.entries ?? [] },
+		sessionManager: {
+			buildContextEntries: () => harness.projectedEntries ?? harness.entries ?? [],
+			getEntries: () => {
+				if (harness.unreadable) throw new Error("stub: transcript unreadable");
+				return harness.entries ?? [];
+			},
+		},
 		ui: {
 			notify: (message, level) => notes.push({ level, message }),
 			setStatus: (_key, value) => {
@@ -515,6 +521,30 @@ console.log("\nsession lifecycle");
 	check("and the status line says so", h.status() === "secrets in context + REMOTE model");
 }
 
+console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
+{
+	// A secret read that an earlier compaction summarized away: the retained
+	// projection shows only the summary, the raw transcript still holds the
+	// tool call. The summary may carry the secret onward, so a replay that
+	// walked the projection would come back clean and let the next /model
+	// switch ship that summary to a remote provider.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	harness.projectedEntries = [{ message: { role: "user", content: "[compaction summary] read the key per operator request" } }];
+	await h.start("resume", transcriptWithSecret);
+	check(
+		"a compacted-away secret read still taints the resume",
+		h.status() === "secrets in context + REMOTE model",
+	);
+}
+{
+	// Fail closed: an unreadable transcript is exactly the state in which a
+	// secret could be hiding, so "cannot derive" taints rather than clears.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	harness.unreadable = true;
+	await h.start("resume");
+	check("an unreadable transcript fails closed", h.status() === "secrets in context + REMOTE model");
+}
+
 console.log("\ncompaction summarizer is taint-aware");
 {
 	// The summarizer imports the guard's taintFromTranscript by relative path --
@@ -522,13 +552,13 @@ console.log("\ncompaction summarizer is taint-aware");
 	const handlers = {};
 	compaction({ on: (name, fn) => { handlers[name] = fn; } });
 	const event = { preparation: { tokensBefore: 1234 }, customInstructions: undefined, signal: { aborted: false } };
-	const mkCtx = (entries) => {
+	const mkCtx = (entries, projected) => {
 		const registryCalls = [];
 		const notes = [];
 		const ctx = {
 			cwd: "/home/operator/project",
 			model: { provider: "llm01-halogen", id: "halogen-qwen3.8-flash-next" },
-			sessionManager: { buildContextEntries: () => entries },
+			sessionManager: { getEntries: () => entries, buildContextEntries: () => projected ?? entries },
 			modelRegistry: {
 				find: (p, id) => { registryCalls.push(`${p}/${id}`); return undefined; },
 				getApiKeyAndHeaders: async () => ({ ok: false, error: "stub: no auth" }),
@@ -553,6 +583,13 @@ console.log("\ncompaction summarizer is taint-aware");
 	const grepTainted = mkCtx(transcriptWithGrepSecret);
 	const rGrep = await handlers.session_before_compact(event, grepTainted.ctx);
 	check("grep-tainted session also stays on the selected model", grepTainted.registryCalls.length === 0 && rGrep === undefined);
+
+	// A read an earlier compaction summarized away: invisible to the retained
+	// projection, present in the raw transcript -- and the summary may carry
+	// the secret, so this session must not be summarized remotely either.
+	const compacted = mkCtx(transcriptWithSecret, [{ message: { role: "user", content: "[summary] read the key" } }]);
+	const rCompacted = await handlers.session_before_compact(event, compacted.ctx);
+	check("a compacted-away read keeps the summarizer local", compacted.registryCalls.length === 0 && rCompacted === undefined);
 
 	// A clean session tries every candidate in order (the stub catalog answers
 	// none, so it still falls through -- but only after trying opencode-go first).

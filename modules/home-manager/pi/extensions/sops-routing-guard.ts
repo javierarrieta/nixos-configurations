@@ -344,7 +344,8 @@ function secretReasonForToolCall(
 }
 
 /**
- * Re-derive taint from the transcript after a reload, resume or fork.
+ * Re-derive taint from the transcript after a reload, resume, fork, or after an
+ * earlier compaction summarized the read away.
  *
  * `session_start` fires for all three with the previous conversation intact, and
  * pi does not replay tool calls into extension state, so a module-level flag would
@@ -352,10 +353,21 @@ function secretReasonForToolCall(
  * tool-call inputs through the same matcher is the difference between a disclosed
  * limitation and a leak path.
  *
+ * Walks `getEntries()` -- the raw transcript -- NOT `buildContextEntries()`, the
+ * retained projection: compaction removes the summarized tool calls from the
+ * projection, but the raw entries stay stored, so the raw walk does not go blind
+ * when a read is compacted away. That matters because the summary itself may
+ * carry the secret onward: a replay that could no longer see the read would let
+ * the next /model switch ship that summary to a remote provider. The cost --
+ * taint now survives compaction -- lands only on sessions that actually read
+ * secrets, which were already pinned to local models before the compaction; a
+ * clean session compacts clean. Entries from abandoned /tree branches are
+ * included: conservative, and the right direction for a guard.
+ *
  * Only tool-call inputs are replayed, not message prose: a session that merely
- * *discusses* `secrets.dec.yaml` must not come back tainted. If pi's entry shape
- * ever stops matching this walk, the result is "not derived", which is today's
- * behaviour rather than a crash.
+ * *discusses* `secrets.dec.yaml` must not come back tainted. An unreadable or
+ * misshapen transcript fails CLOSED (tainted), the same rule as an unresolvable
+ * recorded grep root: "cannot derive" is exactly the state a secret hides in.
  *
  * EXPORT CONTRACT: compaction-summarizer.ts imports this by relative path from
  * the same extensions directory, so a compaction never ships a tainted
@@ -368,11 +380,11 @@ export function taintFromTranscript(ctx: ExtensionContext): boolean {
 	type Entry = { message?: { role?: string; content?: unknown } };
 	let entries: unknown;
 	try {
-		entries = ctx.sessionManager.buildContextEntries();
+		entries = ctx.sessionManager.getEntries();
 	} catch {
-		return false;
+		return true;
 	}
-	if (!Array.isArray(entries)) return false;
+	if (!Array.isArray(entries)) return true;
 	for (const entry of entries as Entry[]) {
 		const content = entry?.message?.content;
 		if (!Array.isArray(content)) continue;
