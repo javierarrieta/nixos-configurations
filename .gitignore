@@ -20,3 +20,7 @@ __pycache__/
 
 # ggshield local scan cache (config it writes is .gitguardian.yaml, committed)
 .cache_ggshield
+
+# Created by the pi-guard CI job (a symlink to the flake-pinned pi package) and
+# by a local `bun add` while working on the pi extensions.
+node_modules/

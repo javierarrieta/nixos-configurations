@@ -259,3 +259,50 @@ jobs:
           if [ "${hits:-0}" -eq 0 ]; then
             echo "::warning::Nothing substituted from Attic for ${{ matrix.host }}. Expected on the first run against an empty cache; against a warm cache it means extra-trusted-public-keys does not match the cache's signing key."
           fi
+
+  # The pi extensions under modules/home-manager/pi/extensions/ are .ts files no
+  # Nix build ever loads: `nix flake check` never imports them, and every failure
+  # they have is silent. A taint cleared on resume, or an extension that failed to
+  # load at all, looks exactly like a working one until a secret goes to a remote
+  # provider. This job is the only place any of it runs.
+  #
+  # pi comes from the flake's own pin (nixos-unstable's pi-coding-agent), not from
+  # npm: the guard's behaviour is a function of pi's session-entry shape and
+  # provider catalogue, so testing a different version than the hosts run would
+  # test something that is not deployed. The package unpacks to
+  # lib/node_modules/pi-monorepo, and symlinking it under node_modules/ is what
+  # makes the extensions' bare `@earendil-works/pi-coding-agent` import resolve
+  # from the repo tree -- the same layout a host has, where pi sits in the system
+  # profile and the extension dir is a set of links.
+  #
+  # bun comes from the same input for the same reason: it is the runtime that has
+  # to execute a .ts import, and a different one is a different test.
+  pi-guard:
+    name: pi secret-guard tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env: *attic-read-path
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v23
+
+      - name: Resolve pi and bun from the flake's own pins
+        run: |
+          set -euo pipefail
+          expr_for() {
+            printf 'let f = builtins.getFlake "path:%s"; pkgs = import f.inputs.unstable { localSystem = "x86_64-linux"; config.allowUnfree = false; }; in pkgs."%s"' "$GITHUB_WORKSPACE" "$1"
+          }
+          PI=$(nix build --impure --no-link --print-out-paths --expr "$(expr_for pi-coding-agent)")
+          echo "pi: $PI"
+          mkdir -p node_modules/@earendil-works
+          ln -s "$PI/lib/node_modules/pi-monorepo" node_modules/@earendil-works/pi-coding-agent
+          BUN=$(nix build --impure --no-link --print-out-paths --expr "$(expr_for bun)")
+          echo "bun: $BUN"
+          echo "BUN=$BUN/bin/bun" >> "$GITHUB_ENV"
+
+      - name: Behavioural tests (guard + compaction summarizer)
+        run: ./scripts/pi-secret-guard-tests.sh
