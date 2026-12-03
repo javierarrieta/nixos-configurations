@@ -14,10 +14,16 @@ set -uo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 GUARD="$REPO/modules/home-manager/pi/extensions/sops-routing-guard.ts"
+COMPACTION="$REPO/modules/home-manager/pi/extensions/compaction-summarizer.ts"
 TESTS="$REPO/scripts/pi-secret-guard-tests.mjs"
 
 if [ ! -f "$GUARD" ]; then
   echo "guard extension not found at $GUARD" >&2
+  exit 1
+fi
+
+if [ ! -f "$COMPACTION" ]; then
+  echo "compaction extension not found at $COMPACTION" >&2
   exit 1
 fi
 
@@ -31,6 +37,7 @@ fi
 # that has pi; the store glob covers a system where pi is built but not linked.
 CANDIDATES=(
   "${PI_MODULE_DIR:-}"
+  "$REPO/node_modules/@earendil-works/pi-coding-agent"
   "$HOME/.bun/install/global/node_modules/@earendil-works/pi-coding-agent"
   "$(npm root -g 2>/dev/null)/@earendil-works/pi-coding-agent"
   "/run/current-system/sw/lib/node_modules/@earendil-works/pi-coding-agent"
@@ -53,8 +60,36 @@ if [ -z "$MODULE" ]; then
   exit 1
 fi
 
+# The summarizer's opencode-go candidates have to be a subset of
+# piZdrRemoteModels. That list in default.nix is the retention decision --
+# opencode-go also serves retaining endpoints -- and a .ts cannot read a Nix `let`
+# at runtime, so nothing at runtime keeps the two in step. This does: dropping a
+# model from the ZDR list must not leave it summarizing sessions from a stale copy
+# in the extension.
+ZDR_NIX="$REPO/modules/home-manager/pi/default.nix"
+ZDR_DECLARED=$(sed -n '/^  piZdrRemoteModels = \[/,/^  \];/p' "$ZDR_NIX" | grep -o '"[^"]*"' | tr -d '"' | tr '\n' ' ')
+ZDR_USED=$(grep -o '{ provider: "opencode-go", id: "[^"]*" }' "$COMPACTION" | sed 's/.*id: "//; s/".*//; s|^|opencode-go/|')
+if [ -z "$ZDR_USED" ]; then
+  echo "no opencode-go candidates found in $COMPACTION -- the subset check has gone vacuous" >&2
+  echo "(SUMMARIZERS was reformatted; fix this check rather than deleting it)" >&2
+  exit 1
+fi
+ZDR_BAD=""
+for m in $ZDR_USED; do
+  case " $ZDR_DECLARED " in
+    *" $m "*) ;;
+    *) ZDR_BAD="$ZDR_BAD $m" ;;
+  esac
+done
+if [ -n "$ZDR_BAD" ]; then
+  echo "compaction-summarizer.ts offers opencode-go models that are not in piZdrRemoteModels:$ZDR_BAD" >&2
+  echo "Add them to piZdrRemoteModels (a retention decision someone has to read the terms for)," >&2
+  echo "or drop them from SUMMARIZERS in the extension." >&2
+  exit 1
+fi
+
 echo "bun:    $BUN ($($BUN --version 2>/dev/null))"
 echo "module: $MODULE"
 echo "guard:  $GUARD"
 
-GUARD_PATH="$GUARD" PI_MODULE="$MODULE" "$BUN" "$TESTS"
+GUARD_PATH="$GUARD" COMPACTION_PATH="$COMPACTION" PI_MODULE="$MODULE" "$BUN" "$TESTS"

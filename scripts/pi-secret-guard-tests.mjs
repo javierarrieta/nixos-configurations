@@ -14,16 +14,19 @@
 //
 // Design doc: docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
 
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync, chmodSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync, chmodSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const PI_MODULE = process.env.PI_MODULE ?? "@earendil-works/pi-coding-agent";
 const GUARD = process.env.GUARD_PATH;
 if (!GUARD) throw new Error("GUARD_PATH must point at sops-routing-guard.ts");
+const COMPACTION = process.env.COMPACTION_PATH;
+if (!COMPACTION) throw new Error("COMPACTION_PATH must point at compaction-summarizer.ts");
 
 const { isToolCallEventType, discoverAndLoadExtensions } = await import(PI_MODULE);
 const guard = (await import(GUARD)).default;
+const compaction = (await import(COMPACTION)).default;
 
 let pass = 0;
 let fail = 0;
@@ -65,12 +68,26 @@ function harness(agentDir, initialModel) {
 	let model = initialModel;
 	const notes = [];
 	let status = undefined;
+	// Transcript and revert state live in this closure, not on the `harness`
+	// function object. Function-object state is shared by every harness in the
+	// file, so one test's `unreadable = true` silently applied to every later one
+	// -- and a guard test that passes because of test order is worse than no test.
+	let transcript = [];
+	let projected = undefined;
+	let unreadable = false;
+	let setModelFails = false;
 	const ctx = {
 		cwd: "/home/operator/project",
 		get model() {
 			return model;
 		},
-		sessionManager: { buildContextEntries: () => harness.entries ?? [] },
+		sessionManager: {
+			buildContextEntries: () => projected ?? transcript,
+			getEntries: () => {
+				if (unreadable) throw new Error("stub: transcript unreadable");
+				return transcript;
+			},
+		},
 		ui: {
 			notify: (message, level) => notes.push({ level, message }),
 			setStatus: (_key, value) => {
@@ -87,7 +104,7 @@ function harness(agentDir, initialModel) {
 		// nested model_select fires before this resolves.
 		setModel: async (next) => {
 			setModelCalls.push(next);
-			if (harness.setModelFails) return false;
+			if (setModelFails) return false;
 			const previous = model;
 			model = next;
 			await handlers.model_select({ model: next, previousModel: previous, source: "set" }, ctx);
@@ -101,9 +118,22 @@ function harness(agentDir, initialModel) {
 		status: () => status,
 		model: () => model,
 		setModelCalls,
-		start: (reason, entries) => {
-			harness.entries = entries;
+		// Load a transcript into the stub session manager and fire session_start.
+		// `withProjected` is what buildContextEntries returns, so a test can model
+		// an earlier compaction: the raw transcript keeps the tool call, the
+		// retained projection shows only the summary.
+		start: (reason, entries, withProjected) => {
+			transcript = entries ?? [];
+			projected = withProjected;
 			return handlers.session_start({ reason }, ctx);
+		},
+		// Make getEntries throw, the unreadable-transcript case.
+		makeTranscriptUnreadable: () => {
+			unreadable = true;
+		},
+		// Make pi.setModel return false (no auth for the revert target).
+		failSetModel: (value) => {
+			setModelFails = value;
 		},
 		call: async (toolName, input) => {
 			const event = { toolName, toolCallId: "t", input };
@@ -228,7 +258,7 @@ console.log("\nrevert target when model_select has no previous model");
 console.log("\nrevert that does not happen");
 {
 	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
-	harness.setModelFails = true;
+	h.failSetModel(true);
 	await h.start("startup");
 	await h.call("read", { path: "~/.ssh/id_ed25519" });
 	await h.select(REMOTE);
@@ -237,7 +267,6 @@ console.log("\nrevert that does not happen");
 		h.notes.some((n) => n.level === "error" && /did not happen/.test(n.message)),
 	);
 	check("and the session really is still on the remote model", h.model().provider === "remote-hosted");
-	harness.setModelFails = false;
 }
 
 console.log("\nremote provider blocks");
@@ -512,6 +541,143 @@ console.log("\nsession lifecycle");
 	check("and the status line says so", h.status() === "secrets in context + REMOTE model");
 }
 
+console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
+{
+	// A secret read that an earlier compaction summarized away: the retained
+	// projection shows only the summary, the raw transcript still holds the
+	// tool call. The summary may carry the secret onward, so a replay that
+	// walked the projection would come back clean and let the next /model
+	// switch ship that summary to a remote provider.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("resume", transcriptWithSecret, [
+		{ message: { role: "user", content: "[compaction summary] read the key per operator request" } },
+	]);
+	check(
+		"a compacted-away secret read still taints the resume",
+		h.status() === "secrets in context + REMOTE model",
+	);
+}
+{
+	// Fail closed: an unreadable transcript is exactly the state in which a
+	// secret could be hiding, so "cannot derive" taints rather than clears.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	h.makeTranscriptUnreadable();
+	await h.start("resume");
+	check("an unreadable transcript fails closed", h.status() === "secrets in context + REMOTE model");
+}
+
+console.log("\ncompaction summarizer is taint-aware");
+{
+	// The summarizer imports the guard's taintFromTranscript and providerIsLocal by
+	// relative path -- this block is what proves that cross-import resolves and
+	// behaves. providerIsLocal reads models.json, so PI_CODING_AGENT_DIR has to
+	// point at a directory that declares a local provider; left alone it would read
+	// whoever is running the tests' real ~/.pi/agent/models.json and the verdict
+	// would depend on the machine.
+	const sumDir = agentDirWith(["llm01-halogen"]);
+	process.env.PI_CODING_AGENT_DIR = sumDir;
+	const SUM_LOCAL = { provider: "llm01-halogen", id: "halogen-qwen3.8-flash-next" };
+	const SUM_REMOTE = { provider: "remote-hosted", id: "model-b" };
+
+	const handlers = {};
+	compaction({ on: (name, fn) => { handlers[name] = fn; } });
+	const event = { preparation: { tokensBefore: 1234 }, customInstructions: undefined, signal: { aborted: false } };
+
+	/**
+	 * A compaction context. `answers` is what the stub catalog contains; every
+	 * other candidate is missing from it, which is the ordinary case on a machine
+	 * that is not logged into that provider. Auth always fails, so no candidate
+	 * ever reaches compact() and no test can make a network call.
+	 */
+	const mkCtx = (entries, { projected = undefined, model = SUM_LOCAL, answers = [] } = {}) => {
+		const registryCalls = [];
+		const authCalls = [];
+		const notes = [];
+		const ctx = {
+			cwd: "/home/operator/project",
+			model,
+			sessionManager: { getEntries: () => entries, buildContextEntries: () => projected ?? entries },
+			modelRegistry: {
+				find: (p, id) => {
+					const ref = `${p}/${id}`;
+					registryCalls.push(ref);
+					return answers.includes(ref) ? { provider: p, id, baseUrl: `stub://${p}` } : undefined;
+				},
+				getApiKeyAndHeaders: async (m) => {
+					authCalls.push(`${m.provider}/${m.id}`);
+					return { ok: false, error: "stub: no auth" };
+				},
+			},
+			ui: { notify: (message, level) => notes.push({ level, message }) },
+		};
+		return { ctx, registryCalls, authCalls, notes };
+	};
+
+	// Tainted, selected model local: Pi's own summarizer runs, on the local model.
+	const tainted = mkCtx(transcriptWithSecret);
+	const rTainted = await handlers.session_before_compact(event, tainted.ctx);
+	check(
+		"tainted session with a local model tries no remote summarizer",
+		tainted.registryCalls.length === 0 && rTainted === undefined,
+		JSON.stringify(tainted.registryCalls),
+	);
+	check("and the operator is told why", tainted.notes.some((n) => /secret/i.test(n.message)));
+
+	// Tainted, selected model REMOTE: falling through would make Pi summarize with
+	// that remote model, so the only safe answer is to cancel. The guard does not
+	// cover this state -- on a resume it only notifies -- and its own status line
+	// here reads "secrets in context + REMOTE model".
+	const taintedRemote = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+	const rTaintedRemote = await handlers.session_before_compact(event, taintedRemote.ctx);
+	check(
+		"tainted session with a remote model cancels instead of summarizing",
+		taintedRemote.registryCalls.length === 0 && rTaintedRemote?.cancel === true,
+		JSON.stringify({ r: rTaintedRemote, calls: taintedRemote.registryCalls }),
+	);
+	check(
+		"and the refusal names a way out",
+		taintedRemote.notes.some((n) => /secret/i.test(n.message) && /\/new|local model/.test(n.message)),
+		JSON.stringify(taintedRemote.notes),
+	);
+
+	// Same for a secret reached through the grep gate rather than read.
+	const grepTainted = mkCtx(transcriptWithGrepSecret);
+	const rGrep = await handlers.session_before_compact(event, grepTainted.ctx);
+	check("grep-tainted session also stays off the remote summarizers", grepTainted.registryCalls.length === 0 && rGrep === undefined);
+
+	// A read an earlier compaction summarized away: invisible to the retained
+	// projection, present in the raw transcript -- and the summary may carry the
+	// secret, so this session must not be summarized remotely either.
+	const compacted = mkCtx(transcriptWithSecret, {
+		projected: [{ message: { role: "user", content: "[summary] read the key" } }],
+	});
+	const rCompacted = await handlers.session_before_compact(event, compacted.ctx);
+	check("a compacted-away read keeps the summarizer local", compacted.registryCalls.length === 0 && rCompacted === undefined);
+
+	// A clean session tries every candidate in order (the stub catalog answers
+	// none, so it still falls through -- but only after trying opencode-go first).
+	const clean = mkCtx(transcriptClean);
+	const rClean = await handlers.session_before_compact(event, clean.ctx);
+	check(
+		"clean session tries opencode-go first",
+		clean.registryCalls[0] === "opencode-go/glm-5.3",
+		JSON.stringify(clean.registryCalls),
+	);
+	check("and falls through to Pi only when nothing answers", rClean === undefined && clean.registryCalls.length === 4);
+
+	// A candidate the catalog does have is the one auth is asked for -- the loop
+	// gates on find() before spending an auth resolution on it, and the order in
+	// SUMMARIZERS is the order tried.
+	const oneAnswer = mkCtx(transcriptClean, { answers: ["openrouter/deepseek/deepseek-v4.1-flash"] });
+	const rAnswer = await handlers.session_before_compact(event, oneAnswer.ctx);
+	check(
+		"only a catalogued candidate is asked for auth",
+		JSON.stringify(oneAnswer.authCalls) === JSON.stringify(["openrouter/deepseek/deepseek-v4.1-flash"]),
+		JSON.stringify(oneAnswer.authCalls),
+	);
+	check("and a failing auth still falls through to Pi", rAnswer === undefined);
+}
+
 console.log("\nextension loads in pi's own loader");
 {
 	const dir = agentDirWith(["local-selfhosted"]);
@@ -522,6 +688,52 @@ console.log("\nextension loads in pi's own loader");
 	check(
 		"the loader reports a broken extension (the check is sensitive)",
 		loaded.errors.length > 0,
+		JSON.stringify(loaded.errors.map((e) => e.error)),
+	);
+}
+
+console.log("\nboth extensions load together (the cross-import resolves under pi's loader)");
+{
+	// The layout has to be the one home-manager produces, not merely a directory
+	// holding both files. pi realpaths each extension before importing it
+	// (canonicalizePath in dist/utils/paths.js), so what matters is where the
+	// REAL file lives: home-manager installs both from ONE store directory
+	// (piExtensionStoreDir), and the agent dir holds symlinks to it. Copying the
+	// two files side by side would pass with the old one-file-per-store-path
+	// install too, and that is exactly the case that fails in production.
+	const storeDir = mkdtempSync(join(tmpdir(), "pi-extensions-store-"));
+	const dir = agentDirWith(["local-selfhosted"]);
+	const extDir = join(dir, "extensions");
+	mkdirSync(extDir, { recursive: true });
+	copyFileSync(GUARD, join(storeDir, "sops-routing-guard.ts"));
+	copyFileSync(COMPACTION, join(storeDir, "compaction-summarizer.ts"));
+	symlinkSync(join(storeDir, "sops-routing-guard.ts"), join(extDir, "sops-routing-guard.ts"));
+	symlinkSync(join(storeDir, "compaction-summarizer.ts"), join(extDir, "compaction-summarizer.ts"));
+	const loaded = await discoverAndLoadExtensions([], process.cwd(), dir);
+	check(
+		"guard + summarizer load with zero errors from the store layout",
+		loaded.errors.length === 0,
+		JSON.stringify(loaded.errors.map((e) => e.error)),
+	);
+}
+{
+	// The negative control: one directory per file, which is what a per-file
+	// `source` gave each extension before piExtensionStoreDir. If this ever passes,
+	// pi stopped canonicalizing extension paths and the shared store directory is no
+	// longer load-bearing -- worth knowing before anyone undoes it.
+	const a = mkdtempSync(join(tmpdir(), "store-a-"));
+	const b = mkdtempSync(join(tmpdir(), "store-b-"));
+	const dir = agentDirWith(["local-selfhosted"]);
+	const extDir = join(dir, "extensions");
+	mkdirSync(extDir, { recursive: true });
+	copyFileSync(GUARD, join(a, "sops-routing-guard.ts"));
+	copyFileSync(COMPACTION, join(b, "compaction-summarizer.ts"));
+	symlinkSync(join(a, "sops-routing-guard.ts"), join(extDir, "sops-routing-guard.ts"));
+	symlinkSync(join(b, "compaction-summarizer.ts"), join(extDir, "compaction-summarizer.ts"));
+	const loaded = await discoverAndLoadExtensions([], process.cwd(), dir);
+	check(
+		"split store directories fail (the control this whole layout exists for)",
+		loaded.errors.length > 0 && loaded.errors.some((e) => /sops-routing-guard/.test(String(e.error))),
 		JSON.stringify(loaded.errors.map((e) => e.error)),
 	);
 }

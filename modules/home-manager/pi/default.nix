@@ -706,9 +706,51 @@ let
   # reading models.json -- the same generated file pi reads -- so there is exactly
   # one list of providers in the system, not two that a switch must keep in step.
   piExtensionNames = [
-    "compaction-openrouter.ts"
+    "compaction-summarizer.ts"
     "sops-routing-guard.ts"
   ];
+
+  # Extensions this repo declared and no longer does, named so the activation can
+  # delete them. The startup pruner only *reports* undeclared extensions -- right
+  # for a hand-written file this repo does not own, wrong for one it wrote and
+  # renamed, because home-manager does not remove a home.file entry that stopped
+  # being declared and pi keeps loading whatever is on disk.
+  #
+  # compaction-openrouter.ts is that case, and it is not cosmetic. Pi keeps the
+  # LAST session_before_compact handler result (ExtensionRunner.emit overwrites
+  # `result` for each handler that returns one), and the old file has no taint
+  # gate: it answers every compaction with a remote OpenRouter summary and
+  # silently overrides the taint-aware summarizer, in whichever order the two
+  # load. The content is in git, so deleting it loses nothing.
+  piRetiredExtensionNames = [ "compaction-openrouter.ts" ];
+
+  # Both extension files are installed from ONE store path, not one per file.
+  #
+  # Why: compaction-summarizer.ts imports `taintFromTranscript` from
+  # ./sops-routing-guard.ts, and pi canonicalizes an extension path with
+  # realpathSync before loading it (canonicalizePath in dist/utils/paths.js,
+  # called by core/extensions/loader.js). `source = ./extensions/${n}` gives each
+  # file its own store path, so the summarizer's realpath sits alone in
+  # /nix/store/<hash>-compaction-summarizer.ts and the sibling import resolves to
+  # a file that is not there. pi does not fail a switch over that -- it reports a
+  # failed extension and loads the rest -- so the symptom is a silently missing
+  # taint gate, the worst failure this pair can have.
+  #
+  # cp, not a symlink: the files have to be real files in $out. A link back to the
+  # single-file store path would be realpath'd straight back to that directory and
+  # undo the whole point.
+  piExtensionStoreDir = pkgs.runCommand "pi-extensions" { } (
+    ''
+      mkdir -p "$out"
+    ''
+    + lib.concatMapStringsSep "\n" (
+      n:
+      let
+        p = ./extensions/${n};
+      in
+      ''cp ${p} "$out/${n}"''
+    ) piExtensionNames
+  );
 
   # Extensions another tool owns: it installs them and it updates them in place,
   # so this repo names them without linking them. Deliberately *not* added to
@@ -741,7 +783,9 @@ let
     map (
       n:
       lib.nameValuePair ".pi/agent/extensions/${n}" {
-        source = ./extensions/${n};
+        # From piExtensionStoreDir, not ./extensions/${n} -- one store path per
+        # file breaks the sibling import; see the note there.
+        source = "${piExtensionStoreDir}/${n}";
         # The live ~/.pi/agent/extensions entries were hand-written regular files
         # before this was declared; Home Manager refuses to replace anything that
         # is not its own symlink without this.
@@ -934,6 +978,19 @@ in
               done
             )
           fi
+
+          # Retired extensions this repo wrote, deleted before the report below
+          # runs -- otherwise the same switch prints "undeclared pi extension" for
+          # a file it is about to remove. Reporting is not enough for these: see
+          # piRetiredExtensionNames. Guarded on DRY_RUN because it writes.
+          for _n in ${lib.concatStringsSep " " piRetiredExtensionNames}; do
+            if [ -e "$_pi_agent_dir/extensions/$_n" ] || [ -L "$_pi_agent_dir/extensions/$_n" ]; then
+              if [ -z "''${DRY_RUN:-}" ]; then
+                rm -f "$_pi_agent_dir/extensions/$_n"
+                echo "piAgentConfig: removed retired extension $_pi_agent_dir/extensions/$_n (this repo declared it until it was renamed; the content is in git)" >&2
+              fi
+            fi
+          done
 
           # Same rule for extensions, but reported instead of deleted: an
           # extension is code somebody wrote, and rm -rf on switch is the wrong

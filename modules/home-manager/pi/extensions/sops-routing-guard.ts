@@ -188,6 +188,27 @@ function isLocalProvider(provider: string | undefined): boolean {
 	return provider !== undefined && (localProviders ?? new Set(readLocalProviders().providers)).has(provider);
 }
 
+/**
+ * EXPORT CONTRACT (2/2, with `taintFromTranscript` below): the same predicate the
+ * live gate uses, for the compaction summarizer.
+ *
+ * Unlike `isLocalProvider`, this always re-reads models.json instead of using the
+ * module-level cache. That cache is per module *instance*, and pi loads this file
+ * twice -- once as the guard extension, once as the summarizer's import, each
+ * through its own jiti instance (`moduleCache: false` in
+ * core/extensions/loader.js). The copy the summarizer holds never sees a
+ * `session_start`, so its cache would freeze at whatever models.json said when
+ * the first compaction ran and go stale across a home-manager switch. One file
+ * read per compaction is not a cost worth that bug.
+ *
+ * Anything else exported here inherits the same rule: it must be a pure function
+ * of its arguments and the filesystem, never of this module's state.
+ */
+export function providerIsLocal(provider: string | undefined): boolean {
+	if (provider === undefined) return false;
+	return new Set(readLocalProviders().providers).has(provider);
+}
+
 /** What to suggest when a read is blocked: a provider that is actually local here. */
 function localHint(): string {
 	const names = localProviders ? [...localProviders] : [];
@@ -344,7 +365,8 @@ function secretReasonForToolCall(
 }
 
 /**
- * Re-derive taint from the transcript after a reload, resume or fork.
+ * Re-derive taint from the transcript after a reload, resume, fork, or after an
+ * earlier compaction summarized the read away.
  *
  * `session_start` fires for all three with the previous conversation intact, and
  * pi does not replay tool calls into extension state, so a module-level flag would
@@ -352,21 +374,40 @@ function secretReasonForToolCall(
  * tool-call inputs through the same matcher is the difference between a disclosed
  * limitation and a leak path.
  *
+ * Walks `getEntries()` -- the raw transcript -- NOT `buildContextEntries()`, the
+ * retained projection: compaction removes the summarized tool calls from the
+ * projection, but the raw entries stay stored, so the raw walk does not go blind
+ * when a read is compacted away. That matters because the summary itself may
+ * carry the secret onward: a replay that could no longer see the read would let
+ * the next /model switch ship that summary to a remote provider. The cost --
+ * taint now survives compaction -- lands only on sessions that actually read
+ * secrets, which were already pinned to local models before the compaction; a
+ * clean session compacts clean. Entries from abandoned /tree branches are
+ * included: conservative, and the right direction for a guard.
+ *
  * Only tool-call inputs are replayed, not message prose: a session that merely
- * *discusses* `secrets.dec.yaml` must not come back tainted. If pi's entry shape
- * ever stops matching this walk, the result is "not derived", which is today's
- * behaviour rather than a crash.
+ * *discusses* `secrets.dec.yaml` must not come back tainted. An unreadable or
+ * misshapen transcript fails CLOSED (tainted), the same rule as an unresolvable
+ * recorded grep root: "cannot derive" is exactly the state a secret hides in.
+ *
+ * EXPORT CONTRACT (1/2, with `providerIsLocal`): compaction-summarizer.ts imports
+ * this by relative path from the same extensions directory, so a compaction never
+ * ships a tainted session's content to a remote summarizer. Renaming or moving
+ * this function breaks that import; pi's loader then reports the summarizer as
+ * failed to load, and scripts/pi-secret-guard-tests.sh fails on the load check.
+ * The import also depends on both files being installed from one store directory
+ * -- see `piExtensionStoreDir` in default.nix.
  */
-function taintFromTranscript(ctx: ExtensionContext): boolean {
+export function taintFromTranscript(ctx: ExtensionContext): boolean {
 	type ContentItem = { type?: string; name?: string; arguments?: Record<string, unknown> };
 	type Entry = { message?: { role?: string; content?: unknown } };
 	let entries: unknown;
 	try {
-		entries = ctx.sessionManager.buildContextEntries();
+		entries = ctx.sessionManager.getEntries();
 	} catch {
-		return false;
+		return true;
 	}
-	if (!Array.isArray(entries)) return false;
+	if (!Array.isArray(entries)) return true;
 	for (const entry of entries as Entry[]) {
 		const content = entry?.message?.content;
 		if (!Array.isArray(content)) continue;

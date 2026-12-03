@@ -196,6 +196,51 @@ closed where the live gate allows -- an unresolvable recorded root taints -- and
 relative root re-resolves against the current cwd at replay time, which §9 bullet 1 marks
 **Accepted**.
 
+The replay walks the raw transcript (`getEntries`), not the retained projection
+(`buildContextEntries`): compaction removes summarized tool calls from the
+projection, but the raw entries stay stored, and the summary itself may carry a
+secret onward -- a replay that could no longer see a compacted-away read would let
+the next `/model` switch ship that summary to a remote provider. The cost, taint
+surviving compaction, lands only on sessions that actually read secrets (already
+pinned to local models); a clean session compacts clean, which is why "taint on any
+compaction" was rejected. An unreadable or misshapen transcript fails closed, the
+same rule as an unresolvable recorded grep root. `getEntries` is what the flake's pin
+ships (measured 2026-12-03: nixos-unstable `pi-coding-agent` 1.7.0, and
+`ReadonlySessionManager` picks it), and a pi without it would take the fail-closed
+branch -- every session tainted, which is annoying in the safe direction rather than
+leaky. The compaction summarizer
+(`compaction-summarizer.ts`) re-derives taint through this same function before
+trying any remote summarizer, so neither path can be blinded by a compaction.
+
+The summarizer does not fall through to Pi when the session is tainted and the
+selected model is remote. Pi's default summarizer uses the selected model, so
+falling through would be the summarizer extension making the exact remote call it
+exists to refuse, and the guard cannot cover that state: it refuses *switches* out
+of a tainted session, and a resume that comes back tainted with a remote model
+already selected only produces a notification (the status line reads "secrets in
+context + REMOTE model"). So the handler asks the guard's `providerIsLocal` and,
+when the selected provider is not local, returns `cancel`. The cost is a refused
+compaction -- an overflow-triggered one fails and says so -- against the
+alternative of shipping the summary onward. The notify names the remedy: switch to
+a local model and `/compact`, or start `/new`.
+
+That cross-extension import is load-bearing and has a layout requirement. pi
+canonicalizes (realpaths) an extension path before importing it, so the two files
+have to be siblings *after* realpath. Installing each as its own store path -- what
+`source = ./extensions/<name>` does -- puts each in a private directory and the
+import fails, and pi reports a failed extension rather than failing the switch, so
+the symptom is a silently missing taint gate. `piExtensionStoreDir` therefore
+copies both files into one store directory and `piExtensionFiles` links from it.
+The loader test asserts both halves: the shared layout loads clean, and split
+directories fail.
+
+Renaming an extension is not enough on its own. Home-manager does not remove a
+`home.file` entry that stopped being declared and the startup pruner only *reports*
+undeclared extensions, so `compaction-openrouter.ts` would have stayed on disk and
+kept answering `session_before_compact` -- and pi keeps the last handler result,
+so an ungated remote OpenRouter summary would have overridden the taint-aware one.
+`piRetiredExtensionNames` names such files and the activation deletes them.
+
 ### 6.2 `modules/home-manager/pi/default.nix`
 
 - `piZdrRemoteModels` — the four `opencode-go` ids the operator treats as ZDR:
@@ -203,7 +248,17 @@ relative root re-resolves against the current cwd at replay time, which §9 bull
   by whoever reads the provider's terms.
 - `settings.enabledModels` — derived local patterns + the ZDR list + `pi.extraEnabledModels`.
 - `piExtensionNames += "sops-routing-guard.ts"` so the pruner does not delete it.
+- `piExtensionStoreDir` — both extension files installed from one store path, so the
+  summarizer's sibling import of the guard resolves after pi realpaths them (§6.1).
+- `piRetiredExtensionNames` — extensions this repo declared and renamed; the activation
+  deletes them instead of only reporting them (§6.1).
 - `packages += "npm:pi-secret-guard@1.2.15"`.
+
+The summarizer's `opencode-go` candidate list is a copy of `piZdrRemoteModels`, not a
+ derivation of it -- a `.ts` cannot read a Nix `let` at runtime. `scripts/
+ pi-secret-guard-tests.sh` fails when an `opencode-go` id appears in `SUMMARIZERS`
+ without also being in `piZdrRemoteModels`, so a retention decision made in Nix cannot
+ be quietly contradicted by a stale copy in the extension.
 
 The first version also generated `extensions/sops-routing-guard/config.json` and carried
 two per-host escape hatches (`pi.secretGuardLocalProviders`, and `pi.extraEnabledModels`
