@@ -162,7 +162,10 @@ documentation. The classes they cover:
   `kubectl get secret`, and `vault read`.
 
 For `bash` the command is matched against the command table, then split on shell syntax
-and each token tested as a path. The split class does not break on `/`, so
+and each token tested as a path. The command table matches a stripped copy of the
+command in which quoted **data** is blanked (`stripQuotedData`, §9 bullet 5), while the
+path split uses the raw text, so a quoted path like `cat ".env"` still taints. The
+split class does not break on `/`, so
 `$HOME/.ssh/id_ed25519` arrives as the single token `HOME/.ssh/id_ed25519` — the `$` is
 a separator, the slashes are not. The token still contains `.ssh/` and ends in
 `id_ed25519`, so the anchored patterns hit without any component splitting.
@@ -402,19 +405,31 @@ it), or **deferred** (§12).
    `("vault read")`. The `cd env` this bullet originally cited is the rare spelling;
    the common one in agent work is a compound one-liner with a quoted label. So the
    command-phrase table runs against the command with quoted **data** blanked out
-   (`stripQuotedData`), which clears that class. A quoted argument to a program
-   introducer (`bash -c`, `python3 -c`, `nix-shell --run`) is code, not data, so its
-   bare words survive and `bash -c 'printenv'` still taints. The **path** arm reads the
+   (`stripQuotedData`), which clears that class. The scanner fails **closed**: a
+   quoted argument is blanked only when something proves what it is. A quoted
+   argument to a program introducer (`bash -c`, `python3 -c`, `nix-shell --run`) is
+   code, not data, so its bare words survive and `bash -c 'printenv'` still taints;
+   a quoted argument to a data introducer (`echo`, `printf`, `grep`/`rg`,
+   `git commit -m`) is blanked; anything else quoted -- any other runner's quoted
+   argument -- is kept as written and still taints. An earlier revision of this fix
+   blanked unknown quoted text instead, which silently unblocked `ssh host
+   'printenv'`, `bash -lc 'printenv'`, `sh -lc 'sops -d secrets.yaml'`, `docker exec
+   web 'printenv'`, `nix develop -c 'printenv'` and every other runner outside a
+   fixed list; the fail-closed default is what pins them. The **path** arm reads the
    raw command regardless, because `cat ".env"` is still `cat`ting `.env`.
    Residuals, all accepted:
-   - A phrase in an unquoted data position still matches (`grep -rn gh auth token docs/`),
+   - A phrase in an unquoted data position still matches (`grep -rn printenv docs/`),
      and so does `cd env`. Over-taint -- the safe side.
-   - Clearing the scanner case means blanking the literals nested *inside* a program
-     body, so a command written as a nested literal is blanked too:
+   - The only new false-negative class versus scanning raw text is a secret phrase
+     nested as a literal *inside* a recognized program body: clearing the scanner
+     case means blanking the literals nested inside a program body, so a command
+     written as one is blanked too --
      `python3 -c 'subprocess.run("sops -d f", shell=True)'` and
-     `awk 'BEGIN{system("printenv")}'` no longer taint. Same class as bullet 3 -- an
-     evasive caller was never stopped -- and the honest version of that is rare beside
-     the quoted-label version, which was routine.
+     `node -e 'execSync("printenv")'` no longer taint. Same class as bullet 3 -- an
+     evasive caller was never stopped -- and the honest version of that is rare
+     beside the quoted-label version, which was routine. (`awk 'BEGIN{system(...)}'`
+     is *not* in this class: awk's bare quoted program is not a recognized
+     introducer, so it is kept as written and taints.)
    - The `coder external-auth access-token github` probe that this repo's `AGENTS.md`
      prescribes still taints, and deliberately: it is a credential fetch whose safety
      depends on the caller not printing the result. Unresolved -- see §12.
@@ -438,7 +453,7 @@ it), or **deferred** (§12).
 All of it is reproducible from the repo.
 
 ```
-scripts/pi-secret-guard-tests.sh          # 119 behavioural checks
+scripts/pi-secret-guard-tests.sh          # 131 behavioural checks
 nix flake check --no-build                # rc 0
 nix build --no-link --impure --expr \
   'builtins.getFlake (toString ./.).homeConfigurations.<host>.activationPackage'
@@ -447,7 +462,7 @@ nix build --no-link --impure --expr \
 `scripts/pi-secret-guard-tests.sh` needs `bun` and a resolvable copy of pi (it looks in
 the usual global-install locations; `PI_MODULE_DIR` overrides). It builds a temp agent
 directory with a synthetic `models.json`, so no real provider, path or model is touched.
-The 119 checks cover: the provider set coming from `models.json`; a missing or empty
+The 131 checks cover: the provider set coming from `models.json`; a missing or empty
 `models.json` blocking everything and announcing itself; local allow plus taint; the
 refusal and single revert on a tainted model switch; the revert fallback when
 `previousModel` is absent; a `setModel` returning `false` being reported; twelve blocked
@@ -461,7 +476,10 @@ omitted path falling back to the cwd, and the below-top-level hole asserted as a
 eight ordinary-work cases; the quoted-data rule from both sides -- a quoted pattern
 phrase, a quoted section label and a scanner script holding `"vault read"` all pass,
 while `bash -c 'printenv'`, `nix-shell --run 'printenv'` and a quoted `~/.ssh/id_ed25519`
-still taint, and a transcript whose only flagged calls quoted a phrase replays clean; the full session lifecycle including `reload`, `resume` and
+still taint, and the fail-closed default is pinned on the runners the blank-by-default
+revision let through (`ssh host 'printenv'`, `bash -lc 'printenv'`, `docker exec web
+'printenv'`, `nix develop -c 'printenv'`, `awk 'BEGIN{system("printenv")}'`); and a
+transcript whose only flagged calls quoted a phrase replays clean; the full session lifecycle including `reload`, `resume` and
 `fork` re-derivation from recorded `read` and `grep` calls, replay failing closed on a
 recorded grep whose root can no longer be resolved, a clean transcript not coming
 back tainted, and prose that merely names a secret file not tainting; and a negative

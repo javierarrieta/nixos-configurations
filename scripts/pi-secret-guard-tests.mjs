@@ -497,6 +497,9 @@ console.log("\nquoted literals are data, not commands");
 		// Expansion has never been visible to this guard (design doc §9.4); asserted
 		// here so the limit is on the record rather than a surprise.
 		'echo "$env"',
+		// Data introducers beyond echo/printf: a commit message and a bare printf.
+		'git commit -m "feat: add env parsing"',
+		"printf 'printenv\\n'",
 	];
 	for (const command of allowed) {
 		check(`allows ${JSON.stringify(command)}`, (await h.call("bash", { command })) === undefined);
@@ -526,6 +529,23 @@ console.log("\nquoted literals are data, not commands");
 		// A path inside an interpreter's code body: the phrase arm blanks the nested
 		// literal, the path arm still sees it in the raw command.
 		`python3 -c 'open("/home/operator/.ssh/id_ed25519").read()'`,
+		// Fail-closed default: a runner outside the program-introducer list keeps its
+		// quoted argument as written, so all of these still taint. A blank-by-default
+		// revision of stripQuotedData let every one of these through (review of #205).
+		"ssh host 'printenv'",
+		"bash -lc 'printenv'",
+		"sh -lc 'sops -d secrets.yaml'",
+		"docker exec web 'printenv'",
+		"kubectl exec pod -- 'printenv'",
+		"nix develop -c 'printenv'",
+		"watch 'printenv'",
+		"find . -exec 'printenv' ';'",
+		// The $-double-quote branch in the taint direction: the literal is kept
+		// because it can expand.
+		'sops -d "$SECRETS"',
+		// awk's bare quoted program is not a recognized introducer at top level, so
+		// it is kept as written -- this pins the re-taint.
+		`awk 'BEGIN{system("printenv")}'`,
 	];
 	for (const command of blocked) {
 		check(`blocks ${JSON.stringify(command)}`, (await h.call("bash", { command })) !== undefined);

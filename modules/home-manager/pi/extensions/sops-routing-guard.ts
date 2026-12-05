@@ -265,7 +265,12 @@ function secretPathReason(candidate: string, cwd: string): string | undefined {
  * A false taint is the expensive direction -- it survives resume and fork, and the
  * only way out is `/new`.
  *
- * Three cases, and the first is why this is a scanner rather than one regex:
+ * The scanner fails *closed*: quoted text is blanked only when something proves it
+ * is data or proves it is a program, and is otherwise kept exactly as written. An
+ * earlier revision blanked everything the program-introducer list did not recognise,
+ * which silently unblocked `ssh host 'printenv'`, `bash -lc 'printenv'`,
+ * `docker exec web 'printenv'` and every other runner outside the list -- the
+ * fail-open direction this comment now rules out. Four cases:
  *
  * - A backtick body, or a quoted argument to a flag that introduces a program
  *   (`bash -c`, `python3 -c`, `nix-shell --run`), is a *program*, not data. Its
@@ -276,19 +281,33 @@ function secretPathReason(candidate: string, cwd: string): string | undefined {
  *   invocation shape, so a quoted arg there really is a command.
  * - A double-quoted literal containing `$` or a backtick can expand, so it is left
  *   as written rather than blanked.
- * - Anything else quoted is data and becomes a space.
+ * - A quoted argument to a command that prints or searches its arguments (`echo`,
+ *   `printf`, `grep`, `rg`) or to a message flag (`git commit -m`) is data and
+ *   becomes a space.
+ * - Anything else quoted -- any other runner's quoted argument -- is kept as
+ *   written, so `ssh host 'printenv'`, `bash -lc 'printenv'`, `docker exec web
+ *   'printenv'`, `nix develop -c 'printenv'` and `awk 'BEGIN{system("printenv")}'`
+ *   all still taint, exactly as they did before blanking existed. Unknown is never
+ *   assumed to be data.
  *
- * Residuals. A phrase in an *unquoted* data position still matches
- * (`grep -rn gh\ auth\ token docs/`); that over-taints, which is the safe side. The
- * other direction is the price of treating a program body as code: a nested literal
- * inside one that is itself a command (`python3 -c 'run("sops -d f", shell=True)'`,
- * `awk 'BEGIN{system("printenv")}'`) is blanked rather than matched, so it no longer
- * taints. That is the expensive direction, accepted deliberately: it is the same
- * text-matching class the design doc already gives up on evasive callers, and it is
- * rarer in honest use than the quoted-label case this exists to clear.
+ * Residuals. The only new false-negative class versus scanning raw text is a secret
+ * phrase nested as a literal *inside* a recognized program body:
+ * `python3 -c 'subprocess.run("sops -d f", shell=True)'` and
+ * `node -e 'execSync("printenv")'` are blanked and no longer taint. That is the
+ * expensive direction, accepted deliberately: it is the same text-matching class
+ * the design doc already gives up on evasive callers, and it is rarer in honest use
+ * than the quoted-label case this exists to clear. A phrase in an *unquoted* data
+ * position still matches (`grep -rn printenv docs/`); that over-taints, which is
+ * the safe side.
  */
-const PROGRAM_ARG_FLAGS = new Set(["-c", "-e", "-E", "-ec", "--eval", "--run", "--command", "--cmd", "--expression"]);
+const PROGRAM_ARG_FLAGS = new Set(["-c", "-e", "-ec", "--eval", "--run", "--expression"]);
 const INTERPRETER_NAME = /\b(?:[\w.-]*sh|python[23]?|pypy|node(?:js)?|deno|bun|perl|ruby|php|lua|awk|gawk|mawk|sed)\b/;
+/** Flags whose quoted argument is a message or label, never a program to run. */
+const DATA_ARG_FLAGS = new Set(["-m", "--message"]);
+/** Commands that print or search their arguments, so a quoted argument is data. */
+const DATA_ARG_COMMANDS = new Set(["echo", "printf", "print", "grep", "egrep", "fgrep", "rg", "ag"]);
+/** Shell syntax that starts a new command word, for finding the current segment's. */
+const COMMAND_BREAK = /[;|&\n()`]/;
 
 /** Does the text before a quote end in a flag whose argument is a program to run? */
 function introducesProgram(before: string): boolean {
@@ -297,12 +316,25 @@ function introducesProgram(before: string): boolean {
 	const flag = last[1];
 	if (!PROGRAM_ARG_FLAGS.has(flag)) return false;
 	// `-c` and `-e` are also "here is a pattern" flags (`grep -e 'x'`), so they only
-	// count next to something that runs a program. `--run` and `--command` are
+	// count next to something that runs a program. `--run` and `--expression` are
 	// unambiguous on their own.
 	return flag.startsWith("--") || INTERPRETER_NAME.test(before);
 }
 
-function stripQuotedData(command: string): string {
+/** Is the text before a quote one that makes its argument data to print or search? */
+function introducesData(before: string): boolean {
+	const last = before.match(/(\S+)\s*$/);
+	if (last && DATA_ARG_FLAGS.has(last[1])) return true;
+	// The current segment's command word decides too: in
+	// `printf "%s\n" "printenv is dangerous"` the token before the second literal
+	// is the first literal, not `printf`. Only the segment after the last shell
+	// separator counts, so `echo x; ssh host 'printenv'` cannot borrow `echo`.
+	const segment = before.split(COMMAND_BREAK).pop() ?? "";
+	const word = segment.match(/^\s*([\w./-]+)/);
+	return word !== null && DATA_ARG_COMMANDS.has(word[1].replace(/^.*\//, ""));
+}
+
+function stripQuotedData(command: string, inProgramBody = false): string {
 	let out = "";
 	let i = 0;
 	while (i < command.length) {
@@ -319,7 +351,11 @@ function stripQuotedData(command: string): string {
 				end += 2;
 				continue;
 			}
-			if (c === "\n" && quote === "'") break; // a single quote never spans a line
+			// POSIX single quotes *can* span a newline; what this scanner does is end
+			// the scan at the first newline, so the rest of a multi-line body is then
+			// scanned as top-level text. The error direction is tainting, which is the
+			// safe one.
+			if (c === "\n" && quote === "'") break;
 			if (c === quote) break;
 			end += 1;
 		}
@@ -331,11 +367,17 @@ function stripQuotedData(command: string): string {
 		}
 		const body = command.slice(i + 1, end);
 		if (quote === "`" || introducesProgram(command.slice(0, i))) {
-			out += " " + stripQuotedData(body) + " ";
+			out += " " + stripQuotedData(body, true) + " ";
 		} else if (quote === '"' && /[$`]/.test(body)) {
 			out += command.slice(i, end + 1); // expands, so it stays under its own text
-		} else {
+		} else if (inProgramBody || introducesData(command.slice(0, i))) {
+			// Inside a program body a literal that is not itself a nested program is
+			// string data; at top level a data introducer makes its quoted argument data.
 			out += " ";
+		} else {
+			// Fail-closed default: an unknown runner's quoted argument is scanned as
+			// written, exactly as it was before blanking existed.
+			out += command.slice(i, end + 1);
 		}
 		i = end + 1;
 	}
