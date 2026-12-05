@@ -386,10 +386,38 @@ it), or **deferred** (§12).
 4. **Expansion is invisible.** `echo $TOKEN` and `$(...)` never show their value to a
    guard that reads command text. `printenv` and `export -p` are blocked because they are
    a common way to dump the environment, not because the class is covered. **Accepted.**
-5. **Overmatch costs ordinary work.** `sops` plus any flag containing a `d` is treated as
-   a decrypt; bare `env` matches `cd env`; `.env([.#]|$)` blocks `.env.example`.
-   **Accepted** — each is a refusal the operator can see and route around, which is the
-   cheap direction compared with a silent leak.
+5. **Overmatch costs ordinary work, and on the taint side it is not a refusal.** `sops`
+   plus any flag containing a `d` is treated as a decrypt; bare `env` matches `cd env`;
+   `.env([.#]|$)` blocks `.env.example`. Under a remote provider each of those is a
+   refusal the operator can see and route around, which is the cheap direction. Under a
+   local provider the same match is not a refusal at all -- it taints the session, and
+   the cost is deferred: the next `/model` switch is refused with "this session read
+   secrets", and a tainted session on a remote model cannot compact at all
+   (`session_before_compact` cancels; it announces the reason first, so this is visible,
+   but it is the expensive half).
+
+   Measured on a real session (2026-12-05): 5 tainting tool calls, 0 secrets disclosed.
+   Two were a pattern phrase inside a quoted section label -- `echo "--- DATABASE_URL
+   env ---"` -- and one was a scanner script whose own pattern table held
+   `("vault read")`. The `cd env` this bullet originally cited is the rare spelling;
+   the common one in agent work is a compound one-liner with a quoted label. So the
+   command-phrase table runs against the command with quoted **data** blanked out
+   (`stripQuotedData`), which clears that class. A quoted argument to a program
+   introducer (`bash -c`, `python3 -c`, `nix-shell --run`) is code, not data, so its
+   bare words survive and `bash -c 'printenv'` still taints. The **path** arm reads the
+   raw command regardless, because `cat ".env"` is still `cat`ting `.env`.
+   Residuals, all accepted:
+   - A phrase in an unquoted data position still matches (`grep -rn gh auth token docs/`),
+     and so does `cd env`. Over-taint -- the safe side.
+   - Clearing the scanner case means blanking the literals nested *inside* a program
+     body, so a command written as a nested literal is blanked too:
+     `python3 -c 'subprocess.run("sops -d f", shell=True)'` and
+     `awk 'BEGIN{system("printenv")}'` no longer taint. Same class as bullet 3 -- an
+     evasive caller was never stopped -- and the honest version of that is rare beside
+     the quoted-label version, which was routine.
+   - The `coder external-auth access-token github` probe that this repo's `AGENTS.md`
+     prescribes still taints, and deliberately: it is a credential fetch whose safety
+     depends on the caller not printing the result. Unresolved -- see §12.
 6. **Taint is per process.** A delegated subagent runs its own pi with its own copy of
    the extension, so its own reads are gated by its own model — but a child reading under
    a local model can hand content back to a parent already on a remote model.
@@ -410,7 +438,7 @@ it), or **deferred** (§12).
 All of it is reproducible from the repo.
 
 ```
-scripts/pi-secret-guard-tests.sh          # 83 behavioural checks
+scripts/pi-secret-guard-tests.sh          # 119 behavioural checks
 nix flake check --no-build                # rc 0
 nix build --no-link --impure --expr \
   'builtins.getFlake (toString ./.).homeConfigurations.<host>.activationPackage'
@@ -419,7 +447,7 @@ nix build --no-link --impure --expr \
 `scripts/pi-secret-guard-tests.sh` needs `bun` and a resolvable copy of pi (it looks in
 the usual global-install locations; `PI_MODULE_DIR` overrides). It builds a temp agent
 directory with a synthetic `models.json`, so no real provider, path or model is touched.
-The 83 checks cover: the provider set coming from `models.json`; a missing or empty
+The 119 checks cover: the provider set coming from `models.json`; a missing or empty
 `models.json` blocking everything and announcing itself; local allow plus taint; the
 refusal and single revert on a tainted model switch; the revert fallback when
 `previousModel` is absent; a `setModel` returning `false` being reported; twelve blocked
@@ -430,7 +458,10 @@ pi's `@` prefix, pi's lexical `..` collapsing and `file://` roots, a directory t
 cannot be listed being refused fail-closed, a cwd whose name matches the table not
 poisoning a clean root, an
 omitted path falling back to the cwd, and the below-top-level hole asserted as allowed;
-eight ordinary-work cases; the full session lifecycle including `reload`, `resume` and
+eight ordinary-work cases; the quoted-data rule from both sides -- a quoted pattern
+phrase, a quoted section label and a scanner script holding `"vault read"` all pass,
+while `bash -c 'printenv'`, `nix-shell --run 'printenv'` and a quoted `~/.ssh/id_ed25519`
+still taint, and a transcript whose only flagged calls quoted a phrase replays clean; the full session lifecycle including `reload`, `resume` and
 `fork` re-derivation from recorded `read` and `grep` calls, replay failing closed on a
 recorded grep whose root can no longer be resolved, a clean transcript not coming
 back tainted, and prose that merely names a secret file not tainting; and a negative
@@ -506,9 +537,16 @@ Open, in the order they should be taken:
    worst state is the current one, where the list looks like a policy.
 2. **Operator override with a record.** A `pi.registerCommand` that clears the taint
    behind a confirm, so a knowing override is possible and visible.
-3. **`pi-secret-guard` alias watch.** A load smoke test in CI that asserts the handlers
+3. **Settle the `external-auth` probe against `AGENTS.md`.** The global `AGENTS.md`
+   prescribes `coder external-auth access-token github` as the non-leaking way to check
+   Coder auth state, and the command table taints every session that follows that
+   instruction -- so on any repo where git auth is in play, remote models are gone by
+   default. Either move the probe into a script and allowlist that invocation (trusting
+   the script's current contents, which the guard cannot verify), or keep the taint and
+   say so in `AGENTS.md` so an agent warns before the deferred refusal. §9 bullet 5.
+4. **`pi-secret-guard` alias watch.** A load smoke test in CI that asserts the handlers
    registered, not merely that loading raised — the harness here already shows a broken
    named import is *not* reported as a load error.
-4. **ZDR provenance.** The four ids are an assertion. If opencode publishes a
+5. **ZDR provenance.** The four ids are an assertion. If opencode publishes a
    machine-readable retention flag, `piZdrRemoteModels` should be derived from it.
-5. **Payload gate** — §9 bullet 8, deferred with its reason.
+6. **Payload gate** — §9 bullet 8, deferred with its reason.

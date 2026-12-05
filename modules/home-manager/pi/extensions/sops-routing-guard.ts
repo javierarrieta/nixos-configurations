@@ -140,10 +140,10 @@ const SECRET_PATH_PATTERNS: Array<{ re: RegExp; why: string }> = [
 
 /**
  * Commands that put secrets into a tool result without naming a path this guard
- * would recognise. Each is matched against the raw command text. The `sops` rule
- * matches any flag containing a `d`, not specifically a decrypt flag, so
- * `sops -e f --output-dir out` is blocked as a false positive; that direction is
- * the cheap one.
+ * would recognise. Each is matched against the command text with quoted *data*
+ * blanked out -- see `stripQuotedData`. The `sops` rule matches any flag containing
+ * a `d`, not specifically a decrypt flag, so `sops -e f --output-dir out` is
+ * blocked as a false positive; that direction is the cheap one.
  */
 const SECRET_COMMAND_PATTERNS: Array<{ re: RegExp; why: string }> = [
 	{ re: /\bsops\b[^|;&\n]*\s-{1,2}[a-z]*d[a-z]*\b/i, why: "sops decryption" },
@@ -255,11 +255,104 @@ function secretPathReason(candidate: string, cwd: string): string | undefined {
 	return undefined;
 }
 
+/**
+ * Quoted text is a name for data, not a command being run, so the command-phrase
+ * table runs against a version of the command with quoted data blanked out.
+ * Without this, an ordinary compound one-liner taints a session for *mentioning* a
+ * pattern phrase: `echo "--- DATABASE_URL env ---"` matched the environment-dump
+ * rule, and a scanner script whose own table held `("vault read")` matched the
+ * vault rule. Measured on a real session: 5 tainting calls, 0 secrets disclosed.
+ * A false taint is the expensive direction -- it survives resume and fork, and the
+ * only way out is `/new`.
+ *
+ * Three cases, and the first is why this is a scanner rather than one regex:
+ *
+ * - A backtick body, or a quoted argument to a flag that introduces a program
+ *   (`bash -c`, `python3 -c`, `nix-shell --run`), is a *program*, not data. Its
+ *   bare words are kept, so `bash -c 'printenv'` still taints, and only the
+ *   literals nested inside it are blanked -- which is what lets
+ *   `python3 -c 'TABLE = [("vault read")]'` pass while `bash -c 'printenv'` does
+ *   not. `nix-shell -p <pkg> --run '<command>'` is this repo's own documented
+ *   invocation shape, so a quoted arg there really is a command.
+ * - A double-quoted literal containing `$` or a backtick can expand, so it is left
+ *   as written rather than blanked.
+ * - Anything else quoted is data and becomes a space.
+ *
+ * Residuals. A phrase in an *unquoted* data position still matches
+ * (`grep -rn gh\ auth\ token docs/`); that over-taints, which is the safe side. The
+ * other direction is the price of treating a program body as code: a nested literal
+ * inside one that is itself a command (`python3 -c 'run("sops -d f", shell=True)'`,
+ * `awk 'BEGIN{system("printenv")}'`) is blanked rather than matched, so it no longer
+ * taints. That is the expensive direction, accepted deliberately: it is the same
+ * text-matching class the design doc already gives up on evasive callers, and it is
+ * rarer in honest use than the quoted-label case this exists to clear.
+ */
+const PROGRAM_ARG_FLAGS = new Set(["-c", "-e", "-E", "-ec", "--eval", "--run", "--command", "--cmd", "--expression"]);
+const INTERPRETER_NAME = /\b(?:[\w.-]*sh|python[23]?|pypy|node(?:js)?|deno|bun|perl|ruby|php|lua|awk|gawk|mawk|sed)\b/;
+
+/** Does the text before a quote end in a flag whose argument is a program to run? */
+function introducesProgram(before: string): boolean {
+	const last = before.match(/(\S+)\s*$/);
+	if (!last) return false;
+	const flag = last[1];
+	if (!PROGRAM_ARG_FLAGS.has(flag)) return false;
+	// `-c` and `-e` are also "here is a pattern" flags (`grep -e 'x'`), so they only
+	// count next to something that runs a program. `--run` and `--command` are
+	// unambiguous on their own.
+	return flag.startsWith("--") || INTERPRETER_NAME.test(before);
+}
+
+function stripQuotedData(command: string): string {
+	let out = "";
+	let i = 0;
+	while (i < command.length) {
+		const quote = command[i];
+		if (quote !== "'" && quote !== '"' && quote !== "`") {
+			out += quote;
+			i += 1;
+			continue;
+		}
+		let end = i + 1;
+		while (end < command.length) {
+			const c = command[end];
+			if (c === "\\" && quote === '"') {
+				end += 2;
+				continue;
+			}
+			if (c === "\n" && quote === "'") break; // a single quote never spans a line
+			if (c === quote) break;
+			end += 1;
+		}
+		if (end >= command.length) {
+			// Unterminated quote (an apostrophe in prose does this): keep the rest as
+			// written. Blanking to end-of-command would erase real commands after it.
+			out += command.slice(i);
+			break;
+		}
+		const body = command.slice(i + 1, end);
+		if (quote === "`" || introducesProgram(command.slice(0, i))) {
+			out += " " + stripQuotedData(body) + " ";
+		} else if (quote === '"' && /[$`]/.test(body)) {
+			out += command.slice(i, end + 1); // expands, so it stays under its own text
+		} else {
+			out += " ";
+		}
+		i = end + 1;
+	}
+	return out;
+}
+
 function secretCommandReason(command: string, cwd: string): string | undefined {
 	if (!command) return undefined;
+	// Phrase arm: quoted data is blanked first, so a phrase that is only *named* does
+	// not read as a command being run.
+	const phrases = stripQuotedData(command);
 	for (const { re, why } of SECRET_COMMAND_PATTERNS) {
-		if (re.test(command)) return why;
+		if (re.test(phrases)) return why;
 	}
+	// Path arm runs on the RAW command: a quoted path is still the file being opened,
+	// so `cat "~/.ssh/id_ed25519"` and `cat ".env"` have to keep tainting. Blanking
+	// quotes here would blind the gate's primary arm.
 	// Split on shell syntax, then test each token as a path. The split class does
 	// NOT break on `/`, so `$HOME/.ssh/id_ed25519` arrives as the single token
 	// `HOME/.ssh/id_ed25519` (the `$` is a separator, the slashes are not). The
