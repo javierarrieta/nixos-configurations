@@ -500,6 +500,11 @@ console.log("\nquoted literals are data, not commands");
 		// Data introducers beyond echo/printf: a commit message and a bare printf.
 		'git commit -m "feat: add env parsing"',
 		"printf 'printenv\\n'",
+		// Pin the accepted false-negative class (design doc §9 bullet 5): a phrase
+		// nested as a literal inside a recognized program body is blanked. Without
+		// these checks a later edit could silently flip the documented residual.
+		`python3 -c 'subprocess.run("sops -d f", shell=True)'`,
+		`node -e 'execSync("printenv")'`,
 	];
 	for (const command of allowed) {
 		check(`allows ${JSON.stringify(command)}`, (await h.call("bash", { command })) === undefined);
@@ -541,11 +546,19 @@ console.log("\nquoted literals are data, not commands");
 		"watch 'printenv'",
 		"find . -exec 'printenv' ';'",
 		// The $-double-quote branch in the taint direction: the literal is kept
-		// because it can expand.
+		// because it can expand. `sops -d "$SECRETS"` matches outside the literal, so
+		// it passes with or without the branch; `echo "printenv $FOO"` is the
+		// discriminating case -- delete the branch and the literal blanks via the
+		// echo-data rule and this clears.
 		'sops -d "$SECRETS"',
+		'echo "printenv $FOO"',
 		// awk's bare quoted program is not a recognized introducer at top level, so
 		// it is kept as written -- this pins the re-taint.
 		`awk 'BEGIN{system("printenv")}'`,
+		// The segment split in introducesData must not let a later runner borrow an
+		// earlier data introducer: the ssh segment decides on its own, so the quoted
+		// printenv is kept as written.
+		"echo x; ssh host 'printenv'",
 	];
 	for (const command of blocked) {
 		check(`blocks ${JSON.stringify(command)}`, (await h.call("bash", { command })) !== undefined);

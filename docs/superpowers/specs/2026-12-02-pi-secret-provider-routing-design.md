@@ -420,7 +420,7 @@ it), or **deferred** (§12).
    Residuals, all accepted:
    - A phrase in an unquoted data position still matches (`grep -rn printenv docs/`),
      and so does `cd env`. Over-taint -- the safe side.
-   - The only new false-negative class versus scanning raw text is a secret phrase
+   - The main new false-negative class versus scanning raw text is a secret phrase
      nested as a literal *inside* a recognized program body: clearing the scanner
      case means blanking the literals nested inside a program body, so a command
      written as one is blanked too --
@@ -430,6 +430,11 @@ it), or **deferred** (§12).
      beside the quoted-label version, which was routine. (`awk 'BEGIN{system(...)}'`
      is *not* in this class: awk's bare quoted program is not a recognized
      introducer, so it is kept as written and taints.)
+   - One known miss beside that class: `introducesData` splits the raw prefix on
+     shell break characters without tracking which ones sat inside an earlier
+     quoted literal, so a runner can borrow a data introducer through it --
+     `ssh host "ps aux | grep" 'printenv'` blanks the second literal and does not
+     taint. Contrived shape, the segment heuristic's one known miss; deferred.
    - The `coder external-auth access-token github` probe that this repo's `AGENTS.md`
      prescribes still taints, and deliberately: it is a credential fetch whose safety
      depends on the caller not printing the result. Unresolved -- see §12.
@@ -453,7 +458,7 @@ it), or **deferred** (§12).
 All of it is reproducible from the repo.
 
 ```
-scripts/pi-secret-guard-tests.sh          # 131 behavioural checks
+scripts/pi-secret-guard-tests.sh          # 135 behavioural checks
 nix flake check --no-build                # rc 0
 nix build --no-link --impure --expr \
   'builtins.getFlake (toString ./.).homeConfigurations.<host>.activationPackage'
@@ -462,7 +467,7 @@ nix build --no-link --impure --expr \
 `scripts/pi-secret-guard-tests.sh` needs `bun` and a resolvable copy of pi (it looks in
 the usual global-install locations; `PI_MODULE_DIR` overrides). It builds a temp agent
 directory with a synthetic `models.json`, so no real provider, path or model is touched.
-The 131 checks cover: the provider set coming from `models.json`; a missing or empty
+The 135 checks cover: the provider set coming from `models.json`; a missing or empty
 `models.json` blocking everything and announcing itself; local allow plus taint; the
 refusal and single revert on a tainted model switch; the revert fallback when
 `previousModel` is absent; a `setModel` returning `false` being reported; twelve blocked

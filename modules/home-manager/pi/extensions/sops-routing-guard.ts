@@ -256,8 +256,9 @@ function secretPathReason(candidate: string, cwd: string): string | undefined {
 }
 
 /**
- * Quoted text is a name for data, not a command being run, so the command-phrase
- * table runs against a version of the command with quoted data blanked out.
+ * Quoted text is often a name for data, not a command being run, so the
+ * command-phrase table runs against a version of the command with quoted data
+ * blanked out.
  * Without this, an ordinary compound one-liner taints a session for *mentioning* a
  * pattern phrase: `echo "--- DATABASE_URL env ---"` matched the environment-dump
  * rule, and a scanner script whose own table held `("vault read")` matched the
@@ -290,13 +291,18 @@ function secretPathReason(candidate: string, cwd: string): string | undefined {
  *   all still taint, exactly as they did before blanking existed. Unknown is never
  *   assumed to be data.
  *
- * Residuals. The only new false-negative class versus scanning raw text is a secret
+ * Residuals. The main new false-negative class versus scanning raw text is a secret
  * phrase nested as a literal *inside* a recognized program body:
  * `python3 -c 'subprocess.run("sops -d f", shell=True)'` and
  * `node -e 'execSync("printenv")'` are blanked and no longer taint. That is the
  * expensive direction, accepted deliberately: it is the same text-matching class
  * the design doc already gives up on evasive callers, and it is rarer in honest use
- * than the quoted-label case this exists to clear. A phrase in an *unquoted* data
+ * than the quoted-label case this exists to clear. One known miss beside that
+ * class: `introducesData` splits the raw prefix on shell break characters without
+ * tracking which ones sat inside an earlier quoted literal, so a runner can borrow
+ * a data introducer through it -- `ssh host "ps aux | grep" 'printenv'` blanks the
+ * second literal and does not taint (contrived shape, the segment heuristic's one
+ * known miss; deferred). A phrase in an *unquoted* data
  * position still matches (`grep -rn printenv docs/`); that over-taints, which is
  * the safe side.
  */
