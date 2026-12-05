@@ -476,6 +476,95 @@ console.log("\nordinary work still runs");
 	rmSync(dir, { recursive: true, force: true });
 }
 
+console.log("\nquoted literals are data, not commands");
+{
+	// The command-phrase table runs against a version of the command with quoted
+	// *data* blanked out, because a phrase inside quotes is being named, not run.
+	// Measured on a real session (issue #204): 5 tainting calls, 0 secrets, and two
+	// of them were a quoted section label.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("startup");
+	const allowed = [
+		'echo "--- DATABASE_URL env ---"',
+		'echo "=== proxy-ish env ==="; ls',
+		'grep -rn "gh auth token" docs/',
+		"grep -rn 'vault read' docs/",
+		'printf "%s\\n" "printenv is dangerous"',
+		'echo "sops -d is the decrypt form"',
+		// A scanner script whose own pattern table holds the literal phrases. The
+		// interpreter runs this body, but the phrases are string data inside it.
+		`python3 -c 'TABLE = [("vault read"), ("gh auth token")]'`,
+		// Expansion has never been visible to this guard (design doc §9.4); asserted
+		// here so the limit is on the record rather than a surprise.
+		'echo "$env"',
+		// Data introducers beyond echo/printf: a commit message and a bare printf.
+		'git commit -m "feat: add env parsing"',
+		"printf 'printenv\\n'",
+		// Pin the accepted false-negative class (design doc §9 bullet 5): a phrase
+		// nested as a literal inside a recognized program body is blanked. Without
+		// these checks a later edit could silently flip the documented residual.
+		`python3 -c 'subprocess.run("sops -d f", shell=True)'`,
+		`node -e 'execSync("printenv")'`,
+	];
+	for (const command of allowed) {
+		check(`allows ${JSON.stringify(command)}`, (await h.call("bash", { command })) === undefined);
+	}
+}
+{
+	// The other side of the same mechanism: everything that really reads a secret
+	// still taints, including inside an interpreter's code argument, where the
+	// quoted text is a program rather than data. `nix-shell --run` is this repo's
+	// own documented invocation shape, so a quoted arg there is a command.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("startup");
+	const blocked = [
+		"env | grep FOO",
+		"printenv",
+		"gh auth token",
+		"sops -d secrets.yaml",
+		"bash -c 'printenv'",
+		'bash -c "printenv"',
+		"sh -c 'sops -d secrets.yaml'",
+		"nix-shell -p jq --run 'printenv'",
+		// Quoted *paths* are the primary gate, so the path arm keeps the raw text.
+		'cat "~/.ssh/id_ed25519"',
+		"cat '.ssh/id_ed25519'",
+		'cat ".env"',
+		'grep -rn "x" ".ssh/"',
+		// A path inside an interpreter's code body: the phrase arm blanks the nested
+		// literal, the path arm still sees it in the raw command.
+		`python3 -c 'open("/home/operator/.ssh/id_ed25519").read()'`,
+		// Fail-closed default: a runner outside the program-introducer list keeps its
+		// quoted argument as written, so all of these still taint. A blank-by-default
+		// revision of stripQuotedData let every one of these through (review of #205).
+		"ssh host 'printenv'",
+		"bash -lc 'printenv'",
+		"sh -lc 'sops -d secrets.yaml'",
+		"docker exec web 'printenv'",
+		"kubectl exec pod -- 'printenv'",
+		"nix develop -c 'printenv'",
+		"watch 'printenv'",
+		"find . -exec 'printenv' ';'",
+		// The $-double-quote branch in the taint direction: the literal is kept
+		// because it can expand. `sops -d "$SECRETS"` matches outside the literal, so
+		// it passes with or without the branch; `echo "printenv $FOO"` is the
+		// discriminating case -- delete the branch and the literal blanks via the
+		// echo-data rule and this clears.
+		'sops -d "$SECRETS"',
+		'echo "printenv $FOO"',
+		// awk's bare quoted program is not a recognized introducer at top level, so
+		// it is kept as written -- this pins the re-taint.
+		`awk 'BEGIN{system("printenv")}'`,
+		// The segment split in introducesData must not let a later runner borrow an
+		// earlier data introducer: the ssh segment decides on its own, so the quoted
+		// printenv is kept as written.
+		"echo x; ssh host 'printenv'",
+	];
+	for (const command of blocked) {
+		check(`blocks ${JSON.stringify(command)}`, (await h.call("bash", { command })) !== undefined);
+	}
+}
+
 console.log("\nsession lifecycle");
 {
 	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
@@ -541,6 +630,33 @@ console.log("\nsession lifecycle");
 	check("and the status line says so", h.status() === "secrets in context + REMOTE model");
 }
 
+// A recorded session whose only flagged calls are pattern phrases inside quoted
+// literals. The guard sees text being *named*, not a command being run, so replay
+// must come back clean: this is the shape that pinned a real session to local
+// models while it disclosed nothing.
+const transcriptWithQuotedPhraseOnly = [
+	{ message: { role: "user", content: "what does the env look like" } },
+	{
+		message: {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "c1",
+					name: "bash",
+					arguments: { command: 'echo "--- DATABASE_URL env ---"' },
+				},
+				{
+					type: "toolCall",
+					id: "c2",
+					name: "bash",
+					arguments: { command: `python3 -c 'TABLE = [("vault read"), ("gh auth token")]'` },
+				},
+			],
+		},
+	},
+];
+
 console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
 {
 	// A secret read that an earlier compaction summarized away: the retained
@@ -564,6 +680,14 @@ console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
 	h.makeTranscriptUnreadable();
 	await h.start("resume");
 	check("an unreadable transcript fails closed", h.status() === "secrets in context + REMOTE model");
+}
+{
+	// The over-taint direction, on the replay path: a session whose only flagged
+	// calls quoted a pattern phrase must not come back tainted, or the false
+	// accusation survives every resume and only /new clears it.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("resume", transcriptWithQuotedPhraseOnly);
+	check("a quoted-literal-only transcript replays clean", h.status() === undefined, `status=${h.status()}`);
 }
 
 console.log("\ncompaction summarizer is taint-aware");
