@@ -37,36 +37,33 @@
         supportsUsageInStreaming = true;
       };
       models = [
-        # Two models this omlx server serves are deliberately NOT declared:
-        #   * Qwen3.8-27B-oQ4e-mtp -- too slow to drive an agent with, removed
-        #     2026-11-29. Dropping the entry only keeps it out of pi's /model list;
-        #     omlx still loads it on request. Its old entry was also wrong about
-        #     context: contextWindow 262144 against a server max_model_len of
-        #     130000 (which is omlx's own per-model max_context_window too), so pi
-        #     would have filled past the endpoint's limit before compacting. Fix
-        #     that number before ever re-adding it.
-        #   * flint-int4 -- served here as well, but reached through `rec` rather
-        #     than through pi, so declaring it would only duplicate a route.
+        # One entry, `default`, and it is not a model: it is an omlx ALIAS. The
+        # model behind it changes more often than this file should, so the name pi
+        # asks for is fixed and omlx decides what answers.
         #
-        # Numbers for what IS declared come from the server itself
-        # (`curl localhost:8000/v1/models`) rather than from a hand-edit. maxTokens
-        # is the OUTPUT cap and stays well under the context, because the prompt has
-        # to fit in what is left.
-        {
-          id = "Ornith-1.5-35B-A3B-MLX-6bit";
-          name = "Ornith-1.5-35B-A3B-MLX-6bit (local omlx)";
-          input = [ "text" ];
-          contextWindow = 65000;
-          maxTokens = 32768;
-        }
-        # `reasoning` is left off for Ornith because it is unverified here. If it
-        # answers with reasoning_content, add `reasoning = true;` -- pi only offers
-        # the thinking levels a model declares.
+        # Rotating models is therefore an omlx operation, not a Nix one: set the
+        # alias in the omlx admin panel (it lands in ~/.omlx/model_settings.json
+        # and applies without a server restart), moving it off whatever held it.
+        # /v1/models advertises the alias and requests accept either the alias or
+        # the directory name, and pi puts the literal string `default` on every
+        # request, so omlx resolves it per request -- no pi restart, no reload, no
+        # switch. What is behind it right now:
+        #   curl -s 127.0.0.1:8000/v1/models | jq -r '.data[].id'
         #
-        # Inkling is the other model worth declaring, downloaded 2026-11-29 20:59
-        # (~/.omlx/hf_download_tasks.json). Its numbers come from the server too:
-        # `curl 127.0.0.1:8000/v1/models` answers model_type "vlm",
-        # max_model_len 1048576.
+        # What is declared below is a CLAIM about whatever currently holds the
+        # alias, because pi cannot ask an endpoint for its limits. These are
+        # Inkling's numbers, measured from the server (`curl 127.0.0.1:8000/v1/models`
+        # answers model_type "vlm", max_model_len 1048576). Rotating to a model of
+        # the same shape is free. Rotating to a smaller or text-only model is not:
+        # pi would fill past that server's max_model_len before compacting, and
+        # attach images the model cannot read, and the only fix is editing these
+        # four numbers. That is the whole cost of the alias, and it is why they are
+        # measured rather than guessed. The same reasoning covers
+        # compaction.reserveTokens (65536, global, modules/home-manager/pi/default.nix):
+        # harmless against 1M, and it would not be against 65k.
+        #
+        # maxTokens is the OUTPUT cap and stays well under the context, because the
+        # prompt has to fit in what is left.
         #
         # `input` carries "image" because the endpoint accepts image content parts,
         # measured rather than inferred from model_type: a base64 PNG sent as an
@@ -94,8 +91,8 @@
         # (`~/.omlx/model_settings.json`) instead of lowering this number, so pi and
         # the server keep agreeing on one value.
         {
-          id = "Inkling-2-Mini-oQ4e-mtp";
-          name = "Inkling-2-Mini-oQ4e-mtp (local omlx)";
+          id = "default";
+          name = "default (local omlx)";
           reasoning = true;
           input = [
             "text"
@@ -104,6 +101,23 @@
           contextWindow = 1048576;
           maxTokens = 65536;
         }
+        # Models this server still answers by directory name, deliberately NOT
+        # declared -- they would be a second way to name the same weights, and the
+        # point of the alias is that pi names one thing:
+        #   * Inkling-2-Mini-oQ4e-mtp -- the model behind `default` as of
+        #     2026-12-05, and the source of every number above. Downloaded
+        #     2026-11-29 20:59 (~/.omlx/hf_download_tasks.json).
+        #   * Ornith-1.5-35B-A3B-MLX-6bit -- 65000 ctx, text-only, reasoning
+        #     unverified. Aliasing `default` onto this one means lowering
+        #     contextWindow to 65000, dropping "image", and cutting maxTokens;
+        #     until then pi would overrun it.
+        #   * Qwen3.8-27B-oQ4e-mtp -- too slow to drive an agent with, dropped
+        #     2026-11-29. Its old entry claimed contextWindow 262144 against a
+        #     server max_model_len of 130000 (omlx's own per-model
+        #     max_context_window), which is the concrete failure the paragraph
+        #     above is written to prevent.
+        #   * flint-int4 -- reached through `rec` rather than through pi, so
+        #     declaring it would only duplicate a route.
       ];
     };
   };
