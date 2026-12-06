@@ -20,7 +20,14 @@
  *
  *   local provider    full access; a secret read marks the session tainted
  *   remote provider   secret paths and secret-reading commands are blocked
- *   tainted -> remote the switch is reverted and the operator told to start /new
+ *   tainted -> remote the switch is reverted and the operator told why and how out
+ *
+ * Every taint names its trigger -- the rule and the offending path or command --
+ * in the status line, the notify and the refusal, because an accusation with no
+ * attribution is indistinguishable from a real leak. The operator can clear the
+ * LIVE session's taint with `/secret-guard-clear` behind a confirm; the clear does
+ * not persist, so resume/reload/fork re-derive the taint from the transcript and
+ * a cleared flag cannot launder a real leak across a restart.
  *
  * WHAT COUNTS AS LOCAL
  *
@@ -154,6 +161,12 @@ const SECRET_COMMAND_PATTERNS: Array<{ re: RegExp; why: string }> = [
 	{ re: /\bexport\s+(-p|--print)\b/i, why: "exported-variable dump" },
 	{ re: /\bsecurity\s+(find-generic-password|dump-keychain)\b/i, why: "macOS keychain read" },
 	{ re: /\bgh\s+auth\s+token\b/i, why: "credential fetch" },
+	// The `coder external-auth access-token` probe AGENTS.md prescribes matches here,
+	// and deliberately: the command genuinely prints a token on success, and the guard
+	// reads command text -- it cannot see that `OUT=$(...)` captures it. Decision
+	// 2026-12-06 (issue #204 F2): keep the taint, make it attributable, and let the
+	// operator clear it with /secret-guard-clear. Do NOT allowlist the invocation
+	// shape -- the design doc §9 bullet 5 records why, and a test pins this rule.
 	{ re: /\bexternal-auth\s+access-token\b/i, why: "credential fetch" },
 	{ re: /\bkubectl\s+get\s+secret(s)?\b/i, why: "cluster secret read" },
 	{ re: /\bvault\s+(read|kv\s+get)\b/i, why: "vault read" },
@@ -162,6 +175,15 @@ const SECRET_COMMAND_PATTERNS: Array<{ re: RegExp; why: string }> = [
 let localProviders: Set<string> | undefined;
 let configReadable = true;
 let sessionTaintedWithSecrets = false;
+/**
+ * Why the session is tainted: the guard's own reason for the tool call that
+ * tripped it -- "SSH directory (~/.ssh/id_ed25519)", "credential fetch",
+ * "the session transcript could not be read". Set by the live gate and by the
+ * transcript replay, never by anything the model writes. A taint that cannot
+ * name its trigger is a false accusation the operator cannot evaluate; the
+ * clear command shows this to the operator before it acts.
+ */
+let taintReason: string | undefined;
 /** The local model in use when the session was tainted -- the revert target when
  *  `model_select` has no `previousModel` (documented as undefined on first
  *  selection, and absent after a resume or fork). */
@@ -531,6 +553,13 @@ function secretReasonForToolCall(
  * misshapen transcript fails CLOSED (tainted), the same rule as an unresolvable
  * recorded grep root: "cannot derive" is exactly the state a secret hides in.
  *
+ * Returns the reason for the FIRST flagged tool call, or undefined when the
+ * transcript is clean -- so the caller can attribute the taint instead of just
+ * knowing about it. `string | undefined` keeps the truthiness contract the
+ * summarizer relies on (`if (taintFromTranscript(ctx))`); the fail-closed
+ * branches return a fixed reason, not `true`, so "cannot derive" is also
+ * attributable.
+ *
  * EXPORT CONTRACT (1/2, with `providerIsLocal`): compaction-summarizer.ts imports
  * this by relative path from the same extensions directory, so a compaction never
  * ships a tainted session's content to a remote summarizer. Renaming or moving
@@ -539,26 +568,40 @@ function secretReasonForToolCall(
  * The import also depends on both files being installed from one store directory
  * -- see `piExtensionStoreDir` in default.nix.
  */
-export function taintFromTranscript(ctx: ExtensionContext): boolean {
+export function taintFromTranscript(ctx: ExtensionContext): string | undefined {
 	type ContentItem = { type?: string; name?: string; arguments?: Record<string, unknown> };
 	type Entry = { message?: { role?: string; content?: unknown } };
 	let entries: unknown;
 	try {
 		entries = ctx.sessionManager.getEntries();
 	} catch {
-		return true;
+		return "the session transcript could not be read";
 	}
-	if (!Array.isArray(entries)) return true;
+	if (!Array.isArray(entries)) return "the session transcript has an unexpected shape";
 	for (const entry of entries as Entry[]) {
 		const content = entry?.message?.content;
 		if (!Array.isArray(content)) continue;
 		for (const item of content as ContentItem[]) {
 			if (item?.type !== "toolCall" || !item.arguments) continue;
 			const args = item.arguments as Record<string, unknown>;
-			if (secretReasonForToolCall(item.name, args, ctx.cwd, true)) return true;
+			const reason = secretReasonForToolCall(item.name, args, ctx.cwd, true);
+			if (reason) return reason;
 		}
 	}
-	return false;
+	return undefined;
+}
+
+/**
+ * The taint trigger, shortened for the status line: the reason's parenthetical
+ * detail (a full path, a grep sweep's file list) is dropped and the remainder
+ * clipped, so the footer stays readable. The full reason lives in the notify and
+ * the refusal, which is where the operator actually reads it.
+ */
+function shortTaintReason(): string {
+	if (!taintReason) return "";
+	const head = taintReason.split(" (")[0];
+	const clipped = head.length > 56 ? `${head.slice(0, 53)}...` : head;
+	return `: ${clipped}`;
 }
 
 function updateStatus(ctx: ExtensionContext): void {
@@ -567,7 +610,8 @@ function updateStatus(ctx: ExtensionContext): void {
 		return;
 	}
 	const remote = !isLocalProvider(ctx.model?.provider);
-	ctx.ui.setStatus(STATUS_KEY, remote ? "secrets in context + REMOTE model" : "secrets in context");
+	const suffix = shortTaintReason();
+	ctx.ui.setStatus(STATUS_KEY, remote ? `secrets in context${suffix} + REMOTE model` : `secrets in context${suffix}`);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -577,18 +621,22 @@ export default function (pi: ExtensionAPI) {
 		const reason = (event as { reason?: string }).reason;
 		if (reason === "reload" || reason === "resume" || reason === "fork") {
 			// Same conversation, fresh module state: derive, do not assume clean.
-			sessionTaintedWithSecrets = taintFromTranscript(ctx);
+			const derived = taintFromTranscript(ctx);
+			sessionTaintedWithSecrets = derived !== undefined;
+			taintReason = derived;
 			taintedFromModel = undefined;
 			if (sessionTaintedWithSecrets && !isLocalProvider(ctx.model?.provider)) {
 				ctx.ui.notify(
-					`secret-guard: this ${reason}ed session read secrets earlier and its context still holds them, ` +
-						`but ${ctx.model?.provider ?? "the current provider"} is remote. Do not send another message ` +
-						`on this model; switch to a local model or start /new.`,
+					`secret-guard: this ${reason}ed session read secrets earlier and its context still holds them ` +
+						`(${derived}), but ${ctx.model?.provider ?? "the current provider"} is remote. Do not send another ` +
+						`message on this model; switch to a local model, start /new, or have the operator confirm the ` +
+						`trigger was a false positive with /secret-guard-clear.`,
 					"error",
 				);
 			}
 		} else {
 			sessionTaintedWithSecrets = false;
+			taintReason = undefined;
 			taintedFromModel = undefined;
 		}
 		updateStatus(ctx);
@@ -606,9 +654,12 @@ export default function (pi: ExtensionAPI) {
 		if (isLocalProvider(provider)) {
 			if (!sessionTaintedWithSecrets) {
 				sessionTaintedWithSecrets = true;
+				taintReason = reason;
 				taintedFromModel = ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined;
 				ctx.ui.notify(
-					`secret-guard: ${provider} is local, so ${reason} was allowed. This session now holds secret material: switching to a remote model will be refused until you start /new.`,
+					`secret-guard: ${provider} is local, so ${reason} was allowed. This session now holds secret material: ` +
+						`switching to a remote model will be refused until you start /new, or the operator judges this ` +
+						`trigger a false positive and clears it with /secret-guard-clear.`,
 					"warning",
 				);
 			}
@@ -638,10 +689,12 @@ export default function (pi: ExtensionAPI) {
 		// the revert working in exactly the case the event cannot describe.
 		const target = event.previousModel ?? taintedFromModel;
 		ctx.ui.notify(
-			`secret-guard: this session read secrets while a local model was selected, so its context holds secret material. ` +
+			`secret-guard: this session read secrets while a local model was selected, so its context holds secret material ` +
+				`(trigger: ${taintReason ?? "the recorded reason is unknown"}). ` +
 				`Refusing to hand that to ${next?.provider}/${next?.id}.` +
 				(target ? ` Reverting to ${target.provider}/${target.id}.` : " No revert target is known -- switch back manually.") +
-				` Start /new for a clean session before using a remote model.`,
+				` Start /new for a clean session before using a remote model, or have the operator clear the taint with ` +
+					`/secret-guard-clear if the trigger was a false positive.`,
 			"error",
 		);
 		if (target) {
@@ -670,4 +723,63 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(ctx);
 		return undefined;
 	});
+
+	/**
+	 * The operator-only taint clear (issue #204 F3, design doc §12.2). pi slash
+	 * commands are typed by a human in the TUI -- there is no tool a model can call
+	 * to invoke one -- and the clear sits behind ctx.ui.confirm, so the party that
+	 * judges "that was a false positive" is the operator, never the model. The
+	 * clear is live-session only and is deliberately NOT persisted: resume,
+	 * reload and fork re-derive the taint from the transcript, so clearing cannot
+	 * launder a real leak across a restart. Without an exit here, one false
+	 * positive costs the rest of a long session's remote-model access, and the
+	 * only way out is /new. The remote compaction path is NOT restored: the
+	 * summarizer is a separate module instance that re-derives the taint from
+	 * the raw transcript on every compaction, and this clear deliberately does
+	 * not persist -- compaction stays transcript-gated.
+	 */
+	pi.registerCommand("secret-guard-clear", {
+		description:
+			"Clear this session's secret-guard taint after confirming the trigger was a false positive (operator only; re-derives on resume)",
+			handler: async (_args: string, ctx: ExtensionContext) => {
+				if (!sessionTaintedWithSecrets) {
+					ctx.ui.notify("secret-guard: this session is not tainted.", "info");
+					return;
+				}
+				if (ctx.hasUI === false) {
+					// No way to put a confirm in front of a non-interactive run; failing
+					// closed keeps the taint, which is the safe direction.
+					ctx.ui.notify(
+						`secret-guard: cannot clear the taint (${taintReason ?? "reason unknown"}) without a UI to confirm in. ` +
+							`Start /new for a clean session.`,
+						"error",
+					);
+					return;
+				}
+				const ok = await ctx.ui.confirm(
+					"Clear secret taint?",
+					`secret-guard tainted this session because: ${taintReason ?? "the recorded reason is unknown"}.\n` +
+						"Clearing unblocks remote model routing for this session; compaction re-reads the\n" +
+						"transcript and stays gated. It affects the LIVE session only -- a resume, reload or\n" +
+						"fork re-derives the taint from the transcript. Confirm only if the triggering call\n" +
+						"did not actually read a secret (for example the AGENTS.md `coder external-auth\n" +
+						"access-token` probe, which the guard taints deliberately -- see the design doc §9\n" +
+						"bullet 5).",
+				);
+				if (!ok) {
+					ctx.ui.notify(`secret-guard: taint kept (${taintReason ?? "reason unknown"}).`, "info");
+					return;
+				}
+				const was = taintReason;
+				sessionTaintedWithSecrets = false;
+				taintReason = undefined;
+				taintedFromModel = undefined;
+				updateStatus(ctx);
+				ctx.ui.notify(
+					`secret-guard: taint cleared by operator command. It was: ${was ?? "reason unknown"}. A resume, ` +
+						`reload or fork re-derives it from the transcript -- the clear cannot survive a restart.`,
+					"warning",
+				);
+			},
+		});
 }

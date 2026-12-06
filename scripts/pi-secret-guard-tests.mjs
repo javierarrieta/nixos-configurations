@@ -43,6 +43,15 @@ function check(name, ok, detail) {
 	}
 }
 
+// The status line carries the taint trigger -- "secrets in context: SSH directory",
+// plus "+ REMOTE model" when the current provider is remote. These predicates
+// assert the tainted state without pinning the wording.
+function statusTainted(h, remote = false) {
+	const s = h.status();
+	if (typeof s !== "string" || !s.startsWith("secrets in context")) return false;
+	return remote ? s.endsWith("+ REMOTE model") : !s.includes("+ REMOTE model");
+}
+
 /**
  * A temp agent dir whose models.json declares `providers`. Passing `null` writes
  * no file at all, which is the missing-configuration case.
@@ -76,11 +85,15 @@ function harness(agentDir, initialModel) {
 	let projected = undefined;
 	let unreadable = false;
 	let setModelFails = false;
+	let confirmAnswer = true;
+	const confirmCalls = [];
+	const commands = {};
 	const ctx = {
 		cwd: "/home/operator/project",
 		get model() {
 			return model;
 		},
+		hasUI: true,
 		sessionManager: {
 			buildContextEntries: () => projected ?? transcript,
 			getEntries: () => {
@@ -92,6 +105,10 @@ function harness(agentDir, initialModel) {
 			notify: (message, level) => notes.push({ level, message }),
 			setStatus: (_key, value) => {
 				status = value;
+			},
+			confirm: async (title, message) => {
+				confirmCalls.push({ title, message });
+				return confirmAnswer;
 			},
 		},
 	};
@@ -110,6 +127,11 @@ function harness(agentDir, initialModel) {
 			await handlers.model_select({ model: next, previousModel: previous, source: "set" }, ctx);
 			return true;
 		},
+		// The guard registers its operator clear command here; the real
+		// ExtensionAPI exposes the same method.
+		registerCommand: (name, opts) => {
+			commands[name] = opts;
+		},
 	};
 	guard(pi);
 	const api = {
@@ -118,6 +140,18 @@ function harness(agentDir, initialModel) {
 		status: () => status,
 		model: () => model,
 		setModelCalls,
+		commands: () => commands,
+		confirmCalls: () => confirmCalls,
+		setConfirm: (v) => {
+			confirmAnswer = v;
+		},
+		// Invoke a pi slash command the way the TUI does: the handler receives
+		// (args, ctx).
+		async runCommand(name, args = "") {
+			const cmd = commands[name];
+			if (!cmd) throw new Error(`harness: no command registered named ${name}`);
+			return cmd.handler(args, ctx);
+		},
 		// Load a transcript into the stub session manager and fire session_start.
 		// `withProjected` is what buildContextEntries returns, so a test can model
 		// an earlier compaction: the raw transcript keeps the tool call, the
@@ -225,7 +259,7 @@ console.log("\nlocal provider: allow and taint");
 	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
 	await h.start("startup");
 	check("read of an SSH key is allowed", (await h.call("read", { path: "~/.ssh/id_ed25519" })) === undefined);
-	check("session is now tainted", h.status() === "secrets in context");
+	check("session is now tainted", statusTainted(h));
 	check("taint is announced once", h.notes.filter((n) => /now holds secret material/.test(n.message)).length === 1);
 	await h.call("bash", { command: "sops -d secrets.yaml" });
 	check("sops decrypt allowed under a local provider", h.notes.length > 0);
@@ -446,7 +480,7 @@ console.log("\ngrep is gated on what the search can sweep up");
 		"grep of a secret path is allowed under a local provider",
 		(await l.call("grep", { pattern: "BEGIN", path: "~/.ssh/id_ed25519" })) === undefined,
 	);
-	check("and it taints the session", l.status() === "secrets in context");
+	check("and it taints the session", statusTainted(l));
 	rmSync(root, { recursive: true, force: true });
 }
 
@@ -570,7 +604,7 @@ console.log("\nsession lifecycle");
 	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
 	await h.start("startup");
 	await h.call("read", { path: "~/.ssh/id_ed25519" });
-	check("tainted after a secret read", h.status() === "secrets in context");
+	check("tainted after a secret read", statusTainted(h));
 	await h.start("new");
 	check("a new session starts clean", h.status() === undefined);
 	check("and a remote switch is allowed from it", ((await h.select(REMOTE), h.model().provider) === "remote-hosted"));
@@ -583,7 +617,7 @@ console.log("\nsession lifecycle");
 		await h.start("startup");
 		await h.call("read", { path: "~/.ssh/id_ed25519" });
 		await h.start(reason, transcriptWithSecret);
-		check(`${reason} re-derives taint from the transcript`, h.status() === "secrets in context");
+		check(`${reason} re-derives taint from the transcript`, statusTainted(h));
 		await h.select(REMOTE, LOCAL);
 		check(`${reason} then refuses the remote switch`, h.model().provider === "local-selfhosted");
 	}
@@ -595,7 +629,7 @@ console.log("\nsession lifecycle");
 		await h.start("startup");
 		await h.call("grep", { pattern: "BEGIN", path: "~/.ssh/id_ed25519" });
 		await h.start(reason, transcriptWithGrepSecret);
-		check(`${reason} re-derives taint from a recorded grep`, h.status() === "secrets in context");
+		check(`${reason} re-derives taint from a recorded grep`, statusTainted(h));
 		await h.select(REMOTE, LOCAL);
 		check(`${reason} then refuses the remote switch after a grep`, h.model().provider === "local-selfhosted");
 	}
@@ -606,7 +640,7 @@ console.log("\nsession lifecycle");
 		const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
 		await h.start("startup");
 		await h.start(reason, transcriptWithGrepGoneRoot);
-		check(`${reason} taints on a recorded grep whose root is gone`, h.status() === "secrets in context");
+		check(`${reason} taints on a recorded grep whose root is gone`, statusTainted(h));
 		await h.select(REMOTE, LOCAL);
 		check(`${reason} refuses the remote switch after a gone-root grep`, h.model().provider === "local-selfhosted");
 	}
@@ -627,7 +661,7 @@ console.log("\nsession lifecycle");
 		"resuming tainted onto a remote model warns",
 		h.notes.some((n) => n.level === "error" && /still holds them/.test(n.message)),
 	);
-	check("and the status line says so", h.status() === "secrets in context + REMOTE model");
+	check("and the status line says so", statusTainted(h, true));
 }
 
 // A recorded session whose only flagged calls are pattern phrases inside quoted
@@ -670,7 +704,7 @@ console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
 	]);
 	check(
 		"a compacted-away secret read still taints the resume",
-		h.status() === "secrets in context + REMOTE model",
+		statusTainted(h, true),
 	);
 }
 {
@@ -679,7 +713,7 @@ console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
 	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
 	h.makeTranscriptUnreadable();
 	await h.start("resume");
-	check("an unreadable transcript fails closed", h.status() === "secrets in context + REMOTE model");
+	check("an unreadable transcript fails closed", statusTainted(h, true));
 }
 {
 	// The over-taint direction, on the replay path: a session whose only flagged
@@ -688,6 +722,142 @@ console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
 	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
 	await h.start("resume", transcriptWithQuotedPhraseOnly);
 	check("a quoted-literal-only transcript replays clean", h.status() === undefined, `status=${h.status()}`);
+}
+
+console.log("\ntaint attribution (issue #204 F3)");
+{
+	// A taint that cannot name its trigger is a false accusation the operator
+	// cannot evaluate. Every surface -- status, notify, refusal -- must carry it.
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	check("status names the trigger", /SSH directory/.test(h.status() ?? ""), `status=${h.status()}`);
+	check(
+		"the live taint notify names the trigger and the way out",
+		h.notes.some((n) => n.level === "warning" && /SSH directory \(~\/\.ssh\/id_ed25519\) was allowed/.test(n.message) && /\/secret-guard-clear/.test(n.message)),
+		JSON.stringify(h.notes),
+	);
+	await h.select(REMOTE, LOCAL);
+	check(
+		"the refusal names the trigger",
+		h.notes.some((n) => n.level === "error" && /trigger: SSH directory/.test(n.message)),
+		JSON.stringify(h.notes),
+	);
+}
+{
+	// The replay path attributes too: the reason is the one the transcript's
+	// recorded tool call produces, so a resumed session can say what it did.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("resume", transcriptWithSecret);
+	check(
+		"a resumed taint attributes the recorded trigger",
+		/SSH directory/.test(h.status() ?? "") && h.notes.some((n) => n.level === "error" && /SSH directory/.test(n.message)),
+		`status=${h.status()}`,
+	);
+}
+{
+	// "Cannot derive" must be attributable as well: the fail-closed branches of
+	// taintFromTranscript return a reason string, not `true`.
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	h.makeTranscriptUnreadable();
+	await h.start("resume");
+	check(
+		"an unreadable transcript taints with a named reason",
+		statusTainted(h) && /transcript could not be read/.test(h.status() ?? ""),
+		`status=${h.status()}`,
+	);
+}
+
+console.log("\noperator clear of the taint (issue #204 F3, design doc §12.2)");
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	check("the guard registers the clear command", typeof h.commands()["secret-guard-clear"]?.handler === "function");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	h.setConfirm(false);
+	await h.runCommand("secret-guard-clear");
+	check("a declined confirm keeps the taint", statusTainted(h));
+	check(
+		"the confirm showed the operator the trigger",
+		h.confirmCalls().length === 1 && /SSH directory/.test(h.confirmCalls()[0].message),
+		JSON.stringify(h.confirmCalls()),
+	);
+	h.setConfirm(true);
+	await h.runCommand("secret-guard-clear");
+	check("a confirmed clear empties the status line", h.status() === undefined);
+	check(
+		"the clear is reported to the operator",
+		h.notes.some((n) => /taint cleared by operator/.test(n.message) && /SSH directory/.test(n.message)),
+	);
+	await h.select(REMOTE, LOCAL);
+	check("and a remote switch is allowed after it", h.model().provider === "remote-hosted");
+}
+{
+	// The clear is deliberately NOT a launder: it does not persist, so resume,
+	// reload and fork re-derive the taint from the transcript.
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	h.setConfirm(true);
+	await h.runCommand("secret-guard-clear");
+	await h.start("resume", transcriptWithSecret);
+	check("a cleared taint re-derives on resume", statusTainted(h));
+}
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.runCommand("secret-guard-clear");
+	check(
+		"clearing a clean session is a no-op that skips the confirm",
+		h.status() === undefined && h.confirmCalls().length === 0 && h.notes.some((n) => /not tainted/.test(n.message)),
+	);
+}
+{
+	// The harness defaults to hasUI: true, so nothing else exercises the
+	// non-interactive branch -- and an inverted check here would clear the taint
+	// without any confirm. Pinned: without a UI the clear fails closed.
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	h.ctx.hasUI = false;
+	await h.runCommand("secret-guard-clear");
+	check(
+		"a clear without a UI fails closed: taint kept, no confirm, operator told",
+		statusTainted(h) &&
+			h.confirmCalls().length === 0 &&
+			h.notes.some((n) => n.level === "error" && /cannot clear the taint/.test(n.message)),
+		`status=${h.status()}`,
+	);
+}
+
+console.log("\nthe AGENTS.md external-auth probe taints by decision (issue #204 F2)");
+{
+	// Decision (design doc §9 bullet 5, §12): KEEP the taint. `coder external-auth
+	// access-token` prints a token on success, and the guard reads command text --
+	// it cannot verify the AGENTS.md form captures it into $OUT instead of letting
+	// it print. Attribution plus the operator clear defuse the cost; allowlisting
+	// a shape the guard cannot verify would be unenforceable trust. Pinned so a
+	// future edit does not silently allowlist the probe.
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	const probe = 'OUT=$(coder external-auth access-token github 2>/dev/null); rc=$?; echo "rc=$rc len=${#OUT}"';
+	check(
+		"the prescribed probe form runs under a local provider",
+		(await h.call("bash", { command: probe })) === undefined,
+	);
+	check(
+		"and it taints, attributed to the credential-fetch rule",
+		statusTainted(h) && /credential fetch/.test(h.status() ?? ""),
+		`status=${h.status()}`,
+	);
+}
+{
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("startup");
+	check(
+		"under a remote provider the probe is blocked outright",
+		(await h.call("bash", { command: "coder external-auth access-token github" })) !== undefined,
+	);
 }
 
 console.log("\ncompaction summarizer is taint-aware");
@@ -746,6 +916,7 @@ console.log("\ncompaction summarizer is taint-aware");
 		JSON.stringify(tainted.registryCalls),
 	);
 	check("and the operator is told why", tainted.notes.some((n) => /secret/i.test(n.message)));
+	check("and told what triggered it", tainted.notes.some((n) => /SSH directory/.test(n.message)), JSON.stringify(tainted.notes));
 
 	// Tainted, selected model REMOTE: falling through would make Pi summarize with
 	// that remote model, so the only safe answer is to cancel. The guard does not
@@ -761,6 +932,11 @@ console.log("\ncompaction summarizer is taint-aware");
 	check(
 		"and the refusal names a way out",
 		taintedRemote.notes.some((n) => /secret/i.test(n.message) && /\/new|local model/.test(n.message)),
+		JSON.stringify(taintedRemote.notes),
+	);
+	check(
+		"and the cancellation attributes the trigger",
+		taintedRemote.notes.some((n) => /SSH directory/.test(n.message)),
 		JSON.stringify(taintedRemote.notes),
 	);
 

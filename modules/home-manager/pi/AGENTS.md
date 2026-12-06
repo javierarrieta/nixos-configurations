@@ -54,6 +54,14 @@ workspace; every bullet below was observed, not assumed.
   echo "rc=$rc len=${#OUT}"; [ "$rc" -ne 0 ] && echo "$OUT"
   ```
 
+  **The pi secret-guard taints the session on this call, deliberately.** The command
+  really does print a token on success, and the guard reads the command text -- it
+  cannot see that `$(...)` captures it. Under a *local* provider the call runs and
+  taints, attributed to "credential fetch"; the operator confirms the trigger was
+  harmless and clears it with `/secret-guard-clear` (the clear is live-session only --
+  a resume re-derives the taint). Under a *remote* provider the call is blocked
+  outright; run the probe under the local model first.
+
 - **Local git needs nothing.** `status`, `diff`, `log`, `show`, `branch`, `checkout`,
   `worktree add`, `commit` all work offline. Only commands that touch `origin`
   need auth, so a worktree off a *cached* `origin/main` is available immediately.
