@@ -177,7 +177,7 @@ let configReadable = true;
 let sessionTaintedWithSecrets = false;
 /**
  * Why the session is tainted: the guard's own reason for the tool call that
- * tripped it -- "SSH private key (~/.ssh/id_ed25519)", "credential fetch",
+ * tripped it -- "SSH directory (~/.ssh/id_ed25519)", "credential fetch",
  * "the session transcript could not be read". Set by the live gate and by the
  * transcript replay, never by anything the model writes. A taint that cannot
  * name its trigger is a false accusation the operator cannot evaluate; the
@@ -732,8 +732,11 @@ export default function (pi: ExtensionAPI) {
 	 * clear is live-session only and is deliberately NOT persisted: resume,
 	 * reload and fork re-derive the taint from the transcript, so clearing cannot
 	 * launder a real leak across a restart. Without an exit here, one false
-	 * positive costs the rest of a long session's remote-model access and the
-	 * remote compaction path, and the only way out is /new.
+	 * positive costs the rest of a long session's remote-model access, and the
+	 * only way out is /new. The remote compaction path is NOT restored: the
+	 * summarizer is a separate module instance that re-derives the taint from
+	 * the raw transcript on every compaction, and this clear deliberately does
+	 * not persist -- compaction stays transcript-gated.
 	 */
 	pi.registerCommand("secret-guard-clear", {
 		description:
@@ -756,10 +759,12 @@ export default function (pi: ExtensionAPI) {
 				const ok = await ctx.ui.confirm(
 					"Clear secret taint?",
 					`secret-guard tainted this session because: ${taintReason ?? "the recorded reason is unknown"}.\n` +
-						"Clearing affects the LIVE session only -- a resume, reload or fork re-derives the taint from\n" +
-						"the transcript. Confirm only if the triggering call did not actually read a secret (for\n" +
-						"example the AGENTS.md `coder external-auth access-token` probe, which the guard taints\n" +
-						"deliberately -- see the design doc §9 bullet 5).",
+						"Clearing unblocks remote model routing for this session; compaction re-reads the\n" +
+						"transcript and stays gated. It affects the LIVE session only -- a resume, reload or\n" +
+						"fork re-derives the taint from the transcript. Confirm only if the triggering call\n" +
+						"did not actually read a secret (for example the AGENTS.md `coder external-auth\n" +
+						"access-token` probe, which the guard taints deliberately -- see the design doc §9\n" +
+						"bullet 5).",
 				);
 				if (!ok) {
 					ctx.ui.notify(`secret-guard: taint kept (${taintReason ?? "reason unknown"}).`, "info");

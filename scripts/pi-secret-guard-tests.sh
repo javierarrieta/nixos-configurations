@@ -104,7 +104,13 @@ LINK_DIR="$REPO/node_modules/@earendil-works"
 CREATED_LINK=""
 if [ ! -e "$LINK_DIR/pi-coding-agent" ]; then
   mkdir -p "$LINK_DIR"
-  ln -s "$MODULE" "$LINK_DIR/pi-coding-agent"
+  # Fail loudly: an unchecked ln here would run the suite UNPINNED -- the exact
+  # stale-cache failure mode the pin exists to prevent -- and the cleanup trap
+  # would then remove a link this script never created.
+  if ! ln -s "$MODULE" "$LINK_DIR/pi-coding-agent"; then
+    echo "could not link the pi module pin at $LINK_DIR/pi-coding-agent -- refusing to run unpinned" >&2
+    exit 1
+  fi
   CREATED_LINK=yes
 fi
 cleanup() {

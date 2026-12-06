@@ -812,6 +812,23 @@ console.log("\noperator clear of the taint (issue #204 F3, design doc §12.2)");
 		h.status() === undefined && h.confirmCalls().length === 0 && h.notes.some((n) => /not tainted/.test(n.message)),
 	);
 }
+{
+	// The harness defaults to hasUI: true, so nothing else exercises the
+	// non-interactive branch -- and an inverted check here would clear the taint
+	// without any confirm. Pinned: without a UI the clear fails closed.
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	h.ctx.hasUI = false;
+	await h.runCommand("secret-guard-clear");
+	check(
+		"a clear without a UI fails closed: taint kept, no confirm, operator told",
+		statusTainted(h) &&
+			h.confirmCalls().length === 0 &&
+			h.notes.some((n) => n.level === "error" && /cannot clear the taint/.test(n.message)),
+		`status=${h.status()}`,
+	);
+}
 
 console.log("\nthe AGENTS.md external-auth probe taints by decision (issue #204 F2)");
 {
