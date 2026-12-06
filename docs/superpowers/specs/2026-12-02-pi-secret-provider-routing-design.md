@@ -1,6 +1,9 @@
 # Provider-Aware Secret Routing for pi
 
 **Date:** 2026-12-02
+**Updated:** 2026-12-06 -- issue #204's remaining half landed: taint attribution and
+the operator clear (F3, §9 bullet 9) and the `external-auth` probe decision (F2, §9
+bullet 5). §12 records both as closed.
 **Status:** Implemented in PR #199. Revised the same day after a Goldfish review
 (`../evidence/2026-12-02-pi-secret-provider-routing-review.md`) found five statements in
 the first version that were simply false, and three ways the gate failed open. §12
@@ -437,7 +440,15 @@ it), or **deferred** (§12).
      taint. Contrived shape, the segment heuristic's one known miss; deferred.
    - The `coder external-auth access-token github` probe that this repo's `AGENTS.md`
      prescribes still taints, and deliberately: it is a credential fetch whose safety
-     depends on the caller not printing the result. Unresolved -- see §12.
+     depends on the caller not printing the result. **Decided 2026-12-06 (issue #204
+     F2): keep the taint and make it attributable.** The guard reads command text and
+     cannot prove the `AGENTS.md` form captures the token into `$OUT` instead of
+     printing it, so allowlisting the invocation shape would be unenforceable trust.
+     The cost is bounded by F3: the taint names "credential fetch" as its trigger on
+     every surface, and the operator clears it with `/secret-guard-clear` after
+     confirming the probe ran safely. Recorded in
+     `modules/home-manager/pi/AGENTS.md` so the agent warns before the deferred
+     refusal, and pinned by a test so the probe is not silently allowlisted later.
 6. **Taint is per process.** A delegated subagent runs its own pi with its own copy of
    the extension, so its own reads are gated by its own model — but a child reading under
    a local model can hand content back to a parent already on a remote model.
@@ -449,16 +460,27 @@ it), or **deferred** (§12).
    with a reason**: providers that continue from a previous response may send only the
    part that is new, so the payload is not reliably the transcript. It would supplement
    the tool gate, not replace it.
-9. **No operator override.** Clearing taint means `/new`, which discards the conversation.
-   Deliberately not added in this change: an override with no logging is a way to stop
-   noticing the guard rather than a way to use it knowingly. **Accepted** for now; see §12.
+9. **Operator override -- added, with a record (2026-12-06, issue #204 F3).** Every
+   taint now names its trigger: `taintFromTranscript` returns a reason string instead
+   of a boolean, the live gate stores the triggering call's reason, and the status
+   line, the live notify, the `model_select` refusal and the resume/reload/fork warning
+   all carry it (the status line carries a shortened form, so the footer stays
+   readable). `/secret-guard-clear` clears a taint behind `ctx.ui.confirm` -- pi slash
+   commands are typed by a human in the TUI, there is no tool a model can call to
+   invoke one, and the confirm shows the operator the trigger and what clearing does
+   and does not do. The clear is deliberately **not persisted**: resume, reload and
+   fork re-derive the taint from the transcript, so clearing cannot launder a real
+   leak across a restart, and it fails closed when `ctx.hasUI === false` -- no confirm
+   can be shown in a non-interactive run. **Accepted residual:** the clear leaves no
+   record beyond the session's own notify stream; a knowing override is possible, but
+   no longer silent, and the previous reason is stated in the clearing notice.
 
 ## 10. Verification
 
 All of it is reproducible from the repo.
 
 ```
-scripts/pi-secret-guard-tests.sh          # 135 behavioural checks
+scripts/pi-secret-guard-tests.sh          # 151 behavioural checks
 nix flake check --no-build                # rc 0
 nix build --no-link --impure --expr \
   'builtins.getFlake (toString ./.).homeConfigurations.<host>.activationPackage'
@@ -467,7 +489,12 @@ nix build --no-link --impure --expr \
 `scripts/pi-secret-guard-tests.sh` needs `bun` and a resolvable copy of pi (it looks in
 the usual global-install locations; `PI_MODULE_DIR` overrides). It builds a temp agent
 directory with a synthetic `models.json`, so no real provider, path or model is touched.
-The 135 checks cover: the provider set coming from `models.json`; a missing or empty
+The wrapper also links the discovered module into `$REPO/node_modules/@earendil-works/`
+for the run (node_modules/ is gitignored; the link is removed after): the summarizer
+imports `compact` from the bare package name at runtime, and without the pin bun
+resolves that specifier through its install cache -- measured 2026-12-06, where a stale
+cache entry made every run die with an unrelated resolution error. The 151 checks cover:
+the provider set coming from `models.json`; a missing or empty
 `models.json` blocking everything and announcing itself; local allow plus taint; the
 refusal and single revert on a tainted model switch; the revert fallback when
 `previousModel` is absent; a `setModel` returning `false` being reported; twelve blocked
@@ -489,7 +516,16 @@ transcript whose only flagged calls quoted a phrase replays clean; the full sess
 recorded grep whose root can no longer be resolved, a clean transcript not coming
 back tainted, and prose that merely names a secret file not tainting; and a negative
 control proving pi's loader reports a broken extension, so the load check is sensitive
-rather than vacuous.
+rather than vacuous. Added 2026-12-06 with the attribution and clear: taint attribution
+on every surface (the status line, the live notify, the `model_select` refusal and the
+resume warning each name the trigger; an unreadable transcript taints with a named
+reason instead of an anonymous one); the operator clear (the command is registered, a
+declined confirm keeps the taint, the confirm shows the operator the trigger, a
+confirmed clear empties the status line and unblocks the remote switch, a cleared taint
+re-derives on resume, and clearing a clean session is a no-op that skips the confirm);
+the probe decision (the `AGENTS.md`-prescribed probe form runs under a local provider
+and taints attributed to "credential fetch", and is blocked under a remote provider);
+and the summarizer attributing its cancellation to the trigger.
 
 Measured 2026-12-02 on the coder-workspace generation: `models.json` providers
 `["llm01-halogen"]`; `settings.json` `enabledModels`
@@ -523,9 +559,10 @@ was missing from the first version's host list.
 | File | Change |
 |---|---|
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts` | the gate |
+| `modules/home-manager/pi/extensions/compaction-summarizer.ts` | taint-aware compaction; attributes the cancellation to the trigger (2026-12-06) |
 | `modules/home-manager/pi/default.nix` | `piZdrRemoteModels`, `enabledModels`, extension declaration, `pi-secret-guard` pin |
 | `scripts/pi-secret-guard-tests.mjs` | the behavioural suite |
-| `scripts/pi-secret-guard-tests.sh` | its entry point (finds bun and pi) |
+| `scripts/pi-secret-guard-tests.sh` | its entry point (finds bun and pi; pins the bare package specifier for the run) |
 | `docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md` | this document |
 
 ## 12. Review outcome and open follow-ups
@@ -558,15 +595,13 @@ Open, in the order they should be taken:
 1. **Decide G1.** Either feed `piZdrRemoteModels` into the same revert that enforces G2,
    or accept permanently that the ZDR list is a convenience and say so in the goal. The
    worst state is the current one, where the list looks like a policy.
-2. **Operator override with a record.** A `pi.registerCommand` that clears the taint
-   behind a confirm, so a knowing override is possible and visible.
-3. **Settle the `external-auth` probe against `AGENTS.md`.** The global `AGENTS.md`
-   prescribes `coder external-auth access-token github` as the non-leaking way to check
-   Coder auth state, and the command table taints every session that follows that
-   instruction -- so on any repo where git auth is in play, remote models are gone by
-   default. Either move the probe into a script and allowlist that invocation (trusting
-   the script's current contents, which the guard cannot verify), or keep the taint and
-   say so in `AGENTS.md` so an agent warns before the deferred refusal. §9 bullet 5.
+2. ~~**Operator override with a record.**~~ **Done 2026-12-06 (issue #204 F3):**
+   `/secret-guard-clear` behind a `ctx.ui.confirm`, the trigger named on every surface,
+   the clear non-persisting so resume re-derives it (§9 bullet 9).
+3. ~~**Settle the `external-auth` probe against `AGENTS.md`.**~~ **Decided 2026-12-06
+   (issue #204 F2): keep the taint and say so.** Documented in
+   `modules/home-manager/pi/AGENTS.md`; the invocation shape is not allowlisted, because
+   the guard cannot verify what the command text captures (§9 bullet 5).
 4. **`pi-secret-guard` alias watch.** A load smoke test in CI that asserts the handlers
    registered, not merely that loading raised — the harness here already shows a broken
    named import is *not* reported as a load error.

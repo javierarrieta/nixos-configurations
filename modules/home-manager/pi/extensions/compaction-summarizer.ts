@@ -59,7 +59,8 @@
  *                          out of a tainted session and, on a resume that came
  *                          back tainted with a remote model already selected,
  *                          it only notifies -- its own status line in that
- *                          state reads "secrets in context + REMOTE model".
+ *                          state reads "secrets in context: <trigger> + REMOTE
+ *                          model".
  *                          Cancelling costs a compaction (an overflow-triggered
  *                          one fails and says so); the alternative is shipping
  *                          the summary to a provider the operator has decided
@@ -129,13 +130,14 @@ export default function (pi: ExtensionAPI) {
 		// Secrets in context: no remote model may summarize them, and Pi's own
 		// summarizer uses the selected model -- so when that model is remote the
 		// only safe answer is to not compact. See TAINT RULE in the header.
-		if (taintFromTranscript(ctx)) {
+		const taint = taintFromTranscript(ctx);
+		if (taint) {
 			if (providerIsLocal(ctx.model?.provider)) {
-				ctx.ui.notify("compaction: secrets in context, summarizing with the selected local model", "info");
+				ctx.ui.notify(`compaction: secrets in context (${taint}), summarizing with the selected local model`, "info");
 				return undefined;
 			}
 			ctx.ui.notify(
-				`compaction: this session read secrets and ${ctx.model?.provider ?? "the selected provider"} is remote, ` +
+				`compaction: this session read secrets (${taint}) and ${ctx.model?.provider ?? "the selected provider"} is remote, ` +
 					`so nothing is summarized. A summary would carry that material to a remote provider. Switch to a ` +
 					`local model and /compact again, or start /new.`,
 				"error",

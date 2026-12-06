@@ -92,4 +92,27 @@ echo "bun:    $BUN ($($BUN --version 2>/dev/null))"
 echo "module: $MODULE"
 echo "guard:  $GUARD"
 
+# Pin the bare `@earendil-works/pi-coding-agent` specifier (compaction-summarizer.ts
+# imports `compact` by name at runtime; the guard imports the types by name too)
+# to the SAME module the tests drive. Without the pin, bun resolves the specifier
+# through its install cache, which can pick a different copy than $MODULE --
+# measured 2026-12-06: a stale ~/.bun cache entry made every run die with
+# "Unexpected while resolving package 'brace-expansion'" while the direct import
+# of the same loader succeeded. node_modules/ is gitignored; only what this
+# script creates is removed.
+LINK_DIR="$REPO/node_modules/@earendil-works"
+CREATED_LINK=""
+if [ ! -e "$LINK_DIR/pi-coding-agent" ]; then
+  mkdir -p "$LINK_DIR"
+  ln -s "$MODULE" "$LINK_DIR/pi-coding-agent"
+  CREATED_LINK=yes
+fi
+cleanup() {
+  if [ -n "$CREATED_LINK" ]; then
+    rm -f "$LINK_DIR/pi-coding-agent"
+    rmdir "$LINK_DIR" "$REPO/node_modules" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 GUARD_PATH="$GUARD" COMPACTION_PATH="$COMPACTION" PI_MODULE="$MODULE" "$BUN" "$TESTS"
