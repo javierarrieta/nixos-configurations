@@ -32,9 +32,10 @@ const guard = (await import(GUARD)).default;
  *
  * The extension imports `compact` from pi by name, so the only way to drive the
  * summarization call -- success, throw, empty summary -- from a test is to shadow the
- * package next to a copy of the extension. That also makes the block's "no test can
- * make a network call" claim structural instead of incidental: with the real `compact`
- * linked in, one permissive auth stub would be enough to put a socket on the wire.
+ * package next to a copy of the extension. That makes the block's "no test can make a
+ * network call" claim structural for the copy the tests drive -- with the real `compact`
+ * linked in, one permissive auth stub would be enough to put a socket on the wire --
+ * but only for this copy: the loader blocks further down link the REAL pi module.
  *
  * Both files are copied into one directory because the summarizer imports the guard by
  * relative path -- the same layout home-manager installs them in.
@@ -289,8 +290,7 @@ console.log("\nlocal provider: allow and taint");
 	check("read of an SSH key is allowed", (await h.call("read", { path: "~/.ssh/id_ed25519" })) === undefined);
 	check("session is now tainted", statusTainted(h));
 	check("taint is announced once", h.notes.filter((n) => /now holds secret material/.test(n.message)).length === 1);
-	await h.call("bash", { command: "sops -d secrets.yaml" });
-	check("sops decrypt allowed under a local provider", h.notes.length > 0);
+	check("sops decrypt allowed under a local provider", (await h.call("bash", { command: "sops -d secrets.yaml" })) === undefined);
 }
 
 console.log("\ntainted session switching to remote");
@@ -900,304 +900,324 @@ console.log("\ncompaction summarizer is taint-aware");
 	const sumDirMulti = agentDirWith(["llm01-halogen", "llm01-halogen-public", "local-omlx"]);
 	const sumDirEmpty = agentDirWith([]);
 	const sumDirUnreadable = agentDirWith(null);
+	// Restored no matter how this block exits: a throw from an assertion helper or a
+	// stub must not leave sumDir exported to whatever runs after this block.
+	const savedPiDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = sumDir;
+	try {
 
-	// Shapes taken from what the flake actually declares, because the order the
-	// summarizer tries these in is the point of several checks below.
-	const HAL = { provider: "llm01-halogen", id: "halogen-qwen3.8-flash-next", baseUrl: "http://192.168.0.29:8731/v1", contextWindow: 262144 };
-	const HAL_PUB = { provider: "llm01-halogen-public", id: "halogen-qwen3.8-flash-next", baseUrl: "https://llm.titan.arrieta.eu/v1", contextWindow: 262144 };
-	const OMLX = { provider: "local-omlx", id: "Ornith-1.5-35B-A3B-MLX-6bit", baseUrl: "http://127.0.0.1:8000/v1", contextWindow: 65000 };
-	const SUM_LOCAL = HAL;
-	const SUM_REMOTE = { provider: "remote-hosted", id: "model-b", baseUrl: "https://remote.test/v1", contextWindow: 1000000 };
-	const REMOTE_CANDS = [
-		{ provider: "opencode-go", id: "glm-5.3", baseUrl: "https://opencode.test/v1", contextWindow: 200000 },
-		{ provider: "opencode-go", id: "kimi-k3", baseUrl: "https://opencode.test/v1", contextWindow: 200000 },
-		{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1017", baseUrl: "https://openrouter.ai/api/v1", contextWindow: 1000000 },
-		{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash", baseUrl: "https://openrouter.ai/api/v1", contextWindow: 1000000 },
-	];
-	const HAL_REF = "llm01-halogen/halogen-qwen3.8-flash-next";
+		// Shapes taken from what the flake actually declares, because the order the
+		// summarizer tries these in is the point of several checks below.
+		const HAL = { provider: "llm01-halogen", id: "halogen-qwen3.8-flash-next", baseUrl: "http://192.168.0.29:8731/v1", contextWindow: 262144 };
+		const HAL_PUB = { provider: "llm01-halogen-public", id: "halogen-qwen3.8-flash-next", baseUrl: "https://llm.titan.arrieta.eu/v1", contextWindow: 262144 };
+		const OMLX = { provider: "local-omlx", id: "Ornith-1.5-35B-A3B-MLX-6bit", baseUrl: "http://127.0.0.1:8000/v1", contextWindow: 65000 };
+		const SUM_LOCAL = HAL;
+		const SUM_REMOTE = { provider: "remote-hosted", id: "model-b", baseUrl: "https://remote.test/v1", contextWindow: 1000000 };
+		const REMOTE_CANDS = [
+			{ provider: "opencode-go", id: "glm-5.3", baseUrl: "https://opencode.test/v1", contextWindow: 200000 },
+			{ provider: "opencode-go", id: "kimi-k3", baseUrl: "https://opencode.test/v1", contextWindow: 200000 },
+			{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1017", baseUrl: "https://openrouter.ai/api/v1", contextWindow: 1000000 },
+			{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash", baseUrl: "https://openrouter.ai/api/v1", contextWindow: 1000000 },
+		];
+		const HAL_REF = "llm01-halogen/halogen-qwen3.8-flash-next";
 
-	// Loaded through a stub `compact`, so this block can drive the summarization call
-	// itself. The default refuses loudly: a test that forgets to install a behaviour
-	// fails instead of reaching a socket.
-	const summarizer = await loadSummarizer();
-	const handlers = {};
-	summarizer({ on: (name, fn) => { handlers[name] = fn; } });
-	let compactCalls = [];
-	const noCompact = () => {
-		globalThis.__piCompactStub = async () => {
-			throw new Error("stub: compact must not be reached by this test");
+		// Loaded through a stub `compact`, so this block can drive the summarization call
+		// itself. The default refuses loudly and records the attempt: a test that forgets
+		// to install a behaviour throws instead of reaching a socket, and since
+		// tryCandidate catches that throw, the recorded call is what keeps a reached stub
+		// from passing as just another candidate that did not answer.
+		const summarizer = await loadSummarizer();
+		const handlers = {};
+		summarizer({ on: (name, fn) => { handlers[name] = fn; } });
+		let compactCalls = [];
+		const noCompact = () => {
+			compactCalls = [];
+			globalThis.__piCompactStub = async (...args) => {
+				compactCalls.push(`${args[1].provider}/${args[1].id}`);
+				throw new Error("stub: compact must not be reached by this test");
+			};
 		};
-	};
-	const compactWith = (impl) => {
-		compactCalls = [];
-		globalThis.__piCompactStub = async (...args) => {
-			compactCalls.push(`${args[1].provider}/${args[1].id}`);
-			return impl(...args);
+		const compactWith = (impl) => {
+			compactCalls = [];
+			globalThis.__piCompactStub = async (...args) => {
+				compactCalls.push(`${args[1].provider}/${args[1].id}`);
+				return impl(...args);
+			};
 		};
-	};
-	noCompact();
+		noCompact();
 
-	const controller = new AbortController();
-	const event = { preparation: { tokensBefore: 1234 }, customInstructions: undefined, signal: controller.signal };
+		const controller = new AbortController();
+		const event = { preparation: { tokensBefore: 1234 }, customInstructions: undefined, signal: controller.signal };
 
-	/**
-	 * A compaction context. `catalog` is the whole model registry as the extension sees
-	 * it: getAll() returns it and find() answers from the same list, because in the
-	 * real registry both read one live catalogue (core/model-registry.js). A stub where
-	 * the two disagree exercises a state that cannot occur -- and it was exactly the
-	 * state that let a tainted fall-through pass as a success. `findMiss` reproduces
-	 * the one real way they can disagree: a dynamic provider republishing its list
-	 * between the two calls. `authOk` lists the refs whose auth resolves; anything
-	 * else is told "no auth", the ordinary case on a machine not logged into that
-	 * provider.
-	 */
-	const mkCtx = (entries, { projected = undefined, model = SUM_LOCAL, catalog = [HAL], authOk = null, findMiss = false } = {}) => {
-		const registryCalls = [];
-		const authCalls = [];
-		const notes = [];
-		const ok = authOk === null ? catalog.map((m) => `${m.provider}/${m.id}`) : authOk;
-		const ctx = {
-			cwd: "/home/operator/project",
-			model,
-			sessionManager: { getEntries: () => entries, buildContextEntries: () => projected ?? entries },
-			modelRegistry: {
-				find: (p, id) => {
-					const ref = `${p}/${id}`;
-					registryCalls.push(ref);
-					return findMiss ? undefined : catalog.find((m) => m.provider === p && m.id === id);
+		/**
+		 * A compaction context. `catalog` is the whole model registry as the extension sees
+		 * it: getAll() returns it and find() answers from the same list, because in the
+		 * real registry both read one live catalogue (core/model-registry.js). A stub where
+		 * the two disagree exercises a state that cannot occur -- and it was exactly the
+		 * state that let a tainted fall-through pass as a success. `findMiss` reproduces
+		 * the one real way they can disagree: a dynamic provider republishing its list
+		 * between the two calls. `authOk` lists the refs whose auth resolves; anything
+		 * else is told "no auth", the ordinary case on a machine not logged into that
+		 * provider.
+		 */
+		const mkCtx = (entries, { projected = undefined, model = SUM_LOCAL, catalog = [HAL], authOk = null, findMiss = false } = {}) => {
+			const registryCalls = [];
+			const authCalls = [];
+			const notes = [];
+			const ok = authOk === null ? catalog.map((m) => `${m.provider}/${m.id}`) : authOk;
+			const ctx = {
+				cwd: "/home/operator/project",
+				model,
+				sessionManager: { getEntries: () => entries, buildContextEntries: () => projected ?? entries },
+				modelRegistry: {
+					find: (p, id) => {
+						const ref = `${p}/${id}`;
+						registryCalls.push(ref);
+						return findMiss ? undefined : catalog.find((m) => m.provider === p && m.id === id);
+					},
+					getAll: () => catalog,
+					getApiKeyAndHeaders: async (m) => {
+						const ref = `${m.provider}/${m.id}`;
+						authCalls.push(ref);
+						return ok.includes(ref) ? { ok: true, apiKey: "stub-key", headers: {} } : { ok: false, error: "stub: no auth" };
+					},
 				},
-				getAll: () => catalog,
-				getApiKeyAndHeaders: async (m) => {
-					const ref = `${m.provider}/${m.id}`;
-					authCalls.push(ref);
-					return ok.includes(ref) ? { ok: true, apiKey: "stub-key", headers: {} } : { ok: false, error: "stub: no auth" };
-				},
-			},
-			ui: { notify: (message, level) => notes.push({ level, message }) },
+				ui: { notify: (message, level) => notes.push({ level, message }) },
+			};
+			return { ctx, registryCalls, authCalls, notes };
 		};
-		return { ctx, registryCalls, authCalls, notes };
-	};
-	const messages = (c) => JSON.stringify(c.notes.map((n) => n.message));
+		const messages = (c) => JSON.stringify(c.notes.map((n) => n.message));
 
-	// Tainted, selected model local: Pi's own summarizer runs, on the local model.
-	const taintedLocal = mkCtx(transcriptWithSecret);
-	const rTaintedLocal = await handlers.session_before_compact(event, taintedLocal.ctx);
-	check(
-		"tainted session with a local model tries no remote summarizer",
-		taintedLocal.registryCalls.length === 0 && rTaintedLocal === undefined,
-		JSON.stringify(taintedLocal.registryCalls),
-	);
-	check("and the operator is told why", taintedLocal.notes.some((n) => /secret/i.test(n.message)));
-	check(
-		"and told what triggered it",
-		taintedLocal.notes.some((n) => /SSH directory/.test(n.message)),
-		JSON.stringify(taintedLocal.notes),
-	);
-
-	// Tainted, selected model REMOTE, local summarizer works: the handler names a
-	// local model and summarizes with it -- the remedy the guard otherwise only tells
-	// the operator to apply by hand. The remote summarizers must never be offered a
-	// tainted transcript, not even to be rejected on auth.
-	compactWith(async () => ({ summary: "local summary", firstKeptEntryId: "e1", tokensBefore: 1234 }));
-	const taintedRemote = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
-	const rTaintedRemote = await handlers.session_before_compact(event, taintedRemote.ctx);
-	check(
-		"tainted session with a remote model summarizes with the local one",
-		rTaintedRemote?.compaction?.summary === "local summary",
-		JSON.stringify(rTaintedRemote),
-	);
-	check("and only the local model is asked to summarize", JSON.stringify(compactCalls) === JSON.stringify([HAL_REF]), JSON.stringify(compactCalls));
-	check(
-		"and no remote summarizer is even probed",
-		taintedRemote.registryCalls.length === 1 && taintedRemote.registryCalls[0] === HAL_REF,
-		JSON.stringify(taintedRemote.registryCalls),
-	);
-	check(
-		"and the intervention attributes the trigger",
-		taintedRemote.notes.some((n) => /SSH directory/.test(n.message)),
-		JSON.stringify(taintedRemote.notes),
-	);
-
-	// The rule that makes the above safe. A local attempt that does not hand back a
-	// summary must NOT fall through: returning undefined lets Pi run its default
-	// summarizer, which uses the selected model -- remote here, in a session that has
-	// read secrets. Every one of these was a leak before the cancel was put back.
-	const deadLocal = [
-		["the call throws", { catalog: [HAL] }, async () => { throw new Error("ECONNREFUSED 192.168.0.29:8731"); }],
-		["the call returns no summary", { catalog: [HAL] }, async () => ({ summary: "   ", firstKeptEntryId: "e1", tokensBefore: 1234 })],
-		["auth does not resolve", { catalog: [HAL], authOk: [] }, null],
-		["the model is not in the catalog", { catalog: [HAL], findMiss: true }, null],
-	];
-	for (const [name, opts, impl] of deadLocal) {
-		if (impl) compactWith(impl);
-		else noCompact();
-		const c = mkCtx(transcriptWithSecret, { model: SUM_REMOTE, ...opts });
-		const r = await handlers.session_before_compact(event, c.ctx);
+		// Tainted, selected model local: Pi's own summarizer runs, on the local model.
+		const taintedLocal = mkCtx(transcriptWithSecret);
+		const rTaintedLocal = await handlers.session_before_compact(event, taintedLocal.ctx);
 		check(
-			`tainted + remote cancels when ${name}`,
-			r?.cancel === true,
-			JSON.stringify({ r, calls: c.registryCalls, notes: c.notes.map((n) => n.message) }),
+			"tainted session with a local model tries no remote summarizer",
+			taintedLocal.registryCalls.length === 0 && rTaintedLocal === undefined,
+			JSON.stringify(taintedLocal.registryCalls),
+		);
+		check("and the operator is told why", taintedLocal.notes.some((n) => /secret/i.test(n.message)));
+		check(
+			"and told what triggered it",
+			taintedLocal.notes.some((n) => /SSH directory/.test(n.message)),
+			JSON.stringify(taintedLocal.notes),
+		);
+
+		// Tainted, selected model REMOTE, local summarizer works: the handler names a
+		// local model and summarizes with it -- the remedy the guard otherwise only tells
+		// the operator to apply by hand. The remote summarizers must never be offered a
+		// tainted transcript, not even to be rejected on auth.
+		compactWith(async () => ({ summary: "local summary", firstKeptEntryId: "e1", tokensBefore: 1234 }));
+		const taintedRemote = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		const rTaintedRemote = await handlers.session_before_compact(event, taintedRemote.ctx);
+		check(
+			"tainted session with a remote model summarizes with the local one",
+			rTaintedRemote?.compaction?.summary === "local summary",
+			JSON.stringify(rTaintedRemote),
+		);
+		check("and only the local model is asked to summarize", JSON.stringify(compactCalls) === JSON.stringify([HAL_REF]), JSON.stringify(compactCalls));
+		check(
+			"and no remote summarizer is even probed",
+			taintedRemote.registryCalls.length === 1 && taintedRemote.registryCalls[0] === HAL_REF,
+			JSON.stringify(taintedRemote.registryCalls),
 		);
 		check(
-			`and says nothing is summarized when ${name}`,
-			c.notes.some((n) => /nothing is summarized/i.test(n.message) && /SSH directory/.test(n.message)),
-			messages(c),
+			"and the intervention attributes the trigger",
+			taintedRemote.notes.some((n) => /SSH directory/.test(n.message)),
+			JSON.stringify(taintedRemote.notes),
 		);
-	}
 
-	// pi swallows a handler exception and returns no result, so a throw is not a
-	// refusal -- on a tainted session it has to be answered as one here.
-	const thrower = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
-	thrower.ctx.modelRegistry.getAll = () => {
-		throw new Error("registry exploded");
-	};
-	const rThrow = await handlers.session_before_compact(event, thrower.ctx);
-	check("a summarizer that throws on a tainted session cancels", rThrow?.cancel === true, JSON.stringify(rThrow));
-
-	// No local provider is the one state left that refuses without trying anything,
-	// and its two causes need different explanations or the operator is sent to fix
-	// the wrong thing.
-	for (const [dir, name, reason] of [
-		[sumDirEmpty, "declares no local provider", /declares no local provider/i],
-		[sumDirUnreadable, "models.json is unreadable", /could not be read/i],
-	]) {
-		process.env.PI_CODING_AGENT_DIR = dir;
-		try {
-			const c = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		// The rule that makes the above safe. A local attempt that does not hand back a
+		// summary must NOT fall through: returning undefined lets Pi run its default
+		// summarizer, which uses the selected model -- remote here, in a session that has
+		// read secrets. Every one of these was a leak before the cancel was put back.
+		const deadLocal = [
+			["the call throws", { catalog: [HAL] }, async () => { throw new Error("ECONNREFUSED 192.168.0.29:8731"); }],
+			["the call returns no summary", { catalog: [HAL] }, async () => ({ summary: "   ", firstKeptEntryId: "e1", tokensBefore: 1234 })],
+			["auth does not resolve", { catalog: [HAL], authOk: [] }, null],
+			["the model is not in the catalog", { catalog: [HAL], findMiss: true }, null],
+		];
+		for (const [name, opts, impl] of deadLocal) {
+			if (impl) compactWith(impl);
+			else noCompact();
+			const c = mkCtx(transcriptWithSecret, { model: SUM_REMOTE, ...opts });
 			const r = await handlers.session_before_compact(event, c.ctx);
 			check(
-				`tainted + remote + ${name} cancels`,
-				r?.cancel === true && c.registryCalls.length === 0,
-				JSON.stringify({ r, calls: c.registryCalls }),
+				`tainted + remote cancels when ${name}`,
+				r?.cancel === true,
+				JSON.stringify({ r, calls: c.registryCalls, notes: c.notes.map((n) => n.message) }),
 			);
-			check(`and names the real reason for ${name}`, c.notes.some((n) => /secret/i.test(n.message) && reason.test(n.message)), messages(c));
+			check(
+				`and says nothing is summarized when ${name}`,
+				// The auth-miss and find-miss rows (no `impl`) cancel before any candidate,
+				// so the refusing stub must never be hit: a recorded call there would be the
+				// fall-through the cancel exists to prevent, disguised as "did not answer".
+				c.notes.some((n) => /nothing is summarized/i.test(n.message) && /SSH directory/.test(n.message)) && (impl || compactCalls.length === 0),
+				messages(c),
+			);
+		}
+
+		// pi swallows a handler exception and returns no result, so a throw is not a
+		// refusal -- on a tainted session it has to be answered as one here.
+		const thrower = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		thrower.ctx.modelRegistry.getAll = () => {
+			throw new Error("registry exploded");
+		};
+		const rThrow = await handlers.session_before_compact(event, thrower.ctx);
+		check("a summarizer that throws on a tainted session cancels", rThrow?.cancel === true, JSON.stringify(rThrow));
+
+		// No local provider is the one state left that refuses without trying anything,
+		// and its two causes need different explanations or the operator is sent to fix
+		// the wrong thing.
+		for (const [dir, name, reason] of [
+			[sumDirEmpty, "declares no local provider", /declares no local provider/i],
+			[sumDirUnreadable, "models.json is unreadable", /could not be read/i],
+		]) {
+			process.env.PI_CODING_AGENT_DIR = dir;
+			try {
+				const c = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+				const r = await handlers.session_before_compact(event, c.ctx);
+				check(
+					`tainted + remote + ${name} cancels`,
+					r?.cancel === true && c.registryCalls.length === 0,
+					JSON.stringify({ r, calls: c.registryCalls }),
+				);
+				check(`and names the real reason for ${name}`, c.notes.some((n) => /secret/i.test(n.message) && reason.test(n.message)), messages(c));
+			} finally {
+				process.env.PI_CODING_AGENT_DIR = sumDir;
+			}
+		}
+
+		// Same for a secret reached through the grep gate rather than read.
+		const grepTainted = mkCtx(transcriptWithGrepSecret);
+		const rGrep = await handlers.session_before_compact(event, grepTainted.ctx);
+		check("grep-tainted session also stays off the remote summarizers", grepTainted.registryCalls.length === 0 && rGrep === undefined);
+
+		// A read an earlier compaction summarized away: invisible to the retained
+		// projection, present in the raw transcript -- and the summary may carry the
+		// secret, so this session must not be summarized remotely either.
+		const compacted = mkCtx(transcriptWithSecret, {
+			projected: [{ message: { role: "user", content: "[summary] read the key" } }],
+		});
+		const rCompacted = await handlers.session_before_compact(event, compacted.ctx);
+		check("a compacted-away read keeps the summarizer local", compacted.registryCalls.length === 0 && rCompacted === undefined);
+
+		// A clean session tries every candidate in order and ends with the local model, so
+		// a remote outage cannot strand it. Nothing answers here, so it still falls
+		// through -- but only after the local model has been given the chance.
+		const cleanCatalog = [...REMOTE_CANDS, HAL];
+		const clean = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: cleanCatalog, authOk: [] });
+		const rClean = await handlers.session_before_compact(event, clean.ctx);
+		check("clean session tries opencode-go first", clean.registryCalls[0] === "opencode-go/glm-5.3", JSON.stringify(clean.registryCalls));
+		check("and ends with the local model", clean.registryCalls[clean.registryCalls.length - 1] === HAL_REF, JSON.stringify(clean.registryCalls));
+		check("and falls through to Pi only when nothing answers", rClean === undefined && clean.registryCalls.length === 5, JSON.stringify(clean.registryCalls));
+		check(
+			"and says so, naming what failed, instead of going silent",
+			clean.notes.some((n) => /no summarizer answered/.test(n.message) && /stub: no auth/.test(n.message)),
+			messages(clean),
+		);
+		check(
+			"and names the model Pi is about to try, which may be the dead one",
+			clean.notes.some((n) => /Pi will summarize with remote-hosted\/model-b/.test(n.message)),
+			messages(clean),
+		);
+
+		// The outage that motivated this, reproduced end to end: every candidate is in the
+		// catalogue, every one resolves auth (getApiKeyAndHeaders does not validate a key),
+		// and every call comes back with the real error -- 429 weekly cap, 401 expired key,
+		// and a local endpoint that is not answering. The operator has to be able to see all
+		// of it from the final notify alone, including the local one at the end.
+		const outageErrors = {
+			"opencode-go/glm-5.3": "429 GoUsageLimitError",
+			"opencode-go/kimi-k3": "429 GoUsageLimitError",
+			"openrouter/deepseek/deepseek-v4.1-flash-1017": "401 User not found",
+			"openrouter/deepseek/deepseek-v4.1-flash": "401 User not found",
+			[HAL_REF]: "ECONNREFUSED 192.168.0.29:8731",
+		};
+		compactWith(async (_preparation, model) => {
+			throw new Error(outageErrors[`${model.provider}/${model.id}`] ?? "stub: unexpected candidate");
+		});
+		const deadAuth = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: cleanCatalog });
+		const rOutage = await handlers.session_before_compact(event, deadAuth.ctx);
+		check(
+			"a dead key is named in the final notify, not just in the per-candidate one",
+			deadAuth.notes.some(
+				(n) => /no summarizer answered/.test(n.message) && /429 GoUsageLimitError/.test(n.message) && /401 User not found/.test(n.message),
+			),
+			messages(deadAuth),
+		);
+		check(
+			"and the local candidate survives into it",
+			deadAuth.notes.some((n) => /no summarizer answered/.test(n.message) && n.message.includes(HAL_REF)),
+			messages(deadAuth),
+		);
+		check("and a clean session still falls through to Pi", rOutage === undefined);
+
+		// A clean session whose selected model is local must not be handed that model to
+		// try, only for Pi to try it again -- on llm01's four KV slots that is a wasted one.
+		const cleanLocal = mkCtx(transcriptClean, { model: HAL, catalog: cleanCatalog, authOk: [] });
+		const rCleanLocal = await handlers.session_before_compact(event, cleanLocal.ctx);
+		check(
+			"clean session does not re-try the selected local model",
+			rCleanLocal === undefined && !cleanLocal.registryCalls.includes(HAL_REF),
+			JSON.stringify(cleanLocal.registryCalls),
+		);
+
+		// Which local model goes first is a security-relevant choice, not a cosmetic one:
+		// a plain name sort put the public WAN route ahead of the LAN route and ahead of
+		// loopback. Biggest context first (a model that cannot hold the preparation cannot
+		// summarize it), then the route that stays inside the network.
+		process.env.PI_CODING_AGENT_DIR = sumDirMulti;
+		try {
+			const ordered = mkCtx(transcriptWithSecret, { model: SUM_REMOTE, catalog: [OMLX, HAL_PUB, HAL], authOk: [] });
+			await handlers.session_before_compact(event, ordered.ctx);
+			check(
+				"local candidates are ordered biggest-context first, LAN before public before loopback-small",
+				JSON.stringify(ordered.registryCalls) ===
+					JSON.stringify([HAL_REF, "llm01-halogen-public/halogen-qwen3.8-flash-next", "local-omlx/Ornith-1.5-35B-A3B-MLX-6bit"]),
+				JSON.stringify(ordered.registryCalls),
+			);
 		} finally {
 			process.env.PI_CODING_AGENT_DIR = sumDir;
 		}
-	}
 
-	// Same for a secret reached through the grep gate rather than read.
-	const grepTainted = mkCtx(transcriptWithGrepSecret);
-	const rGrep = await handlers.session_before_compact(event, grepTainted.ctx);
-	check("grep-tainted session also stays off the remote summarizers", grepTainted.registryCalls.length === 0 && rGrep === undefined);
-
-	// A read an earlier compaction summarized away: invisible to the retained
-	// projection, present in the raw transcript -- and the summary may carry the
-	// secret, so this session must not be summarized remotely either.
-	const compacted = mkCtx(transcriptWithSecret, {
-		projected: [{ message: { role: "user", content: "[summary] read the key" } }],
-	});
-	const rCompacted = await handlers.session_before_compact(event, compacted.ctx);
-	check("a compacted-away read keeps the summarizer local", compacted.registryCalls.length === 0 && rCompacted === undefined);
-
-	// A clean session tries every candidate in order and ends with the local model, so
-	// a remote outage cannot strand it. Nothing answers here, so it still falls
-	// through -- but only after the local model has been given the chance.
-	const cleanCatalog = [...REMOTE_CANDS, HAL];
-	const clean = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: cleanCatalog, authOk: [] });
-	const rClean = await handlers.session_before_compact(event, clean.ctx);
-	check("clean session tries opencode-go first", clean.registryCalls[0] === "opencode-go/glm-5.3", JSON.stringify(clean.registryCalls));
-	check("and ends with the local model", clean.registryCalls[clean.registryCalls.length - 1] === HAL_REF, JSON.stringify(clean.registryCalls));
-	check("and falls through to Pi only when nothing answers", rClean === undefined && clean.registryCalls.length === 5, JSON.stringify(clean.registryCalls));
-	check(
-		"and says so, naming what failed, instead of going silent",
-		clean.notes.some((n) => /no summarizer answered/.test(n.message) && /stub: no auth/.test(n.message)),
-		messages(clean),
-	);
-	check(
-		"and names the model Pi is about to try, which may be the dead one",
-		clean.notes.some((n) => /Pi will summarize with remote-hosted\/model-b/.test(n.message)),
-		messages(clean),
-	);
-
-	// The outage that motivated this, reproduced end to end: every candidate is in the
-	// catalogue, every one resolves auth (getApiKeyAndHeaders does not validate a key),
-	// and every call comes back with the real error -- 429 weekly cap, 401 expired key,
-	// and a local endpoint that is not answering. The operator has to be able to see all
-	// of it from the final notify alone, including the local one at the end.
-	const outageErrors = {
-		"opencode-go/glm-5.3": "429 GoUsageLimitError",
-		"opencode-go/kimi-k3": "429 GoUsageLimitError",
-		"openrouter/deepseek/deepseek-v4.1-flash-1017": "401 User not found",
-		"openrouter/deepseek/deepseek-v4.1-flash": "401 User not found",
-		[HAL_REF]: "ECONNREFUSED 192.168.0.29:8731",
-	};
-	compactWith(async (_preparation, model) => {
-		throw new Error(outageErrors[`${model.provider}/${model.id}`] ?? "stub: unexpected candidate");
-	});
-	const deadAuth = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: cleanCatalog });
-	const rOutage = await handlers.session_before_compact(event, deadAuth.ctx);
-	check(
-		"a dead key is named in the final notify, not just in the per-candidate one",
-		deadAuth.notes.some(
-			(n) => /no summarizer answered/.test(n.message) && /429 GoUsageLimitError/.test(n.message) && /401 User not found/.test(n.message),
-		),
-		messages(deadAuth),
-	);
-	check(
-		"and the local candidate survives into it",
-		deadAuth.notes.some((n) => /no summarizer answered/.test(n.message) && n.message.includes(HAL_REF)),
-		messages(deadAuth),
-	);
-	check("and a clean session still falls through to Pi", rOutage === undefined);
-
-	// A clean session whose selected model is local must not be handed that model to
-	// try, only for Pi to try it again -- on llm01's four KV slots that is a wasted one.
-	const cleanLocal = mkCtx(transcriptClean, { model: HAL, catalog: cleanCatalog, authOk: [] });
-	const rCleanLocal = await handlers.session_before_compact(event, cleanLocal.ctx);
-	check(
-		"clean session does not re-try the selected local model",
-		rCleanLocal === undefined && !cleanLocal.registryCalls.includes(HAL_REF),
-		JSON.stringify(cleanLocal.registryCalls),
-	);
-
-	// Which local model goes first is a security-relevant choice, not a cosmetic one:
-	// a plain name sort put the public WAN route ahead of the LAN route and ahead of
-	// loopback. Biggest context first (a model that cannot hold the preparation cannot
-	// summarize it), then the route that stays inside the network.
-	process.env.PI_CODING_AGENT_DIR = sumDirMulti;
-	try {
-		const ordered = mkCtx(transcriptWithSecret, { model: SUM_REMOTE, catalog: [OMLX, HAL_PUB, HAL], authOk: [] });
-		await handlers.session_before_compact(event, ordered.ctx);
+		// A candidate the catalog does have is the one auth is asked for -- the loop
+		// gates on find() before spending an auth resolution on it, and the order in
+		// SUMMARIZERS is the order tried.
+		const oneAnswer = mkCtx(transcriptClean, {
+			model: SUM_REMOTE,
+			catalog: [{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash", baseUrl: "https://openrouter.ai/api/v1", contextWindow: 1000000 }],
+			authOk: ["openrouter/deepseek/deepseek-v4.1-flash"],
+		});
+		// Installed explicitly: the outage stub above would otherwise serve here, making
+		// the fall-through below pass for the wrong reason.
+		compactWith(async () => {
+			throw new Error("401 User not found");
+		});
+		const rAnswer = await handlers.session_before_compact(event, oneAnswer.ctx);
 		check(
-			"local candidates are ordered biggest-context first, LAN before public before loopback-small",
-			JSON.stringify(ordered.registryCalls) ===
-				JSON.stringify([HAL_REF, "llm01-halogen-public/halogen-qwen3.8-flash-next", "local-omlx/Ornith-1.5-35B-A3B-MLX-6bit"]),
-			JSON.stringify(ordered.registryCalls),
+			"only a catalogued candidate is asked for auth",
+			JSON.stringify(oneAnswer.authCalls) === JSON.stringify(["openrouter/deepseek/deepseek-v4.1-flash"]),
+			JSON.stringify(oneAnswer.authCalls),
 		);
+		check("and a throwing summarizer still falls through to Pi", rAnswer === undefined);
+
+		// An aborted compaction is left alone, and a summarization that comes back aborted
+		// does not throw -- pi only turns stopReason "error" and "length" into exceptions,
+		// so an empty summary would otherwise be persisted over the turns it failed to
+		// summarize.
+		const aborted = new AbortController();
+		aborted.abort();
+		const abortedCtx = mkCtx(transcriptClean);
+		const rAborted = await handlers.session_before_compact({ ...event, signal: aborted.signal }, abortedCtx.ctx);
+		check("an already-aborted compaction is left alone", rAborted === undefined && abortedCtx.registryCalls.length === 0, JSON.stringify(abortedCtx.registryCalls));
+		compactWith(async () => ({ summary: "", firstKeptEntryId: "e1", tokensBefore: 1234 }));
+		const cleanEmpty = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: [HAL] });
+		const rEmpty = await handlers.session_before_compact(event, cleanEmpty.ctx);
+		check("a summarizer that returns no summary does not produce a compaction", rEmpty === undefined && compactCalls.length === 1, JSON.stringify({ rEmpty, compactCalls }));
 	} finally {
-		process.env.PI_CODING_AGENT_DIR = sumDir;
+		process.env.PI_CODING_AGENT_DIR = savedPiDir;
 	}
-
-	// A candidate the catalog does have is the one auth is asked for -- the loop
-	// gates on find() before spending an auth resolution on it, and the order in
-	// SUMMARIZERS is the order tried.
-	const oneAnswer = mkCtx(transcriptClean, {
-		model: SUM_REMOTE,
-		catalog: [{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash", baseUrl: "https://openrouter.ai/api/v1", contextWindow: 1000000 }],
-		authOk: ["openrouter/deepseek/deepseek-v4.1-flash"],
-	});
-	const rAnswer = await handlers.session_before_compact(event, oneAnswer.ctx);
-	check(
-		"only a catalogued candidate is asked for auth",
-		JSON.stringify(oneAnswer.authCalls) === JSON.stringify(["openrouter/deepseek/deepseek-v4.1-flash"]),
-		JSON.stringify(oneAnswer.authCalls),
-	);
-	check("and a failing auth still falls through to Pi", rAnswer === undefined);
-
-	// An aborted compaction is left alone, and a summarization that comes back aborted
-	// does not throw -- pi only turns stopReason "error" and "length" into exceptions,
-	// so an empty summary would otherwise be persisted over the turns it failed to
-	// summarize.
-	const aborted = new AbortController();
-	aborted.abort();
-	const rAborted = await handlers.session_before_compact({ ...event, signal: aborted.signal }, mkCtx(transcriptClean).ctx);
-	check("an already-aborted compaction is left alone", rAborted === undefined);
-	compactWith(async () => ({ summary: "", firstKeptEntryId: "e1", tokensBefore: 1234 }));
-	const cleanEmpty = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: [HAL] });
-	const rEmpty = await handlers.session_before_compact(event, cleanEmpty.ctx);
-	check("a summarizer that returns no summary does not produce a compaction", rEmpty === undefined && compactCalls.length === 1, JSON.stringify({ rEmpty, compactCalls }));
 }
 
 console.log("\nextension loads in pi's own loader");

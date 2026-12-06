@@ -235,8 +235,7 @@ export function providerIsLocal(provider: string | undefined): boolean {
  * The local provider set, for a caller that has to filter a whole catalogue in one
  * pass instead of asking `providerIsLocal` per model. Same rule as above: it re-reads
  * models.json, so calling it once and building a set is both cheaper and fresher than
- * calling `providerIsLocal` per model -- the summarizer does that for every model pi
- * knows about, and a per-model read would be a file read per model.
+ * calling `providerIsLocal` per model.
  *
  * `readable` is part of the contract and must not be flattened away by a caller: an
  * unreadable models.json yields an empty `providers` too, and the two states need

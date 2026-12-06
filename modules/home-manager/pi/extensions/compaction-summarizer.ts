@@ -223,10 +223,6 @@ function compareKeys(a: Candidate, b: Candidate): number {
  * run. The loop resolves auth per candidate regardless, so a local provider that is
  * declared but unreachable fails here like any other candidate rather than being
  * silently assumed good.
- *
- * The selected model is deliberately NOT prepended: when it is local the handler has
- * already handed the job back to Pi, and a clean session must not try it here and then
- * watch Pi try it again -- on llm01's four KV slots that is a wasted slot.
  */
 function localSummarizers(ctx: ExtensionContext, info: { providers: string[]; readable: boolean }): Candidate[] {
 	if (!info.readable || info.providers.length === 0) return [];
@@ -276,8 +272,17 @@ function attributionHeaders(model: { provider: string; baseUrl: string }): Recor
 		: undefined;
 }
 
+/** A notify must never be able to veto a cancel. */
+function safeNotify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void {
+	try {
+		ctx.ui.notify(message, level);
+	} catch {
+		/* the decision stands without it */
+	}
+}
+
 function selectedName(ctx: ExtensionContext): string {
-	return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no model is selected";
+	return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "the selected model";
 }
 
 /**
@@ -334,8 +339,10 @@ async function tryCandidate(
 		);
 		// A summarization that comes back aborted does NOT throw -- pi only turns
 		// stopReason "error" and "length" into exceptions (core/compaction/
-		// compaction.js getSummarizationFailure), so an empty summary would otherwise
-		// be persisted over the turns it failed to summarize.
+		// compaction.js getSummarizationFailure). The empty-summary check below rejects
+		// that case; a NON-EMPTY partial summary from an aborted summarization still
+		// passes it and can be persisted over the turns it did not finish, which
+		// matches pi's own default behaviour.
 		if (!result || typeof result.summary !== "string" || result.summary.trim() === "") {
 			failures.push(`${model.provider}/${model.id}: returned no summary (timed out or aborted)`);
 			ctx.ui.notify(`compaction: ${model.provider}/${model.id} returned no summary, falling back`, "warning");
@@ -368,14 +375,15 @@ async function summarize(
 	// TAINT RULE in the header.
 	if (tainted) {
 		if (providerIsLocal(ctx.model?.provider)) {
-			ctx.ui.notify(`compaction: secrets in context (${taintReason}), summarizing with the selected local model`, "info");
+			safeNotify(ctx, `compaction: secrets in context (${taintReason}), summarizing with the selected local model`, "info");
 			return undefined;
 		}
 		if (local.length === 0) {
 			const why = info.readable
 				? "this host declares no local provider to summarize with"
 				: "models.json could not be read, so no provider on this host can be told from a remote one";
-			ctx.ui.notify(
+			safeNotify(
+				ctx,
 				`compaction: this session read secrets (${taintReason}), ${selectedName(ctx)} is remote, and ${why}. ` +
 					`Nothing is summarized: a summary would carry that material to a remote provider.`,
 				"error",
@@ -387,23 +395,45 @@ async function summarize(
 	// Tainted: this host's local models and nothing else -- the case with no local
 	// model already cancelled above. Clean: the cheap remote candidates, with the
 	// local ones behind them so an outage cannot strand the session, and without the
-	// selected model, which Pi would only try a second time.
+	// selected model, which Pi would only try a second time. The selected model is
+	// deliberately NOT prepended: when it is local the handler has already handed the
+	// job back to Pi, and a clean session must not try it here and then watch Pi try
+	// it again -- on llm01's four KV slots that is a wasted slot.
 	const selected = ctx.model;
 	if (tainted) {
 		// Attribute the intervention, not just the fact of it: the operator needs to see
 		// that the selected model was bypassed and what made that necessary.
-		ctx.ui.notify(
+		safeNotify(
+			ctx,
 			`compaction: secrets in context (${taintReason}) and ${selectedName(ctx)} is remote; summarizing with ` +
 				`this host's local models`,
 			"info",
 		);
 	}
-	const candidates: Candidate[] = !tainted
-		? [...SUMMARIZERS, ...local.filter((candidate) => candidate.provider !== selected?.provider || candidate.id !== selected.id)]
-		: local;
+	// A models.json provider can collide with a SUMMARIZERS entry (same provider and
+	// id), so the combined clean list is deduped; the seen-set keeps the first
+	// occurrence, which is the higher-priority remote one.
+	const candidates: Candidate[] = [];
+	if (!tainted) {
+		const seen = new Set<string>();
+		for (const candidate of [
+			...SUMMARIZERS,
+			...local.filter((candidate) => candidate.provider !== selected?.provider || candidate.id !== selected.id),
+		]) {
+			const key = `${candidate.provider}/${candidate.id}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			candidates.push(candidate);
+		}
+	} else {
+		candidates.push(...local);
+	}
 	const failures: string[] = [];
 
 	for (const candidate of candidates) {
+		// An aborted outer signal must not keep resolving auth/compact for the
+		// remaining candidates.
+		if (signal.aborted) break;
 		const outcome = await tryCandidate(candidate, ctx, preparation, customInstructions, signal, failures);
 		if (outcome !== undefined) return outcome;
 	}
@@ -415,7 +445,8 @@ async function summarize(
 	// so the only safe answer left is to refuse. See the TAINT RULE in the header.
 	const why = formatFailures(failures);
 	if (tainted) {
-		ctx.ui.notify(
+		safeNotify(
+			ctx,
 			`compaction: no local summarizer answered [${why}], so nothing is summarized. This session read ` +
 				`secrets (${taintReason}) and ${selectedName(ctx)} is remote; a summary would carry that material ` +
 				`off the machine.`,
@@ -455,10 +486,11 @@ export default function (pi: ExtensionAPI) {
 			// decide it here instead of letting the exception decide it.
 			const message = error instanceof Error ? error.message : String(error);
 			if (!tainted) {
-				ctx.ui.notify(`compaction: summarizer errored (${message}); Pi will summarize with ${selectedName(ctx)}.`, "warning");
+				safeNotify(ctx, `compaction: summarizer errored (${message}); Pi will summarize with ${selectedName(ctx)}.`, "warning");
 				return undefined;
 			}
-			ctx.ui.notify(
+			safeNotify(
+				ctx,
 				`compaction: the summarizer errored (${message}) and this session read secrets (${taint}), so ` +
 					`nothing is summarized: ${selectedName(ctx)} is remote.`,
 				"error",
