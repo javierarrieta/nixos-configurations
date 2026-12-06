@@ -218,17 +218,60 @@ leaky. The compaction summarizer
 (`compaction-summarizer.ts`) re-derives taint through this same function before
 trying any remote summarizer, so neither path can be blinded by a compaction.
 
-The summarizer does not fall through to Pi when the session is tainted and the
-selected model is remote. Pi's default summarizer uses the selected model, so
-falling through would be the summarizer extension making the exact remote call it
-exists to refuse, and the guard cannot cover that state: it refuses *switches* out
-of a tainted session, and a resume that comes back tainted with a remote model
-already selected only produces a notification (the status line reads "secrets in
-context + REMOTE model"). So the handler asks the guard's `providerIsLocal` and,
-when the selected provider is not local, returns `cancel`. The cost is a refused
-compaction -- an overflow-triggered one fails and says so -- against the
-alternative of shipping the summary onward. The notify names the remedy: switch to
-a local model and `/compact`, or start `/new`.
+The summarizer never lets a tainted session fall through to Pi. Pi's default
+summarizer uses the selected model, so falling through would be the summarizer
+extension making the exact remote call it exists to refuse, and the guard cannot
+cover that state: it refuses *switches* out of a tainted session, and a resume that
+comes back tainted with a remote model already selected only produces a notification
+(the status line reads "secrets in context + REMOTE model"). So the handler asks the
+guard's `providerIsLocal` and, when the selected provider is not local, summarizes
+with this host's local models itself -- halogen or omlx, whichever this host's
+`models.json` declares; nothing is hardcoded, and the selected model is used when it
+is already local. This is the remedy the earlier version only told the operator to
+apply by hand ("switch to a local model and `/compact`") performed on the spot.
+
+`cancel` is what is left when no local model answers, and it is the rule that makes
+the rest of that branch safe. A candidate that is missing from the catalogue, has no
+resolvable auth, throws, or hands back an empty summary has not summarized anything,
+and returning `undefined` at that point hands the job to the selected remote model --
+so a version of this change that only added a local candidate leaked exactly where it
+was meant to protect. Two states cancel: a host whose `models.json` declares no local
+provider (or cannot be read, which the notify distinguishes because the two need
+different fixes), and a host that declares local models and gets no summary out of any
+of them. In both the cost is a refused compaction -- an overflow-triggered one fails
+and says so -- against the alternative of shipping the summary off the machine. A
+throw out of the handler counts as "did not answer": pi swallows a handler exception
+and returns no result (`core/extensions/runner.js`), so an exception is not a refusal
+unless this file makes it one. An empty summary counts too, because pi turns only
+`stopReason` "error" and "length" into exceptions -- a summarization that comes back
+aborted would otherwise be persisted over the turns it failed to summarize.
+
+Which local model goes first is not cosmetic. The set is every provider
+`models.json` declares -- the guard's trust boundary is that declaration, not this
+file's opinion about the endpoint -- but the *order* decides which route a tainted
+summary traverses: largest declared `contextWindow` first, because the preparation was
+sized for the model that was selected and one that cannot hold it cannot summarize it;
+then by how far the endpoint stays inside this host's own network (loopback, then
+RFC1918, then `.local`, then anything else). A plain name sort cannot do that job --
+measured, `"llm01-halogen/x".localeCompare("llm01-halogen-public/x")` is `1`, so the
+alphabetical rule picked the public WAN route ahead of the LAN route and ahead of
+loopback `local-omlx`. Every declared local model is offered rather than one, so the
+rule does not rest on a single endpoint being up.
+
+A clean session gets the same local models at the *end* of the candidate list, and
+that is what makes the remote list survivable. The candidates can all be dead at
+once: opencode-go enforces a weekly cap, and an expired OpenRouter key is invisible
+to `getApiKeyAndHeaders`, which resolves a stored key without validating it, so the
+key's death surfaces only as a failed call. Measured 2026-12-06 with both true at
+once -- 429 `GoUsageLimitError` from opencode-go, then 401 "User not found" from
+OpenRouter -- and the compaction died, because returning `undefined` is not neutral:
+Pi then summarizes with the selected model, which is the opencode-go model that had
+just failed. Local models behind the remote ones remove that cliff, and the last
+notify names every failure and the model Pi is about to try, instead of the last
+"falling back" being the last thing seen before a dead compaction. Each attempt is
+bounded by a wall-clock timeout, because pi sets none for compaction and the declared
+LAN endpoints have no failover by design: an off-network laptop asking for
+`192.168.0.29` hangs rather than erroring, and pi awaits this handler.
 
 That cross-extension import is load-bearing and has a layout requirement. pi
 canonicalizes (realpaths) an extension path before importing it, so the two files
@@ -398,9 +441,10 @@ it), or **deferred** (§12).
    refusal the operator can see and route around, which is the cheap direction. Under a
    local provider the same match is not a refusal at all -- it taints the session, and
    the cost is deferred: the next `/model` switch is refused with "this session read
-   secrets", and a tainted session on a remote model cannot compact at all
-   (`session_before_compact` cancels; it announces the reason first, so this is visible,
-   but it is the expensive half).
+   secrets", and a tainted session on a remote model is summarized only by a local
+   model -- if none answers, `session_before_compact` cancels rather than let the
+   remote one do it. It announces the reason first, so this is visible, but it is the
+   expensive half.
 
    Measured on a real session (2026-12-05): 5 tainting tool calls, 0 secrets disclosed.
    Two were a pattern phrase inside a quoted section label -- `echo "--- DATABASE_URL
@@ -480,7 +524,7 @@ it), or **deferred** (§12).
 All of it is reproducible from the repo.
 
 ```
-scripts/pi-secret-guard-tests.sh          # 151 behavioural checks
+scripts/pi-secret-guard-tests.sh          # 178 behavioural checks
 nix flake check --no-build                # rc 0
 nix build --no-link --impure --expr \
   'builtins.getFlake (toString ./.).homeConfigurations.<host>.activationPackage'
@@ -493,7 +537,7 @@ The wrapper also links the discovered module into `$REPO/node_modules/@earendil-
 for the run (node_modules/ is gitignored; the link is removed after): the summarizer
 imports `compact` from the bare package name at runtime, and without the pin bun
 resolves that specifier through its install cache -- measured 2026-12-06, where a stale
-cache entry made every run die with an unrelated resolution error. The 151 checks cover:
+cache entry made every run die with an unrelated resolution error. The 178 checks cover:
 the provider set coming from `models.json`; a missing or empty
 `models.json` blocking everything and announcing itself; local allow plus taint; the
 refusal and single revert on a tainted model switch; the revert fallback when
@@ -514,7 +558,17 @@ revision let through (`ssh host 'printenv'`, `bash -lc 'printenv'`, `docker exec
 transcript whose only flagged calls quoted a phrase replays clean; the full session lifecycle including `reload`, `resume` and
 `fork` re-derivation from recorded `read` and `grep` calls, replay failing closed on a
 recorded grep whose root can no longer be resolved, a clean transcript not coming
-back tainted, and prose that merely names a secret file not tainting; and a negative
+back tainted, and prose that merely names a secret file not tainting; the compaction
+summarizer driven through a stubbed `compact`, so the summarization call itself is
+exercised and no test can reach a socket -- a tainted session summarizing with the
+local model with no remote one probed, cancelling instead of falling through when the
+local call throws, returns no summary, has no resolvable auth or is missing from the
+catalogue, cancelling for the right reason when `models.json` declares no local
+provider or cannot be read, a handler exception on a tainted session being a refusal
+rather than a silent fall-through, a clean session ending on the local model and
+naming every failure plus the model Pi will try, local candidates ordered
+biggest-context first with the LAN route ahead of the public one, and the selected
+model not being tried twice; and a negative
 control proving pi's loader reports a broken extension, so the load check is sensitive
 rather than vacuous. Added 2026-12-06 with the attribution and clear: taint attribution
 on every surface (the status line, the live notify, the `model_select` refusal and the
@@ -525,7 +579,7 @@ confirmed clear empties the status line and unblocks the remote switch, a cleare
 re-derives on resume, and clearing a clean session is a no-op that skips the confirm);
 the probe decision (the `AGENTS.md`-prescribed probe form runs under a local provider
 and taints attributed to "credential fetch", and is blocked under a remote provider);
-and the summarizer attributing its cancellation to the trigger.
+and the summarizer attributing its intervention or cancellation to the trigger.
 
 Measured 2026-12-02 on the coder-workspace generation: `models.json` providers
 `["llm01-halogen"]`; `settings.json` `enabledModels`
@@ -559,7 +613,7 @@ was missing from the first version's host list.
 | File | Change |
 |---|---|
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts` | the gate |
-| `modules/home-manager/pi/extensions/compaction-summarizer.ts` | taint-aware compaction; attributes the cancellation to the trigger (2026-12-06) |
+| `modules/home-manager/pi/extensions/compaction-summarizer.ts` | taint-aware compaction, local summarizers in order; attributes the intervention or the cancellation to the trigger (2026-12-06) |
 | `modules/home-manager/pi/default.nix` | `piZdrRemoteModels`, `enabledModels`, extension declaration, `pi-secret-guard` pin |
 | `scripts/pi-secret-guard-tests.mjs` | the behavioural suite |
 | `scripts/pi-secret-guard-tests.sh` | its entry point (finds bun and pi; pins the bare package specifier for the run) |

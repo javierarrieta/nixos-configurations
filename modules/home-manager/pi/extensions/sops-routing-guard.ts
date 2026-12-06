@@ -231,6 +231,24 @@ export function providerIsLocal(provider: string | undefined): boolean {
 	return new Set(readLocalProviders().providers).has(provider);
 }
 
+/**
+ * The local provider set, for a caller that has to filter a whole catalogue in one
+ * pass instead of asking `providerIsLocal` per model. Same rule as above: it re-reads
+ * models.json, so calling it once and building a set is both cheaper and fresher than
+ * calling `providerIsLocal` per model -- the summarizer does that for every model pi
+ * knows about, and a per-model read would be a file read per model.
+ *
+ * `readable` is part of the contract and must not be flattened away by a caller: an
+ * unreadable models.json yields an empty `providers` too, and the two states need
+ * different explanations. "This host declares no local provider" sends the operator to
+ * fix models.json when the real problem is that it could not be read -- and the guard's
+ * own warn-once cannot help, because the summarizer holds a separate module instance
+ * that never sees a `session_start`.
+ */
+export function localProviderInfo(): { providers: string[]; readable: boolean } {
+	return readLocalProviders();
+}
+
 /** What to suggest when a read is blocked: a provider that is actually local here. */
 function localHint(): string {
 	const names = localProviders ? [...localProviders] : [];
