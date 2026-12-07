@@ -220,10 +220,26 @@ in
       # LAN route was disabled on purpose, so nothing sits behind it here either.
       #
       # THE PI IS FLIPPED (2026-10-13): it dials titan as 192.168.133.3 and answers
-      # node_exporter there. The add-on's allowed_ips must stay
-      # EXACTLY 192.168.133.0/24 -- the add-on commonly defaults to 0.0.0.0/0, which
-      # grabs the Pi's default route, kills its internet and takes the old tunnel
-      # down with it. That is the lockout, and it is not fixable remotely.
+      # node_exporter there.
+      #
+      # TWO DIFFERENT allowed_ips, easy to conflate. This peer's `allowedIPs` below
+      # is what TITAN routes into the tunnel: a /32, because nothing is reachable
+      # behind the Pi. The HA add-on's `allowed_ips` is what the PI sends into the
+      # tunnel, and that one is 192.168.133.0/24 *plus* 192.168.0.0/24 (widened
+      # 2026-12-02; it was the mesh /24 alone before).
+      #
+      # WHY THE EXTRA /24: so the Pi can push its journal to the casa rsyslog intake
+      # at 192.168.0.41:514. HAOS cannot ship host logs any other way -- read-only
+      # rootfs, no rsyslog, and journald never creates /dev/log -- so reaching the
+      # LAN is the only path. Return traffic works because forwardToLan masquerades
+      # 192.168.133.0/24 -> 192.168.0.0/24 on this host.
+      #
+      # LOCKOUT WARNING, STILL IN FORCE: what must never appear on the Pi is a
+      # DEFAULT ROUTE. The add-on commonly defaults allowed_ips to 0.0.0.0/0, which
+      # grabs that route, kills the Pi's internet and takes the tunnel down with it;
+      # that is the lockout and it is not fixable remotely. A named /24 does not
+      # reopen it -- which is exactly why widening to 192.168.0.0/24 was safe to do
+      # over the tunnel and 0.0.0.0/0 never would have been.
       #
       # NOTE ON SCOPE: .3 is inside staticSubnet (192.168.133.0/25), so public-host
       # answers 6443/10250/9100/4243 to it. That follows the spec's addressing
