@@ -906,8 +906,9 @@ console.log("\ncompaction summarizer is taint-aware");
 	process.env.PI_CODING_AGENT_DIR = sumDir;
 	try {
 
-		// Shapes taken from what the flake actually declares, because the order the
-		// summarizer tries these in is the point of several checks below.
+		// Shapes taken from what the flake actually declares. Catalog order does not
+		// decide the order tried -- the summarizer iterates SUMMARIZERS and looks each
+		// candidate up -- so the sequence is pinned explicitly below, not inferred here.
 		const HAL = { provider: "llm01-halogen", id: "halogen-qwen3.8-flash-next", baseUrl: "http://192.168.0.29:8731/v1", contextWindow: 262144 };
 		const HAL_PUB = { provider: "llm01-halogen-public", id: "halogen-qwen3.8-flash-next", baseUrl: "https://llm.titan.arrieta.eu/v1", contextWindow: 262144 };
 		const OMLX = { provider: "local-omlx", id: "Ornith-1.5-35B-A3B-MLX-6bit", baseUrl: "http://127.0.0.1:8000/v1", contextWindow: 65000 };
@@ -1108,9 +1109,19 @@ console.log("\ncompaction summarizer is taint-aware");
 		const cleanCatalog = [...REMOTE_CANDS, HAL];
 		const clean = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: cleanCatalog, authOk: [] });
 		const rClean = await handlers.session_before_compact(event, clean.ctx);
+		// The whole sequence, not just its head: a swap across the OpenRouter/opencode-go
+		// boundary moves the default route onto the other retention mechanism, and an
+		// index-0 check alone would let it through silently.
 		check(
-			"clean session tries the OpenRouter deepseek first",
-			clean.registryCalls[0] === "openrouter/deepseek/deepseek-v4.1-flash-1017",
+			"clean session tries the remote candidates in SUMMARIZERS order, OpenRouter deepseek first",
+			JSON.stringify(clean.registryCalls) ===
+				JSON.stringify([
+					"openrouter/deepseek/deepseek-v4.1-flash-1017",
+					"openrouter/deepseek/deepseek-v4.1-flash",
+					"opencode-go/glm-5.3",
+					"opencode-go/kimi-k3",
+					HAL_REF,
+				]),
 			JSON.stringify(clean.registryCalls),
 		);
 		check("and ends with the local model", clean.registryCalls[clean.registryCalls.length - 1] === HAL_REF, JSON.stringify(clean.registryCalls));

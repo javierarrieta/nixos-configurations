@@ -88,6 +88,35 @@ if [ -n "$ZDR_BAD" ]; then
   exit 1
 fi
 
+# The OpenRouter half is the default route -- every clean-session compaction goes
+# there unless it fails -- and nothing in Nix declares it. What makes it safe is the
+# operator's OpenRouter account guardrail, which admits only providers that do not
+# store prompts and filters GET /models accordingly. That is an out-of-band setting,
+# so the measurement it was established by is duplicated here on purpose, in the same
+# shape as the piZdrRemoteModels check above: widening the default route has to be a
+# deliberate edit to this list, made by someone who re-measured the guardrail.
+OPENROUTER_ADMITTED="openrouter/deepseek/deepseek-v4.1-flash-1017 openrouter/deepseek/deepseek-v4.1-flash openrouter/z-ai/glm-5.3-flash"
+OPENROUTER_USED=$(grep -o '{ provider: "openrouter", id: "[^"]*" }' "$COMPACTION" | sed 's/.*id: "//; s/".*//; s|^|openrouter/|')
+if [ -z "$OPENROUTER_USED" ]; then
+  echo "no openrouter candidates found in $COMPACTION -- the guardrail check has gone vacuous" >&2
+  echo "(SUMMARIZERS was reformatted; fix this check rather than deleting it)" >&2
+  exit 1
+fi
+OPENROUTER_BAD=""
+for m in $OPENROUTER_USED; do
+  case " $OPENROUTER_ADMITTED " in
+    *" $m "*) ;;
+    *) OPENROUTER_BAD="$OPENROUTER_BAD $m" ;;
+  esac
+done
+if [ -n "$OPENROUTER_BAD" ]; then
+  echo "compaction-summarizer.ts offers openrouter models no guardrail measurement recorded:$OPENROUTER_BAD" >&2
+  echo "Re-measure GET openrouter.ai/api/v1/models with the operator's key, confirm the" >&2
+  echo "guardrail admits that provider (it must not store prompts), then add it to" >&2
+  echo "OPENROUTER_ADMITTED in this script and to the measurement block in the extension." >&2
+  exit 1
+fi
+
 echo "bun:    $BUN ($($BUN --version 2>/dev/null))"
 echo "module: $MODULE"
 echo "guard:  $GUARD"
