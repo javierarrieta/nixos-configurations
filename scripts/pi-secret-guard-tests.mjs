@@ -914,10 +914,10 @@ console.log("\ncompaction summarizer is taint-aware");
 		const SUM_LOCAL = HAL;
 		const SUM_REMOTE = { provider: "remote-hosted", id: "model-b", baseUrl: "https://remote.test/v1", contextWindow: 1000000 };
 		const REMOTE_CANDS = [
-			{ provider: "opencode-go", id: "glm-5.3", baseUrl: "https://opencode.test/v1", contextWindow: 200000 },
-			{ provider: "opencode-go", id: "kimi-k3", baseUrl: "https://opencode.test/v1", contextWindow: 200000 },
 			{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1017", baseUrl: "https://openrouter.ai/api/v1", contextWindow: 1000000 },
 			{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash", baseUrl: "https://openrouter.ai/api/v1", contextWindow: 1000000 },
+			{ provider: "opencode-go", id: "glm-5.3", baseUrl: "https://opencode.test/v1", contextWindow: 200000 },
+			{ provider: "opencode-go", id: "kimi-k3", baseUrl: "https://opencode.test/v1", contextWindow: 200000 },
 		];
 		const HAL_REF = "llm01-halogen/halogen-qwen3.8-flash-next";
 
@@ -1108,7 +1108,11 @@ console.log("\ncompaction summarizer is taint-aware");
 		const cleanCatalog = [...REMOTE_CANDS, HAL];
 		const clean = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: cleanCatalog, authOk: [] });
 		const rClean = await handlers.session_before_compact(event, clean.ctx);
-		check("clean session tries opencode-go first", clean.registryCalls[0] === "opencode-go/glm-5.3", JSON.stringify(clean.registryCalls));
+		check(
+			"clean session tries the OpenRouter deepseek first",
+			clean.registryCalls[0] === "openrouter/deepseek/deepseek-v4.1-flash-1017",
+			JSON.stringify(clean.registryCalls),
+		);
 		check("and ends with the local model", clean.registryCalls[clean.registryCalls.length - 1] === HAL_REF, JSON.stringify(clean.registryCalls));
 		check("and falls through to Pi only when nothing answers", rClean === undefined && clean.registryCalls.length === 5, JSON.stringify(clean.registryCalls));
 		check(

@@ -15,13 +15,17 @@
  * headers change. Works with any selected conversation model, so settings.json stays as
  * home-manager declares it (defaultProvider llm01-halogen).
  *
- * Model order -- opencode-go first, OpenRouter as fallback, this host's local models
- * behind them. The remote candidates are drawn only from `piZdrRemoteModels`
- * (modules/home-manager/pi/default.nix): opencode-go serves both zero-data-retention
- * and retaining endpoints, and the four listed there are the ones the operator treats
- * as ZDR. A candidate is used only if it is in the catalog and has working auth
- * (`modelRegistry.find` + `getApiKeyAndHeaders`), so a machine without opencode-go
- * login falls through to OpenRouter by itself.
+ * Model order -- OpenRouter deepseek-v4.1-flash first, opencode-go behind it, this
+ * host's local models last. The two remote halves are retention-filtered by different
+ * mechanisms: the OpenRouter half is admitted by the operator's account guardrail,
+ * which filters the catalog itself (measured below), and the opencode-go half is drawn
+ * only from `piZdrRemoteModels` (modules/home-manager/pi/default.nix), because
+ * opencode-go serves both zero-data-retention and retaining endpoints and the four
+ * listed there are the ones the operator treats as ZDR. A candidate is used only if it
+ * is in the catalog and has working auth (`modelRegistry.find` +
+ * `getApiKeyAndHeaders`), so a machine without an OpenRouter key falls through to
+ * opencode-go by itself, and one without opencode-go login falls through to a local
+ * model.
  *
  * That order is a COPY of `piZdrRemoteModels`, not a derivation of it: a .ts in
  * the repo cannot read a `let` binding in a Nix module at runtime. scripts/
@@ -85,7 +89,10 @@
  * LAST RESORT, for a clean session: the remote candidates can all be dead at once.
  * opencode-go enforces a weekly cap, and an expired OpenRouter key is not caught
  * by `getApiKeyAndHeaders` -- it resolves a stored key without validating it, so
- * the key's death is only discovered when the call is made. Measured 2026-12-06
+ * the key's death is only discovered when the call is made. (The order above has
+ * since been reversed, so today the OpenRouter 401 is the failure seen first and the
+ * weekly cap second; what the measurement established is that neither is caught by
+ * `getApiKeyAndHeaders`.) Measured 2026-12-06
  * with both conditions true: 429 GoUsageLimitError from opencode-go, then 401
  * "User not found" from OpenRouter, and the compaction died, because returning
  * undefined is not neutral -- Pi then summarizes with the selected model, which is
@@ -161,13 +168,16 @@ type Outcome = { compaction: Awaited<ReturnType<typeof compact>> } | { cancel: t
  * wrapper enforces it by text, because nothing at runtime can.
  */
 const SUMMARIZERS = [
-	// opencode-go, ZDR endpoints only (piZdrRemoteModels). glm-5.3 first: same
-	// class as the deepseek/glm flash models the OpenRouter half was chosen on.
-	{ provider: "opencode-go", id: "glm-5.3" },
-	{ provider: "opencode-go", id: "kimi-k3" },
-	// OpenRouter fallback -- guardrail-filtered, no-store providers only.
+	// OpenRouter first -- guardrail-filtered, no-store providers only. -1017 leads:
+	// of the three entries the guardrail admits it is the cheapest on input ($0.038/M
+	// against $0.051/M for the undated entry) and it answers with "reasoning": null,
+	// so a summary does not pay for thinking it does not need.
 	{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1017" },
 	{ provider: "openrouter", id: "deepseek/deepseek-v4.1-flash" },
+	// opencode-go behind it, ZDR endpoints only (piZdrRemoteModels). glm-5.3 first:
+	// same class as the deepseek/glm flash models the OpenRouter half was chosen on.
+	{ provider: "opencode-go", id: "glm-5.3" },
+	{ provider: "opencode-go", id: "kimi-k3" },
 ];
 
 /** Summaries do not need reasoning, and Pi omits the reasoning param for "off". */
