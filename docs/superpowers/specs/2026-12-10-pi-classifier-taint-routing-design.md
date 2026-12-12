@@ -1057,8 +1057,9 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
 15. **A cleared taint warns again on every resume, and that is deliberate but noisy.** The
     conservative arm ignores `secret-routing.clear`, so `session_start` still sees the
     transcript's taint and warns — on each `reload`, `resume` and `fork`, for as long as the
-    session lives, whenever the **dispatched** model is remote (with a local dispatch there is
-    nothing about to be sent, so it stays quiet). **Accepted**: the warning is the only
+    session lives, whenever the **selected** model is remote (the next request goes to the
+    selected model, not the one that last answered, so a session restored onto a local model
+    stays quiet). **Accepted**: the warning is the only
     signal that the transcript still holds the material compaction will re-read, and
     suppressing it would make the asymmetry invisible. If it becomes noise, the fix is a
     remembered per-branch "warned" marker, not a quieter conservative arm.

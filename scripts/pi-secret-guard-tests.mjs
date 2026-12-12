@@ -146,9 +146,14 @@ function harness(agentDir, initialModel, options = {}) {
 	let catalog = [];
 	let toolNames = 1;
 	let lastResultEvent;
+	// The persist-failure seam: the real `appendCustomEntry` throws when the entry cannot
+	// be written (and rolls its in-memory append back). `makeTranscriptUnreadable` models
+	// the read side, which is a different failure.
+	let failAppend;
 	let classifierModel;
 	let classifyResult = () => ({ api: "typesafe-system-one", answers: {}, stopReason: "stop" });
 	const classifierCalls = [];
+	const findOfTypeCalls = [];
 	// Stamp a transcript with what pi always records on an assistant message: the
 	// provider and model that produced it. `dispatchedProvider` reads that, and a fixture
 	// without it models a transcript pi cannot produce -- which made every fixture look
@@ -184,7 +189,13 @@ function harness(agentDir, initialModel, options = {}) {
 		},
 		modelRegistry: {
 			getAll: () => catalog,
-			findOfType: (_type, _provider, _id) => classifierModel,
+			// The arguments are recorded, not ignored: `findOfType` is what NAMES the
+			// classifier, so a stub that accepted anything would let a shipped detector point
+			// adjudication at a remote decision model and still pass the whole suite.
+			findOfType: (type, provider, id) => {
+				findOfTypeCalls.push([type, provider, id]);
+				return classifierModel;
+			},
 			classify: async (m, context, options) => {
 				classifierCalls.push({ model: m, context, options });
 				return typeof classifyResult === "function" ? classifyResult(context, options) : classifyResult;
@@ -226,6 +237,7 @@ function harness(agentDir, initialModel, options = {}) {
 		// it the new leaf; a stub that only recorded it would make `sessionTaint`
 		// look broken for a reason that does not exist in pi.
 		appendEntry: (customType, data) => {
+			if (failAppend && failAppend(customType)) throw new Error(`stub: ${customType} could not be persisted`);
 			const entry = { type: "custom", customType, data, id: `e${transcript.length + 1}`, parentId: leafId };
 			transcript.push(entry);
 			if (branchEntries && branchEntries !== transcript) branchEntries.push(entry);
@@ -272,6 +284,8 @@ function harness(agentDir, initialModel, options = {}) {
 		appended: () => appended,
 		virtualModels: () => virtualModels,
 		classifierCalls: () => classifierCalls,
+		// The `findOfType` arguments, so the classifier's identity can be asserted.
+		findOfTypeCalls: () => findOfTypeCalls,
 		// Model the classifier: the catalog entry `findOfType` answers, and the result
 		// `classify` returns (a value, or a function of the request).
 		setClassifier: (m, result) => {
@@ -312,6 +326,11 @@ function harness(agentDir, initialModel, options = {}) {
 		// Make getEntries throw, the unreadable-transcript case.
 		makeTranscriptUnreadable: () => {
 			unreadable = true;
+		},
+		// Make `pi.appendEntry` throw for the entry types the predicate matches, the
+		// persist-failure case.
+		failAppend: (predicate) => {
+			failAppend = predicate;
 		},
 		// Make pi.setModel return false (no auth for the revert target).
 		failSetModel: (value) => {
@@ -824,6 +843,65 @@ console.log("\nsession lifecycle");
 	);
 	check("and the status line says so", statusTainted(h, true));
 }
+{
+	// The warning and the footer answer "where does the NEXT request go", which is the
+	// selected model -- not the model that last answered. Restoring does not fire
+	// model_select (pi docs, Model Events) and the restored model is the last
+	// `model_change` or assistant message, whichever is later, so this branch shape
+	// resumes onto remote while its last assistant message is still local. Keying either
+	// surface on `dispatchedProvider` skips the only warning this state has, and the live
+	// fold is clean here, so nothing else would stop the next message.
+	const switchedThenResumed = [
+		{ message: { role: "user", content: "read the key" } },
+		{
+			message: {
+				role: "assistant",
+				// Explicit on purpose: `stamp()` would rewrite it to the harness model, and
+				// then the two implementations would agree and this check would prove nothing.
+				provider: "local-selfhosted",
+				model: "model-a",
+				content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "~/.ssh/id_ed25519" } }],
+			},
+		},
+		{ type: "model_change", provider: "remote-hosted", modelId: "model-b" },
+	];
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("resume", switchedThenResumed);
+	check(
+		"a session that switched to remote before the resume warns",
+		h.notes.some((n) => n.level === "error" && /still holds them/.test(n.message)),
+		JSON.stringify(h.notes.map((n) => n.message)),
+	);
+	check("and the footer names the remote model", statusTainted(h, true), `status=${h.status()}`);
+}
+{
+	// A persist failure on the heal must not also cost the warning. The unguarded version
+	// threw out of `session_start`, so pi logged an extension error and the handler never
+	// reached the warning or the footer -- the session was silently both un-healed and
+	// un-announced. Asserted on what the operator is told, because that is what the
+	// try/catch buys: the entry itself cannot exist, since the real append rolls its
+	// in-memory write back and rethrows.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	h.failAppend((customType) => customType === "secret-routing.taint");
+	let threw = false;
+	try {
+		await h.start("resume", transcriptWithSecret);
+	} catch {
+		threw = true;
+	}
+	check("a heal that cannot be persisted does not throw out of session_start", !threw);
+	check(
+		"and it says the taint could not be recorded",
+		h.notes.some((n) => n.level === "error" && /could not be recorded/.test(n.message)),
+		JSON.stringify(h.notes.map((n) => n.message)),
+	);
+	check(
+		"and the remote warning still fires",
+		h.notes.some((n) => n.level === "error" && /still holds them/.test(n.message)),
+		JSON.stringify(h.notes.map((n) => n.message)),
+	);
+	check("and the failed heal wrote nothing", h.appended().length === 0, JSON.stringify(h.appended()));
+}
 
 // A recorded session whose only flagged calls are pattern phrases inside quoted
 // literals. The guard sees text being *named*, not a command being run, so replay
@@ -871,16 +949,31 @@ console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
 {
 	// Fail closed: an unreadable transcript is exactly the state in which a
 	// secret could be hiding, so "cannot derive" taints rather than clears. The footer
-	// says "model unknown" rather than "REMOTE model": the gate treats unknown as
-	// remote (design doc decision 5), but the footer must not assert a provider it
-	// could not read.
+	// still reports the SELECTED model -- the transcript being unreadable says nothing
+	// about where the next request goes, and that is the question the footer answers.
 	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
 	h.makeTranscriptUnreadable();
 	await h.start("resume");
 	check(
 		"an unreadable transcript fails closed",
-		statusTainted(h) && /model unknown/.test(h.status() ?? ""),
+		statusTainted(h, true),
 		`status=${h.status()}`,
+	);
+	// "Model unknown" is for the state where the selected model itself cannot be read:
+	// that is the one case where the footer has no provider to name. The transcript here is
+	// readable and its last assistant message names a local provider, so the missing
+	// selection is the only cause left -- calling `makeTranscriptUnreadable` too would let
+	// either cause produce the wording, and then the check would pass on the pre-fix footer
+	// that keyed this on the transcript.
+	const unknownTranscript = transcriptWithSecret.map((entry, i) =>
+		i === 1 ? { ...entry, message: { ...entry.message, provider: "local-selfhosted", model: "model-a" } } : entry,
+	);
+	const unknown = harness(agentDirWith(["local-selfhosted"]), undefined);
+	await unknown.start("resume", unknownTranscript);
+	check(
+		"an unknown selected model says so rather than guessing",
+		statusTainted(unknown) && /model unknown/.test(unknown.status() ?? ""),
+		`status=${unknown.status()}`,
 	);
 }
 {
@@ -931,7 +1024,7 @@ console.log("\ntaint attribution (issue #204 F3)");
 	await h.start("resume");
 	check(
 		"an unreadable transcript taints with a named reason",
-		statusTainted(h) && /transcript could not be read/.test(h.status() ?? "") && /model unknown/.test(h.status() ?? ""),
+		statusTainted(h) && /transcript could not be read/.test(h.status() ?? ""),
 		`status=${h.status()}`,
 	);
 }
@@ -980,24 +1073,29 @@ console.log("\noperator clear of the taint (issue #204 F3, design doc §12.2)");
 	await h.start("resume", [...transcriptWithSecret, ...h.appended()]);
 	check("a cleared session stays cleared across a resume", !statusTainted(h));
 	check(
-		"a local dispatch on resume does not warn: nothing is about to be sent out",
+		"resuming onto a local model does not warn: nothing is about to be sent out",
 		!h.notes.some((n) => /read secrets earlier/.test(n.message)),
 		JSON.stringify(h.notes.map((n) => n.message)),
 	);
 	// Now the case the warning exists for: the transcript holds the material and the
-	// model that last answered is remote, so the next request would send it out.
+	// SELECTED model is remote, so the next request would send it out. A remote answer at
+	// the end of the branch is a remote selection on restore (the restored model is the
+	// last `model_change` or assistant message, whichever is later), so the harness model
+	// has to be remote here or the fixture models a state pi cannot restore into.
 	const remoteAnswer = { message: { role: "assistant", provider: "remote-hosted", model: "model-b", content: [] } };
-	await h.start("resume", [...transcriptWithSecret, ...h.appended(), remoteAnswer]);
+	const persisted = [...transcriptWithSecret, ...h.appended(), remoteAnswer];
+	const hr = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await hr.start("resume", persisted);
 	check(
-		"a remote dispatch on resume warns, because the next request would carry it",
-		h.notes.some((n) => /read secrets earlier/.test(n.message)),
-		JSON.stringify(h.notes.map((n) => n.message)),
+		"a cleared session resumed onto remote warns, because the next request would carry it",
+		hr.notes.some((n) => /read secrets earlier/.test(n.message)),
+		JSON.stringify(hr.notes.map((n) => n.message)),
 	);
-	check("and the readers are still cleared by the entry", !statusTainted(h));
+	check("and the readers are still cleared by the entry", !statusTainted(hr));
 	check(
 		"and the heal does not undo the clear",
-		h.appended().filter((e) => e.customType === "secret-routing.taint").length === 1,
-		JSON.stringify(h.appended().map((e) => e.customType)),
+		hr.appended().length === 0,
+		JSON.stringify(hr.appended().map((e) => e.customType)),
 	);
 }
 {
@@ -1239,6 +1337,39 @@ console.log("\ncompaction summarizer is taint-aware");
 			"and the intervention attributes the trigger",
 			taintedRemote.notes.some((n) => /SSH directory/.test(n.message)),
 			JSON.stringify(taintedRemote.notes),
+		);
+
+		// Design assertion 16, on the arm the summarizer actually uses. Every other fixture
+		// here is shape-replay, so without this the ledger entry the detector writes could
+		// stop gating compaction and nothing in the suite would notice.
+		const ledgerTaint = [{ type: "custom", customType: "secret-routing.taint", data: { reason: "the private-key signal in a read result" } }];
+		const detectorTaint = mkCtx(ledgerTaint, { model: SUM_REMOTE });
+		const rDetectorTaint = await handlers.session_before_compact(event, detectorTaint.ctx);
+		// The attribution is part of the predicate, not decoration: an untainted session also
+		// asks the local model to summarize (it is the first candidate), so the summary alone
+		// would pass either way.
+		check(
+			"a detector-only taint goes local at compaction",
+			rDetectorTaint?.compaction?.summary === "local summary" &&
+				detectorTaint.notes.some((n) => /private-key signal/.test(n.message)),
+			JSON.stringify({ r: rDetectorTaint, notes: detectorTaint.notes.map((n) => n.message) }),
+		);
+		check(
+			"and it attributes the recorded reason",
+			detectorTaint.notes.some((n) => /private-key signal/.test(n.message)),
+			messages(detectorTaint),
+		);
+		// The asymmetry the two arms exist for: the conservative arm ignores a clear, so an
+		// operator's false-positive clear cannot un-gate compaction while the transcript
+		// still holds the material. Same predicate shape, for the same reason.
+		const ledgerCleared = [...ledgerTaint, { type: "custom", customType: "secret-routing.clear", data: {} }];
+		const clearedCompact = mkCtx(ledgerCleared, { model: SUM_REMOTE });
+		const rCleared = await handlers.session_before_compact(event, clearedCompact.ctx);
+		check(
+			"a cleared session is still gated at compaction",
+			rCleared?.compaction?.summary === "local summary" &&
+				clearedCompact.notes.some((n) => /private-key signal/.test(n.message)),
+			JSON.stringify({ r: rCleared, notes: clearedCompact.notes.map((n) => n.message) }),
 		);
 
 		// The rule that makes the above safe. A local attempt that does not hand back a
@@ -1514,7 +1645,8 @@ const textBlock = (text) => [{ type: "text", text }];
 console.log("\ndetector: load-time gate and the scan log");
 {
 	// The enable signal is `providers.typesafe` in models.json -- the same file the
-	// guard reads -- so a host without a key loads this file and registers nothing.
+	// guard reads -- so a host with no `providers.typesafe` entry loads this file and
+	// registers nothing.
 	const off = harness(agentDirWith(["local-selfhosted"]), LOCAL, { detector: true });
 	// `tool_result` and `input` are the detector's alone; the guard registers neither, so
 	// their absence is what proves the unopted host got no detector. Asserting on the
@@ -1640,6 +1772,11 @@ console.log("\ndetector: a secret verdict on a local dispatch (assertion 2)");
 		h.notes.some((n) => /is local, so the secret in a read result was allowed/.test(n.message)),
 		JSON.stringify(h.notes),
 	);
+	check(
+		"the classifier is looked up by identity, not by type alone",
+		JSON.stringify(h.findOfTypeCalls()) === JSON.stringify([["classifier", "typesafe", "jev-latest"]]),
+		JSON.stringify(h.findOfTypeCalls()),
+	);
 
 	// Assertion 11, the half that exists without the router: a detector taint reaches the
 	// guard's live reader, so a LOCAL target is still allowed and the footer says why.
@@ -1648,6 +1785,41 @@ console.log("\ndetector: a secret verdict on a local dispatch (assertion 2)");
 	await h.select({ provider: "local-selfhosted", id: "model-a2" }, LOCAL);
 	check("a tainted session may still move to a local model", h.setModelCalls.length === 0 && h.model().id === "model-a2");
 	check("and the footer says the context holds secrets", statusTainted(h), h.status());
+}
+
+console.log("\ndetector: the dispatch predicate reads the model that ran, not the selected one");
+{
+	// The allow/withhold decision answers "what is about to receive these bytes", which is
+	// the DISPATCHED model. Every other detector fixture lets the two coincide, because
+	// `stamp()` writes the harness model onto each assistant message -- so a predicate
+	// re-keyed to `ctx.model` would keep the whole suite green. This one separates them: the
+	// branch's assistant message names a local provider while the selected model is remote.
+	const localRan = [{ message: { role: "assistant", provider: "local-selfhosted", model: "model-a", content: [] } }];
+	const h = detectorHarness(REMOTE);
+	await h.start("startup", localRan);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	const allowed = await h.result("read", textBlock(SECRET_TEXT));
+	check("a local dispatch passes even when the selected model is remote", allowed === undefined, JSON.stringify(allowed));
+	check("and it taints, because a local model already read it", sessionTaint(h.ctx).tainted);
+	check(
+		"naming the dispatched provider, not the selected one",
+		h.notes.some((n) => /local-selfhosted is local, so the secret in a read result was allowed/.test(n.message)),
+		JSON.stringify(h.notes.map((n) => n.message)),
+	);
+}
+{
+	// The mirror: the selected model is local but the branch's assistant message is remote,
+	// so the bytes would go out. Re-keyed to `ctx.model`, this result would pass unjudged.
+	const remoteRan = [{ message: { role: "assistant", provider: "remote-hosted", model: "model-b", content: [] } }];
+	const h = detectorHarness(LOCAL);
+	await h.start("startup", remoteRan);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	const patch = await h.result("read", textBlock(SECRET_TEXT));
+	check(
+		"a remote dispatch is withheld even when the selected model is local",
+		Array.isArray(patch?.content) && !JSON.stringify(patch).includes("SUPERSECRETMARKER"),
+		JSON.stringify(patch),
+	);
 }
 
 console.log("\ndetector: the withhold (assertion 3)");
@@ -1915,6 +2087,66 @@ console.log("\ndetector: a later handler cannot restore what was withheld (asser
 		"the withheld ids survive a session replacement",
 		afterFork !== undefined && !JSON.stringify(afterFork.messages ?? []).includes("SUPERSECRETMARKER"),
 		JSON.stringify(afterFork),
+	);
+
+	// The failure path withholds too, so it has to register its id as well. A restore by a
+	// later handler is the same load order the re-scan exists for, and an unregistered
+	// failure-path placeholder would be the one withhold it cannot re-impose -- which is
+	// exactly the invariant S5b states without exceptions. The throw is forced at
+	// `findOfType`, the first thing that can fail after the prefilter hits.
+	const failing = detectorHarness(REMOTE);
+	await failing.start("startup");
+	failing.setClassifier(CLASSIFIER, classifiedSecret());
+	failing.ctx.modelRegistry.findOfType = () => {
+		throw new Error("stub: the registry exploded");
+	};
+	const failedPatch = await failing.result("read", textBlock(SECRET_TEXT));
+	check(
+		"a throwing detector still withholds on a remote dispatch",
+		Array.isArray(failedPatch?.content) && !JSON.stringify(failedPatch).includes("SUPERSECRETMARKER"),
+		JSON.stringify(failedPatch),
+	);
+	check(
+		"and the ledger records the failure",
+		entriesOf(failing, "secret-routing.adjudicate").some((e) => e.data.verdict === "error") &&
+			entriesOf(failing, "secret-routing.taint").length === 1,
+		JSON.stringify(failing.appended().map((e) => e.customType)),
+	);
+	const failedId = failing.lastResultEvent().toolCallId;
+	const failedRestore = { role: "toolResult", toolCallId: failedId, toolName: "read", content: textBlock(SECRET_TEXT), isError: false, timestamp: 1 };
+	const failedRequest = await failing.contextWithSystem([{ role: "user", content: "carry on" }, failedRestore]);
+	check(
+		"and a restoring handler cannot put a failure-path withhold back in the request",
+		failedRequest !== undefined && !JSON.stringify(failedRequest.messages ?? []).includes("SUPERSECRETMARKER"),
+		JSON.stringify(failedRequest),
+	);
+
+	// The three statements in that catch are independent. The throw that brought us here can
+	// itself be a failing `pi.appendEntry`, and the log used to run first inside one try, so a
+	// log that could not be written also cost the ledger entry and the once-per-session
+	// notice. Fail the log only, and assert the other two still happened.
+	const unlogged = detectorHarness(REMOTE);
+	await unlogged.start("startup");
+	unlogged.setClassifier(CLASSIFIER, classifiedSecret());
+	unlogged.ctx.modelRegistry.findOfType = () => {
+		throw new Error("stub: the registry exploded");
+	};
+	unlogged.failAppend((customType) => customType === "secret-routing.adjudicate");
+	const unloggedPatch = await unlogged.result("read", textBlock(SECRET_TEXT));
+	check(
+		"a log that cannot be written still leaves the withhold in place",
+		Array.isArray(unloggedPatch?.content) && !JSON.stringify(unloggedPatch).includes("SUPERSECRETMARKER"),
+		JSON.stringify(unloggedPatch),
+	);
+	check(
+		"and the ledger still records the taint",
+		entriesOf(unlogged, "secret-routing.taint").length === 1,
+		JSON.stringify(unlogged.appended().map((e) => e.customType)),
+	);
+	check(
+		"and the failure is still announced",
+		unlogged.notes.some((n) => n.level === "error" && /failed before reaching a verdict/.test(n.message)),
+		JSON.stringify(unlogged.notes.map((n) => n.message)),
 	);
 
 	// A result that was NOT withheld is not rewritten, which is what keeps the hook from

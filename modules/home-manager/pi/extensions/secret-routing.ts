@@ -262,10 +262,16 @@ function withheld(reason: string): { content: Array<{ type: "text"; text: string
 }
 
 export default function (pi: ExtensionAPI) {
-	// The enable signal is the file, not a runtime flag: Nix emits
+	// The enable signal is the file, not a runtime flag: Nix's `pi.classifier` path emits
 	// `providers.typesafe` only when the host supplied a key, and `localProviderInfo`
 	// reads the same models.json the guard reads. No `ctx` exists here (this runs at
 	// extension load), which is why the guard's exported reader is the right one.
+	//
+	// It is PRESENCE, not the key: the detector cannot see the credential at load. So a
+	// host that sets `pi.extraProviders.typesafe` with no key still registers the
+	// detector, and every hit then takes the fail-open "unavailable" path (one notice per
+	// session) rather than disabling it. The key is what makes the path work, not what
+	// turns it on.
 	let enabled = false;
 	try {
 		enabled = localProviderInfo().providers.includes("typesafe");
@@ -480,10 +486,16 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_result", async (event, ctx: ExtensionContext) => {
 		if (!GATED_TOOLS.has(event.toolName)) return undefined;
 
-		// The dispatch predicate. Phase 1 has no router, so the selected provider is the
-		// dispatched one; `providerIsLocal(undefined)` is false, which is the failing-closed
-		// direction for a session with no readable models.json.
-		const local = providerIsLocal(ctx.model?.provider);
+		// The dispatch predicate answers "what is about to receive these bytes", so it reads
+		// the DISPATCHED model, not the selected one. Under the phase-2 router the selected
+		// provider is the virtual id `route`, which `readLocalProviders` never lists, so the
+		// selected provider would call every routed session remote and withhold a local
+		// dispatch's own read -- the router's local path would be dead on arrival (design
+		// decision 5, the same migration the guard made). `providerIsLocal(undefined)` is
+		// false, which is the failing-closed direction for a session with no readable
+		// models.json.
+		const dispatched = dispatchedProvider(ctx);
+		const local = providerIsLocal(dispatched?.provider);
 
 		try {
 			const text = textOf(event.content);
@@ -545,7 +557,7 @@ export default function (pi: ExtensionAPI) {
 
 			if (local) {
 				ctx.ui.notify(
-					`secret-routing: ${ctx.model?.provider} is local, so the secret in a ${event.toolName} result was allowed ` +
+					`secret-routing: ${dispatched?.provider} is local, so the secret in a ${event.toolName} result was allowed ` +
 						`(trigger: ${reason}). This session now holds secret material: switching to a remote model will be ` +
 						"refused until you start /new, or the operator judges this a false positive and clears it with " +
 						"/secret-guard-clear.",
@@ -555,7 +567,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			ctx.ui.notify(
-				`secret-routing: withheld a ${event.toolName} result from ${ctx.model?.provider ?? "an unknown provider"} ` +
+				`secret-routing: withheld a ${event.toolName} result from ${dispatched?.provider ?? "an unknown provider"} ` +
 					`(trigger: ${reason}). The content was not sent. Switch to a local model with /model to read it, or ` +
 					"have the operator clear a false positive with /secret-guard-clear.",
 				"warning",
@@ -567,24 +579,50 @@ export default function (pi: ExtensionAPI) {
 			// continues, so the original bytes would be sent and the result would look
 			// exactly like a clean one. Withhold on remote or unknown, never rethrow.
 			const reason = `the detector failed before reaching a verdict on a ${event.toolName} result`;
+			// Three independent statements, each guarded on its own. The throw that brought us
+			// here can itself be a failing `pi.appendEntry`, so a log that cannot be written must
+			// cost neither the ledger entry nor the notice -- and none of the three may cost the
+			// withhold, which is the part that matters.
+			try {
+				appendTaint(ctx, reason);
+			} catch {
+				// The ledger write failed. This does NOT fail closed: the branch stays readable and
+				// carries no taint entry, so the live fold reports clean and a later switch to a
+				// remote model would be allowed. The withhold below still happens, so nothing leaves
+				// the machine on this result -- but on a LOCAL dispatch the session now holds material
+				// the ledger does not know about, which is what the notice below says out loud.
+			}
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, { tool: event.toolName, windows: 0, verdict: "error" });
-				appendTaint(ctx, reason);
+			} catch {
+				// The measurement is lost, nothing else.
+			}
+			try {
 				if (!announcedError) {
 					announcedError = true;
 					ctx.ui.notify(
 						local
 							? `secret-routing: the detector failed before reaching a verdict on a ${event.toolName} result. It passed ` +
-									"because the dispatch is local; the ledger records the failure. This notice is shown once per session."
+									"because the dispatch is local, but the taint it should have recorded may be missing, so the guard may " +
+									"treat this session as clean: start /new before switching to a remote model. This notice is shown once " +
+									"per session."
 							: `secret-routing: the detector failed before reaching a verdict, so a ${event.toolName} result was withheld ` +
-									"to fail closed. The ledger records the failure. This notice is shown once per session.",
+									"to fail closed -- the content was not sent. Start /new, or switch to a local model if you need to read " +
+									"it; the failure itself may be missing from the ledger. This notice is shown once per session.",
 						"error",
 					);
 				}
 			} catch {
-				// Even the log failed. The withhold below is the part that matters.
+				// A notice that cannot be shown is not a reason to send the bytes either.
 			}
-			return local ? undefined : withheld(reason);
+			if (local) return undefined;
+			// Register before returning. The re-scan can only re-impose a withhold whose
+			// `toolCallId` it knows, so an unregistered failure-path placeholder is unprotected
+			// against a later `tool_result` handler that restores the original text -- the exact
+			// load order §7 exists for (S5b: no load order of a `tool_result` handler puts the
+			// withheld bytes in a request).
+			withheldResults.set(event.toolCallId, reason);
+			return withheld(reason);
 		}
 	});
 
