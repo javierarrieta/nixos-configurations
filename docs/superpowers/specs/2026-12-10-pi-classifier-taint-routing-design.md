@@ -872,7 +872,7 @@ dispatch, so the two mechanisms do not interact; probe P5 checks that.
 | no candidate resolves and no previous dispatch exists | no legal return: pi ends the request with an error response. The documented corner, not a behaviour to engineer around — recovery is `/secret-guard-clear` or `/new` |
 | `pi.enable = false` on a host | nothing new written; unchanged from 2026-12-02 §7 |
 | a Nix switch changes the provider set mid-session | neither reader sees it until the next session: the guard reads at `session_start` and the router reads the session's resolved scope. `/scoped-models` and a `Ctrl+S` save are what change the scope live. Recorded because it is a real limit and it is easy to assume otherwise |
-| a second extension also replaces `tool_result` content | handlers run in filesystem order and the last full `content` wins. The defence is a re-inspection in **`context_with_system`**, which runs after every `context` handler and owns the final message list — a cheap prefilter scan for the withheld marker, not a second adjudication — so a later handler that restores the text is re-withheld. Structured content from the original result is dropped deliberately |
+| a second extension also replaces `tool_result` content | handlers run in filesystem order and the last full `content` wins. The defence is a re-inspection in **`context_with_system`**, which runs after every `context` handler and owns the final message list — so it is independent of handler order — keyed on the `toolCallId` of the results this extension withheld: one map lookup per message, not a second adjudication, and **not** a scan for the placeholder marker, which is exactly what a restoring handler removes. Re-imposing on a message that already carries the placeholder is a no-op, and a request with nothing withheld is returned untouched. A later handler that restores the text is therefore re-withheld (§9 bullet 17 records what the id map does not survive). Structured content from the original result is dropped deliberately |
 | detector did not load | the announce is absent and no scan entries appear; §10 asserts both |
 | operator clears a taint | a `secret-routing.clear` entry is appended behind a confirm; the guard's readers and the router see it. The **summarizer does not** — it keeps the conservative arm, so a clear cannot un-gate remote compaction. A `resume` afterwards warns once from the conservative arm while the live readers stay cleared |
 
@@ -1075,6 +1075,20 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
     JSONL. A hard cap, or a sidecar file, is a phase-2 decision taken once the numbers exist —
     and it must be taken before the router ships, because phase 2 adds no logging but inherits
     every entry.
+17. **The re-scan's memory of what it withheld is module state, so a `/reload` starts without
+    it.** §7's defence re-imposes the placeholder at request time, and it identifies a withheld
+    result by `toolCallId` — the placeholder marker cannot serve, because a handler that
+    restores the text is precisely one that removed the marker. That map lives in the extension
+    instance, so `/reload` re-runs the factory and it begins empty. What this does **not** cost:
+    the placeholder is already in the transcript, so every ordinary request stays gated, and
+    `/resume` and `/fork` keep the instance (the map is deliberately not cleared at
+    `session_start`, or the defence would go blind on the transcripts it exists for). What is
+    left is narrow: a handler that restores bytes it did not withhold — against the transcript,
+    or from its own out-of-band copy — for a result withheld before the reload. **Accepted** for
+    phase 1: nobody ships such a handler today, and the alternative is a ledger entry per
+    withheld result plus a fold on the request path, which trades a hot-path cost and byte
+    growth for a case with no implementation. Revisit it if a second extension that touches
+    `tool_result` content arrives.
 
 ## 10. Verification
 
