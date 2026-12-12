@@ -254,26 +254,76 @@ tidiness: one scan entry per gated result (`tool`, `bytes`, `ms` of the prefilte
 `hit|none` and the signal that fired) and one adjudication entry per call (`probability`,
 `verdict`, `windows`). The budget-exceeded path writes `verdict: "budget exceeded"` with the
 hit count, or the taints it causes are unattributable in the very log that is meant to
-explain them. Both go through `pi.registerEntryRenderer` so they are readable without
-entering the model's context.
+explain them. Both go through `pi.appendEntry` and register **no** renderer, so they never
+enter the model's context and never appear in the transcript view (design §6.2, §9 bullet 16:
+`EntryRenderer` is per entry, so it cannot aggregate to one line per turn, and a line per tool
+result is noise).
 
 The per-turn budget lands here too: `MAX_CONCURRENT` (4) adjudications at once,
 `MAX_PER_TURN` (12) per turn, and the counter resets on `pi.on("input")` — one user message,
 one turn. Past the cap, taint without adjudication.
 
-**Verification:** assertions 1, 2, 3, 11, 12, 12a, 21. P6 sets `TIMEOUT_MS` and is **half done**:
+**Verification:** assertions 1, 2, 3, 12, 12a, 21. P6 sets `TIMEOUT_MS` and is **half done**:
 0.40-0.42 s per adjudication from the llm01-side workspace (2026-12-11), laptop over the public
 route still unmeasured, so the 1500 ms constant keeps ~3.6x headroom on one host class only.
 
-**Done when:** a withheld result is absent from the next request (assertion 3), including when
-an extension loaded later re-emits the text — the `context_with_system` re-scan.
+Assertion 11 is deliberately **not** here. Asserting it needs a selectable `route/auto`, and
+phase 1 registers no router at all (§5a), so it can only be asserted from S8 — where it is
+already listed. What S5 does cover of it is the half that exists today: a detector taint is
+visible to the guard's reader, so a local target is still allowed and the footer says why.
+
+**Done when:** a withheld result is absent from the next request (assertion 3).
+
+### S5b. The `context_with_system` re-scan
+
+**Files:** `modules/home-manager/pi/extensions/secret-routing.ts`
+
+`tool_result` patches chain in filesystem order and the last full `content` wins, while pi
+discovers extensions with an unsorted directory read — so nothing pins the position of a
+handler that restores what was withheld, and "loaded later" is a real ordering, not a
+hypothetical. The defence therefore belongs at **request time**: `context_with_system` fires
+after every `context` handler and hands back the list the request will actually carry, so
+substituting a placeholder there is independent of handler order. It is a property of the
+request, not of the chain that built it.
+
+The identity is the **`toolCallId`**, not the placeholder marker. A scan for the marker is the
+obvious-looking implementation and it cannot work: the marker is exactly what a restoring
+handler removes, so the case the defence exists for is the one where the scan finds nothing.
+The handler keeps `toolCallId → reason` for the results it withheld, and re-imposes the
+replacement on every `role: "toolResult"` message whose id is in that map. That is one map
+lookup per message and **no** second adjudication and no prefilter re-run.
+
+Two properties of that map are load-bearing:
+
+- it is **not** cleared at `session_start`: `/resume` and `/fork` replace the session but not
+  the extension instance, and their transcripts carry the placeholder this map owns, so a clear
+  there would blind the re-scan exactly where it is needed. A `/reload` re-runs the factory and
+  therefore starts with an empty map whatever the code does; the transcript keeps the
+  placeholder, so what is left exposed is a handler restoring text it never withheld. Recorded,
+  not fixed: an id map cannot outlive the instance that wrote it;
+- it is **not** capped: one entry per *withheld* result, not per scanned one, and the transcript
+  already holds the same fact (§9 bullet 16). A cap would trade a security property for bytes
+  the session file has already spent.
+
+A message that already carries the placeholder is left alone, and a request whose list holds no
+withheld result is returned untouched (`undefined`), so the common path allocates nothing and
+the hook cannot rewrite a clean request.
+
+**Verification:** assertion 15, as a property test rather than a position test — restore the
+original text on the message, then ask for the request. Plus: a request with nothing withheld
+is returned unchanged, re-imposing on an already-withheld message is a no-op, and the ids
+survive `resume`/`fork`.
+
+**Done when:** no load order of a restoring handler puts the withheld bytes in an outgoing
+request.
 
 ### S6. Phase-1 gate
 
 **Not code.** Ship withholding only after P4 answers "does the original still reach the
 request". If it does, G4 is false and the plan stops here for a redesign.
 
-**Verification:** P4; assertions 3 and 15 with the full package set loaded.
+**Verification:** P4; assertions 3 and 15 with the full package set loaded (S5b builds the
+re-scan; this step is what proves it holds with every extension in the tree).
 
 ## Phase 2 — router
 
