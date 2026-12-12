@@ -24,10 +24,36 @@
  *
  * Every taint names its trigger -- the rule and the offending path or command --
  * in the status line, the notify and the refusal, because an accusation with no
- * attribution is indistinguishable from a real leak. The operator can clear the
- * LIVE session's taint with `/secret-guard-clear` behind a confirm; the clear does
- * not persist, so resume/reload/fork re-derive the taint from the transcript and
- * a cleared flag cannot launder a real leak across a restart.
+ * attribution is indistinguishable from a real leak.
+ *
+ * WHERE THE TAINT LIVES
+ *
+ * In the transcript, as `secret-routing.taint` / `secret-routing.clear` entries
+ * written with `pi.appendEntry`, not in a module flag. pi loads this file once per
+ * importer (`moduleCache: false`), so an exported setter would write a copy nobody
+ * reads -- and a flag cannot be re-derived on resume. The derivation has two arms,
+ * because two callers need opposite properties:
+ *
+ *   taintFromTranscript   all entries, shape replay + recorded taints, IGNORES
+ *                         clears. `session_start` and compaction.
+ *   sessionTaint          current branch, recorded taints and clears only, no shape
+ *                         replay. The live gate, the status line, model_select.
+ *
+ * The split is load-bearing. If compaction honoured a clear, an operator's false-
+ * positive clear would un-gate the summarizer with the secret still in the
+ * transcript. If the live fold replayed request shapes, a *blocked* remote read
+ * would taint a session that never saw content -- a tool call is in the transcript
+ * before `tool_call` refuses it, and no tool result follows.
+ *
+ * The operator clears the live taint with `/secret-guard-clear` behind a confirm.
+ * That now writes an entry, so the readers keep it across the rest of the session;
+ * compaction stays gated (the conservative arm ignores it), and a resume warns
+ * again because the transcript still holds the material.
+ *
+ * A transcript recorded before the entries existed is healed once at
+ * `session_start`: conservative taint + no routing entry of either kind => append
+ * one taint entry, so the live gate does not silently stop gating on upgrade. A
+ * branch that already carries a clear is never healed back.
  *
  * WHAT COUNTS AS LOCAL
  *
@@ -174,21 +200,37 @@ const SECRET_COMMAND_PATTERNS: Array<{ re: RegExp; why: string }> = [
 
 let localProviders: Set<string> | undefined;
 let configReadable = true;
-let sessionTaintedWithSecrets = false;
-/**
- * Why the session is tainted: the guard's own reason for the tool call that
- * tripped it -- "SSH directory (~/.ssh/id_ed25519)", "credential fetch",
- * "the session transcript could not be read". Set by the live gate and by the
- * transcript replay, never by anything the model writes. A taint that cannot
- * name its trigger is a false accusation the operator cannot evaluate; the
- * clear command shows this to the operator before it acts.
- */
-let taintReason: string | undefined;
-/** The local model in use when the session was tainted -- the revert target when
- *  `model_select` has no `previousModel` (documented as undefined on first
- *  selection, and absent after a resume or fork). */
-let taintedFromModel: { provider: string; id: string } | undefined;
 let revertingModel = false;
+
+/**
+ * The ledger's three types. `pi.appendEntry` writes `{ type: "custom", customType,
+ * data }`, so every reader here keys on `customType` -- a fold that switched on
+ * `entry.type` would find "custom" and nothing else.
+ *
+ * `.pin` is written by the router (phase 2) and only read here, for the footer.
+ */
+const TAINT_ENTRY = "secret-routing.taint";
+const CLEAR_ENTRY = "secret-routing.clear";
+const PIN_ENTRY = "secret-routing.pin";
+/** The router's provider id. Hardcoded, and asserted absent from models.json (design doc §8). */
+const ROUTER_PROVIDER = "route";
+
+type ModelRef = { provider: string; id: string };
+type TaintState = { tainted: boolean; trigger?: string; from?: ModelRef };
+type EntryLike = {
+	id?: string;
+	type?: string;
+	customType?: string;
+	data?: { reason?: string; from?: ModelRef; pin?: string };
+	message?: { role?: string; provider?: string; model?: string; content?: unknown };
+};
+
+/**
+ * The memo behind `sessionTaint`. `leaf` plus the count already folded makes a new
+ * entry cost one comparison, and a `/tree` move re-walk the branch; `lastId` keeps
+ * the count honest when a fork rewrites the branch in place.
+ */
+let taintMemo: { leaf: string | null; index: number; lastId: string | undefined; state: TaintState } | undefined;
 
 function ensureConfig(ctx?: ExtensionContext): void {
 	if (localProviders === undefined) {
@@ -248,10 +290,29 @@ export function localProviderInfo(): { providers: string[]; readable: boolean } 
 	return readLocalProviders();
 }
 
-/** What to suggest when a read is blocked: a provider that is actually local here. */
-function localHint(): string {
-	const names = localProviders ? [...localProviders] : [];
-	return names.length > 0 ? names.join(" or ") : "a local model";
+/**
+ * What to suggest when a read is blocked.
+ *
+ * Filtered to **chat** providers: `models.json` now also carries `typesafe` (the
+ * classifier, design doc decision 14), and telling the operator to "read it under
+ * typesafe" names something with no chat model to read under. The filter reads the
+ * registry rather than guessing from the name, and falls back to the declared list
+ * unfiltered only if the registry cannot answer -- naming a provider that turns out
+ * to be remote is worse than naming none.
+ */
+function localHint(ctx?: ExtensionContext): string {
+	const declared = localProviders ? [...localProviders] : [];
+	const chat = new Set<string>();
+	try {
+		for (const model of ctx?.modelRegistry?.getAll?.() ?? []) {
+			if ((model as { type?: string }).type !== "classifier") chat.add(model.provider);
+		}
+	} catch {
+		// An unreadable registry leaves the list unfiltered below.
+	}
+	const names = chat.size > 0 ? declared.filter((name) => chat.has(name)) : declared;
+	if (names.length > 0) return names.join(" or ");
+	return "a local model";
 }
 
 /**
@@ -587,7 +648,6 @@ function secretReasonForToolCall(
  */
 export function taintFromTranscript(ctx: ExtensionContext): string | undefined {
 	type ContentItem = { type?: string; name?: string; arguments?: Record<string, unknown> };
-	type Entry = { message?: { role?: string; content?: unknown } };
 	let entries: unknown;
 	try {
 		entries = ctx.sessionManager.getEntries();
@@ -595,8 +655,14 @@ export function taintFromTranscript(ctx: ExtensionContext): string | undefined {
 		return "the session transcript could not be read";
 	}
 	if (!Array.isArray(entries)) return "the session transcript has an unexpected shape";
-	for (const entry of entries as Entry[]) {
-		const content = entry?.message?.content;
+	for (const raw of entries as EntryLike[]) {
+		// A recorded taint: the detector's verdict, or a heal. This arm IGNORES
+		// `secret-routing.clear` on purpose -- compaction must stay gated after a
+		// clear, because the transcript still holds the material (design doc §3).
+		if (raw?.type === "custom" && raw.customType === TAINT_ENTRY) {
+			return raw.data?.reason ?? "a recorded secret-routing taint";
+		}
+		const content = raw?.message?.content;
 		if (!Array.isArray(content)) continue;
 		for (const item of content as ContentItem[]) {
 			if (item?.type !== "toolCall" || !item.arguments) continue;
@@ -609,52 +675,198 @@ export function taintFromTranscript(ctx: ExtensionContext): string | undefined {
 }
 
 /**
+ * The physical model that answered last, read off the branch.
+ *
+ * Under a virtual model the *selected* provider is the router's id, absent from
+ * models.json, so every predicate that asked `ctx.model?.provider` would call a
+ * routed session remote and block its secret reads -- the router would be dead on
+ * arrival (design doc §4 decision 5). `undefined` before the first assistant message
+ * is safe: no tool call can exist yet, and every caller treats it as remote.
+ */
+export function dispatchedProvider(ctx: ExtensionContext): ModelRef | undefined {
+	let branch: unknown;
+	try {
+		branch = ctx.sessionManager.getBranch();
+	} catch {
+		return undefined;
+	}
+	if (!Array.isArray(branch)) return undefined;
+	const entries = branch as EntryLike[];
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const message = entries[i]?.message;
+		if (message?.role === "assistant" && typeof message.provider === "string" && typeof message.model === "string") {
+			return { provider: message.provider, id: message.model };
+		}
+	}
+	return undefined;
+}
+
+/**
+ * The live fold: recorded taints and clears on the **current branch**, in order, and
+ * nothing else.
+ *
+ * No shape replay here, deliberately. The assistant's `toolCall` is already in the
+ * transcript when `tool_call` refuses it, and a refused call leaves no `tool_result`,
+ * so a replay could not tell an attempt from a read -- it would taint a session that
+ * never saw content and pin it local. Both gates append an entry at the moment they
+ * actually taint, which is what makes this complete.
+ *
+ * Fails closed on the two states the shipped replay already fails closed on: an
+ * unreadable transcript and an unexpected shape both return tainted. "Cannot derive"
+ * is exactly the state a secret hides in.
+ */
+export function sessionTaint(ctx: ExtensionContext): TaintState {
+	let branch: unknown;
+	try {
+		branch = ctx.sessionManager.getBranch();
+	} catch {
+		return { tainted: true, trigger: "the session transcript could not be read" };
+	}
+	if (!Array.isArray(branch)) {
+		return { tainted: true, trigger: "the session transcript has an unexpected shape" };
+	}
+	const entries = branch as EntryLike[];
+	let leaf: string | null = null;
+	try {
+		leaf = ctx.sessionManager.getLeafId() ?? null;
+	} catch {
+		leaf = null;
+	}
+	let index = 0;
+	let state: TaintState = { tainted: false };
+	if (
+		taintMemo &&
+		taintMemo.leaf === leaf &&
+		taintMemo.index <= entries.length &&
+		(taintMemo.index === 0 || entries[taintMemo.index - 1]?.id === taintMemo.lastId)
+	) {
+		index = taintMemo.index;
+		state = taintMemo.state;
+	}
+	for (; index < entries.length; index++) {
+		const entry = entries[index];
+		if (entry?.type !== "custom") continue;
+		if (entry.customType === TAINT_ENTRY) {
+			state = {
+				tainted: true,
+				trigger: entry.data?.reason ?? "a recorded secret-routing taint",
+				from: entry.data?.from,
+			};
+		} else if (entry.customType === CLEAR_ENTRY) {
+			// A clear resets everything before it on this branch, including the
+			// revert target: the operator judged the trigger a false positive.
+			state = { tainted: false };
+		}
+	}
+	taintMemo = { leaf, index, lastId: entries[index - 1]?.id, state };
+	return state;
+}
+
+/** The last pin on the branch. Only this file writes the footer; the router asks for a refresh. */
+function currentPin(ctx: ExtensionContext): string | undefined {
+	let branch: unknown;
+	try {
+		branch = ctx.sessionManager.getBranch();
+	} catch {
+		return undefined;
+	}
+	if (!Array.isArray(branch)) return undefined;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i] as EntryLike;
+		if (entry?.type === "custom" && entry.customType === PIN_ENTRY) {
+			return entry.data?.pin === "local" ? "local" : undefined;
+		}
+	}
+	return undefined;
+}
+
+/** Does the branch carry any routing record? The one-time heal runs only when it carries none. */
+function hasRoutingEntry(ctx: ExtensionContext): boolean {
+	let branch: unknown;
+	try {
+		branch = ctx.sessionManager.getBranch();
+	} catch {
+		// Cannot tell => do not heal. Writing an entry into a branch we cannot read
+		// would be guessing.
+		return true;
+	}
+	if (!Array.isArray(branch)) return true;
+	return (branch as EntryLike[]).some(
+		(entry) => entry?.type === "custom" && (entry.customType === TAINT_ENTRY || entry.customType === CLEAR_ENTRY),
+	);
+}
+
+/**
  * The taint trigger, shortened for the status line: the reason's parenthetical
  * detail (a full path, a grep sweep's file list) is dropped and the remainder
  * clipped, so the footer stays readable. The full reason lives in the notify and
  * the refusal, which is where the operator actually reads it.
  */
-function shortTaintReason(): string {
-	if (!taintReason) return "";
-	const head = taintReason.split(" (")[0];
+function shortTaintReason(trigger: string | undefined): string {
+	if (!trigger) return "";
+	const head = trigger.split(" (")[0];
 	const clipped = head.length > 56 ? `${head.slice(0, 53)}...` : head;
 	return `: ${clipped}`;
 }
 
 function updateStatus(ctx: ExtensionContext): void {
-	if (!sessionTaintedWithSecrets) {
-		ctx.ui.setStatus(STATUS_KEY, undefined);
+	const state = sessionTaint(ctx);
+	const pinned = currentPin(ctx) === "local";
+	if (!state.tainted) {
+		ctx.ui.setStatus(STATUS_KEY, pinned ? "routing pinned local" : undefined);
 		return;
 	}
-	const remote = !isLocalProvider(ctx.model?.provider);
-	const suffix = shortTaintReason();
-	ctx.ui.setStatus(STATUS_KEY, remote ? `secrets in context${suffix} + REMOTE model` : `secrets in context${suffix}`);
+	const dispatched = dispatchedProvider(ctx);
+	const parts = [`secrets in context${shortTaintReason(state.trigger)}`];
+	// Three states, not two. "Unknown" is a different claim from "remote": the gate treats
+	// both as unsafe (decision 5), but the footer must not assert a provider it could not
+	// read -- and an unreadable transcript is exactly that case.
+	if (!dispatched) parts.push("model unknown");
+	else if (!isLocalProvider(dispatched.provider)) parts.push("REMOTE model");
+	if (pinned) parts.push("pinned local");
+	ctx.ui.setStatus(STATUS_KEY, parts.join(" + "));
+}
+
+/**
+ * Re-render the footer from the current branch. Exported so `/route-pin` can make the
+ * pin visible on the command rather than on the next guard event. It reads only `ctx`
+ * and the transcript, never module state, which is what keeps it inside the export
+ * contract above.
+ */
+export function refreshStatus(ctx: ExtensionContext): void {
+	updateStatus(ctx);
 }
 
 export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (event, ctx) => {
 		localProviders = undefined;
+		taintMemo = undefined;
 		ensureConfig(ctx);
 		const reason = (event as { reason?: string }).reason;
 		if (reason === "reload" || reason === "resume" || reason === "fork") {
-			// Same conversation, fresh module state: derive, do not assume clean.
+			// Same conversation, fresh module state: derive, do not assume clean. This is
+			// the conservative arm, so it also sees what the hot path deliberately cannot:
+			// the filesystem grep arm and a taint recorded on a branch that is no longer
+			// current.
 			const derived = taintFromTranscript(ctx);
-			sessionTaintedWithSecrets = derived !== undefined;
-			taintReason = derived;
-			taintedFromModel = undefined;
-			if (sessionTaintedWithSecrets && !isLocalProvider(ctx.model?.provider)) {
-				ctx.ui.notify(
-					`secret-guard: this ${reason}ed session read secrets earlier and its context still holds them ` +
-						`(${derived}), but ${ctx.model?.provider ?? "the current provider"} is remote. Do not send another ` +
-						`message on this model; switch to a local model, start /new, or have the operator confirm the ` +
-						`trigger was a false positive with /secret-guard-clear.`,
-					"error",
-				);
+			if (derived !== undefined) {
+				// One-time heal. A transcript recorded before the ledger existed carries no
+				// routing entry, so `sessionTaint` would call it clean and stop gating -- the
+				// silent regression this change exists to prevent. A branch that carries a
+				// taint OR a clear is left alone: healing after a clear would undo the
+				// operator's decision on every resume.
+				if (!hasRoutingEntry(ctx)) pi.appendEntry(TAINT_ENTRY, { reason: derived });
+				const dispatched = dispatchedProvider(ctx);
+				if (!isLocalProvider(dispatched?.provider)) {
+					ctx.ui.notify(
+						`secret-guard: this ${reason}ed session read secrets earlier and its context still holds them ` +
+							`(${derived}), but ${dispatched?.provider ?? "the most recent model"} is remote. Do not send another ` +
+							`message on this model; switch to a local model, start /new, or have the operator confirm the ` +
+							`trigger was a false positive with /secret-guard-clear.`,
+						"error",
+					);
+				}
 			}
-		} else {
-			sessionTaintedWithSecrets = false;
-			taintReason = undefined;
-			taintedFromModel = undefined;
 		}
 		updateStatus(ctx);
 	});
@@ -667,12 +879,15 @@ export default function (pi: ExtensionAPI) {
 		const reason = secretReasonForToolCall(event.toolName, event.input as Record<string, unknown>, ctx.cwd);
 		if (!reason) return undefined;
 
-		const provider = ctx.model?.provider;
+		const dispatched = dispatchedProvider(ctx);
+		const provider = dispatched?.provider;
 		if (isLocalProvider(provider)) {
-			if (!sessionTaintedWithSecrets) {
-				sessionTaintedWithSecrets = true;
-				taintReason = reason;
-				taintedFromModel = ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined;
+			if (!sessionTaint(ctx).tainted) {
+				// The ledger is the truth: append, do not set a flag. `from` is what
+				// `model_select` reverts to when the event carries no previous model, and
+				// it has to be the *dispatched* model -- under a virtual model `ctx.model`
+				// is the router.
+				pi.appendEntry(TAINT_ENTRY, { reason, from: dispatched });
 				ctx.ui.notify(
 					`secret-guard: ${provider} is local, so ${reason} was allowed. This session now holds secret material: ` +
 						`switching to a remote model will be refused until you start /new, or the operator judges this ` +
@@ -684,30 +899,39 @@ export default function (pi: ExtensionAPI) {
 			return undefined;
 		}
 
+		// The advice depends on what the operator can actually do from here. Under the
+		// router, a provider id is not selectable without leaving the virtual model, so
+		// the pin is the move (design doc §9 bullet 8).
+		const advice =
+			ctx.model?.provider === ROUTER_PROVIDER
+				? "Run `/route-pin local`, then re-read it"
+				: `Read it under ${localHint(ctx)} instead`;
 		return {
 			block: true,
 			reason:
 				`secret-guard: ${provider ?? "unknown provider"} is remote and ${reason} would put secret material in its context. ` +
-				`Read it under ${localHint()} instead, or ask the operator to provide the value.`,
+				`${advice}, or ask the operator to provide the value.`,
 		};
 	});
 
 	pi.on("model_select", async (event, ctx) => {
 		ensureConfig(ctx);
 		const next = event.model;
-		if (!sessionTaintedWithSecrets || revertingModel || isLocalProvider(next?.provider)) {
+		const state = sessionTaint(ctx);
+		if (!state.tainted || revertingModel || isLocalProvider(next?.provider)) {
 			updateStatus(ctx);
 			return undefined;
 		}
 
 		// `previousModel` is documented as undefined on the first selection, and a
-		// resumed or forked session has no previous model in this process either.
-		// Falling back to the model that was running when the taint happened keeps
-		// the revert working in exactly the case the event cannot describe.
-		const target = event.previousModel ?? taintedFromModel;
+		// resumed or forked session has no previous model in this process either. The
+		// taint entry records the model that was dispatched when it was written, which
+		// is the same fact the old module variable held -- and unlike the variable, it
+		// survives a resume.
+		const target = event.previousModel ?? state.from;
 		ctx.ui.notify(
 			`secret-guard: this session read secrets while a local model was selected, so its context holds secret material ` +
-				`(trigger: ${taintReason ?? "the recorded reason is unknown"}). ` +
+				`(trigger: ${state.trigger ?? "the recorded reason is unknown"}). ` +
 				`Refusing to hand that to ${next?.provider}/${next?.id}.` +
 				(target ? ` Reverting to ${target.provider}/${target.id}.` : " No revert target is known -- switch back manually.") +
 				` Start /new for a clean session before using a remote model, or have the operator clear the taint with ` +
@@ -745,21 +969,22 @@ export default function (pi: ExtensionAPI) {
 	 * The operator-only taint clear (issue #204 F3, design doc §12.2). pi slash
 	 * commands are typed by a human in the TUI -- there is no tool a model can call
 	 * to invoke one -- and the clear sits behind ctx.ui.confirm, so the party that
-	 * judges "that was a false positive" is the operator, never the model. The
-	 * clear is live-session only and is deliberately NOT persisted: resume,
-	 * reload and fork re-derive the taint from the transcript, so clearing cannot
-	 * launder a real leak across a restart. Without an exit here, one false
-	 * positive costs the rest of a long session's remote-model access, and the
-	 * only way out is /new. The remote compaction path is NOT restored: the
-	 * summarizer is a separate module instance that re-derives the taint from
-	 * the raw transcript on every compaction, and this clear deliberately does
-	 * not persist -- compaction stays transcript-gated.
+	 * judges "that was a false positive" is the operator, never the model.
+	 *
+	 * It writes a `secret-routing.clear` entry rather than clearing a flag. That is a
+	 * deliberate change from the first version, which was live-only: the router in
+	 * phase 2 derives on every request, so a clear that lived in memory would be undone
+	 * by the next request rather than by the next restart. What it does NOT do is reach
+	 * compaction: the summarizer uses the conservative arm, which ignores clears, so a
+	 * cleared session's transcript is still gated when it is compacted. And a resume
+	 * warns again, because the transcript still holds the material.
 	 */
 	pi.registerCommand("secret-guard-clear", {
 		description:
-			"Clear this session's secret-guard taint after confirming the trigger was a false positive (operator only; re-derives on resume)",
+			"Clear this session's secret-guard taint after confirming the trigger was a false positive (operator only; compaction stays gated)",
 			handler: async (_args: string, ctx: ExtensionContext) => {
-				if (!sessionTaintedWithSecrets) {
+				const state = sessionTaint(ctx);
+				if (!state.tainted) {
 					ctx.ui.notify("secret-guard: this session is not tainted.", "info");
 					return;
 				}
@@ -767,7 +992,7 @@ export default function (pi: ExtensionAPI) {
 					// No way to put a confirm in front of a non-interactive run; failing
 					// closed keeps the taint, which is the safe direction.
 					ctx.ui.notify(
-						`secret-guard: cannot clear the taint (${taintReason ?? "reason unknown"}) without a UI to confirm in. ` +
+						`secret-guard: cannot clear the taint (${state.trigger ?? "reason unknown"}) without a UI to confirm in. ` +
 							`Start /new for a clean session.`,
 						"error",
 					);
@@ -775,26 +1000,25 @@ export default function (pi: ExtensionAPI) {
 				}
 				const ok = await ctx.ui.confirm(
 					"Clear secret taint?",
-					`secret-guard tainted this session because: ${taintReason ?? "the recorded reason is unknown"}.\n` +
-						"Clearing unblocks remote model routing for this session; compaction re-reads the\n" +
-						"transcript and stays gated. It affects the LIVE session only -- a resume, reload or\n" +
-						"fork re-derives the taint from the transcript. Confirm only if the triggering call\n" +
-						"did not actually read a secret (for example the AGENTS.md `coder external-auth\n" +
-						"access-token` probe, which the guard taints deliberately -- see the design doc §9\n" +
-						"bullet 5).",
+					`secret-guard tainted this session because: ${state.trigger ?? "the recorded reason is unknown"}.\n` +
+						"Clearing unblocks remote model routing for this session: a secret-routing.clear\n" +
+						"entry is written, so the guard keeps it. Compaction re-reads the transcript and\n" +
+						"stays gated, and a resume warns again. Confirm only if the triggering call did not\n" +
+						"actually read a secret (for example the AGENTS.md `coder external-auth access-token`\n" +
+						"probe, which the guard taints deliberately -- see the design doc §9 bullet 5).",
 				);
 				if (!ok) {
-					ctx.ui.notify(`secret-guard: taint kept (${taintReason ?? "reason unknown"}).`, "info");
+					ctx.ui.notify(`secret-guard: taint kept (${state.trigger ?? "reason unknown"}).`, "info");
 					return;
 				}
-				const was = taintReason;
-				sessionTaintedWithSecrets = false;
-				taintReason = undefined;
-				taintedFromModel = undefined;
+				const was = state.trigger;
+				// The ledger is the truth: append the reset; the next fold sees it.
+				pi.appendEntry(CLEAR_ENTRY, {});
 				updateStatus(ctx);
 				ctx.ui.notify(
-					`secret-guard: taint cleared by operator command. It was: ${was ?? "reason unknown"}. A resume, ` +
-						`reload or fork re-derives it from the transcript -- the clear cannot survive a restart.`,
+					`secret-guard: taint cleared by operator command. It was: ${was ?? "reason unknown"}. The clear is ` +
+						`recorded on this branch, so the guard keeps it; compaction still reads the transcript and ` +
+						`stays gated, and a resume warns again.`,
 					"warning",
 				);
 			},
