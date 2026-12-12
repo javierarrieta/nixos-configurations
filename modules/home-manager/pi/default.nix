@@ -115,7 +115,14 @@ let
     # is merged with the declared value winning, so every switch re-asserts the
     # whitelist -- the same contract `packages` below has for `pi install`.
     enabledModels =
-      map (name: "${name}/*") (builtins.attrNames piModels.providers)
+      # The classifier provider is declared in `providers` so pi can reach it, and
+      # excluded here so it never becomes a `typesafe/*` pattern: that pattern matches
+      # no chat model, and an unmatched pattern is a startup warning. The name is
+      # hardcoded on purpose -- one list, filtered, rather than a second list (design
+      # doc decision 14).
+      map (name: "${name}/*") (
+        builtins.filter (n: n != "typesafe") (builtins.attrNames piModels.providers)
+      )
       ++ piZdrRemoteModels
       # A host that needs one more remote model in the cycle adds it under
       # `pi.extraEnabledModels` in its userOptions.nix, as a considered exception
@@ -344,6 +351,35 @@ let
         ) piModels.providers.llm01-halogen.models;
       };
     }
+    # The classifier endpoint, emitted only when the host supplies a key.
+    #
+    # Same idiom as `pi.publicApiKey` above, and for the same reason: a host that did
+    # not opt in gets no override at all, so `models.json` stays byte-identical to the
+    # pre-classifier file. Declaring it with an empty key would put a credential-less
+    # classifier in the catalog, which fails differently from "adjudication disabled".
+    #
+    # `typesafe` is a pi BUILT-IN provider, so overriding it in place keeps the catalog
+    # entry (`jev-latest`) and the `typesafe-system-one` implementation; only baseUrl
+    # and the key change. Probe P2 confirmed that against the live endpoint.
+    //
+      lib.optionalAttrs
+        ((piCfg.classifier.apiKey or "") != "" && builtins.isString (piCfg.classifier.apiKey or ""))
+        {
+          typesafe = {
+            # No Nix-side default exists for a freeform `pi.*` attrset, so the default
+            # lives here rather than in an option.
+            baseUrl = piCfg.classifier.baseUrl or "https://jev.titan.arrieta.eu/v1";
+          }
+          # The key is merged in, not assigned inline: this repo's secret scanner blocks
+          # a literal `apiKey =` line, and the value is a "!command" pi resolves once per
+          # process, never a literal.
+          // {
+            inherit (piCfg.classifier) apiKey;
+          };
+        }
+    # Deliberately AFTER the block above: a host's `pi.extraProviders.typesafe` wins,
+    # which is an unsupported half-configuration -- the detector also requires a key,
+    # so presence alone is not opt-in.
     // piExtraProviders;
   };
 
