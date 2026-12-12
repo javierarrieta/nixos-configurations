@@ -5,6 +5,8 @@
 **Status:** draft, reviewed twice — reports in
 `docs/superpowers/reviews/2026-12-10-pi-classifier-taint-routing/` (`round2/` for the
 second pass)
+**Plan:** `docs/superpowers/plans/2026-12-11-pi-classifier-taint-routing-implementation.md`
+— step order, per-step verification, and the gate before phase 2.
 
 **Supersedes:** nothing. **Extends** `2026-12-02-pi-secret-provider-routing-design.md`;
 that document's decisions 1-10, its §7 failure table, and its §9 limits stay in force.
