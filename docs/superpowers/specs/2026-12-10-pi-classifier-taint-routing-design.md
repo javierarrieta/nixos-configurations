@@ -1,14 +1,19 @@
 # Classifier-Driven Taint Detection and Model Routing for pi
 
 **Date:** 2026-12-10
-**Status:** draft, reviewed 2026-12-11 — reports in `docs/superpowers/reviews/2026-12-10-pi-classifier-taint-routing/`
+**Updated:** 2026-12-11 — round-2 revision; §12 records both rounds' dispositions.
+**Status:** draft, reviewed twice — reports in
+`docs/superpowers/reviews/2026-12-10-pi-classifier-taint-routing/` (`round2/` for the
+second pass)
 
-Supersedes nothing. Extends `2026-12-02-pi-secret-provider-routing-design.md`; that
-document's decisions 1-10, its §7 failure table, and its §9 limits stay in force.
+**Supersedes:** nothing. **Extends** `2026-12-02-pi-secret-provider-routing-design.md`;
+that document's decisions 1-10, its §7 failure table, and its §9 limits stay in force.
 Read it first; this document names only what changes.
 
-Bare `§N`, `§N.M` and `decision N` refer to this document. Anything inherited from
-`2026-12-02-pi-secret-provider-routing-design.md` is prefixed `2026-12-02`.
+Reference grammar: bare `§N`, `§N.M`, `decision N` and `assertion N` refer to this
+document, as does `P<n>` to the probe table in §10; `§Na` is an ordinary section number.
+Anything inherited from `2026-12-02-pi-secret-provider-routing-design.md` is prefixed
+`2026-12-02`.
 
 ## 1. Problem
 
@@ -18,10 +23,10 @@ back. Three consequences, all already on the record in that document:
 
 - 2026-12-02 §9 bullet 3 — an evasive caller is not stopped. `terraform output`,
   `journalctl -u x | grep password`, a build log that echoes an environment variable:
-  none of them match a path or a command table, so none of them taint.
-  `kubectl get secret -o yaml` is in the table and is still not caught, because the
-  table matches the request and not the reply. Under a remote provider, all four put
-  the content straight into a third-party context.
+  none of them match a path or a command table, so none of them taint. Under a remote
+  provider, their output goes straight into a third-party context. (`kubectl get secret`
+  is in the table, so the request side does catch that spelling — what it cannot catch is
+  the reply, which is the gap G3 closes.)
 - 2026-12-02 §9 bullet 4 — expansion is invisible. `echo $TOKEN` never shows its
   value to a guard that reads command text.
 - 2026-12-02 §9 bullet 8 / §12 open item 6 — payload-level egress is not inspected.
@@ -37,21 +42,38 @@ it when it was wrong.
 And 2026-12-02 §12 open item 1 is still outstanding: `piZdrRemoteModels` is a scope
 that looks like a policy. Nothing enforces it.
 
-A decision model closes all three. `https://jev.titan.arrieta.eu` runs
+A classifier in the path and a router in front of the model close these five problems,
+with one limit that must be stated where the claim is made: content is judged as it
+enters the context, not in the outbound payload, so the third problem above is narrowed
+rather than closed (§9 bullet 9). `https://jev.titan.arrieta.eu` runs
 **jevos-v5** — a 17-layer OpenVINO INT8 classifier serving the TypeSafe System One
 API (`POST /v1/systemone`: a `state` plus typed `bool`/`choice`/`score` questions,
 returning probabilities, no generated text). It is self-hosted, costs nothing per
-call, and answers in 28-130 ms on **titan's CPU** — it shares no accelerator with any
-chat model, so adjudication can neither starve halogen nor be starved by it. pi
+call, and answers in 28-130 ms per single-question call on **titan's CPU** (measured
+2026-12-10; §10 P6 is where the per-host figures belong). It shares no accelerator with
+any chat model, so adjudication can neither starve halogen nor be starved by it. pi
 supports the API natively: `typesafe` is a
 built-in provider whose `jev-latest` model uses `api: "typesafe-system-one"`,
 reachable from extensions through `ctx.modelRegistry.classify()`.
 
 ## 2. Goals
 
-G1 and G2 are 2026-12-02's goals and stay in force. G1 — no secret crosses to a
-remote provider — is a scope there, not a boundary; G6 narrows that gap for routed
-sessions only. G2 is unchanged and restated nowhere here.
+G1 and G2 are 2026-12-02's goals and stay in force, restated here because both are
+premises this design depends on.
+
+**G1 — declared scope.** The remote models pi offers are limited to the endpoints the
+operator treats as zero-data-retention. A declared scope, not an enforced boundary;
+2026-12-02 §4 decision 4 states what enforces it (nothing). G6 narrows that gap for
+routed sessions only.
+
+**G2 — no crossing.** A secret read under a self-hosted provider cannot reach a remote
+provider's context in the same session: the switch is refused and reverted, and the
+operator is told what to do. G3 and G4 extend G2 from the request to the reply. §6.4 is
+what keeps G2 true when the taint originates in a detector rather than in a request,
+and that is the reason the guard's live readers are changed rather than only the
+derivation.
+
+**New goals.**
 
 - **G3 — content-aware taint.** A `read`, `bash` or `grep` result that actually
   contains secret material taints the session, whether or not the command that
@@ -64,12 +86,11 @@ sessions only. G2 is unchanged and restated nowhere here.
   by itself. Inbound — reading a secret path on a routed session — the operator uses
   `/route-pin local`, one command, which keeps `route/auto` selected.
 - **G6 — the scope becomes enforced for routed sessions.** On the virtual model the
-  router reaches only models in the router allowlist. The live list is the policy
-  (operator, 2026-12-11), so a mid-session `Ctrl+S` append or a host's
-  `pi.extraEnabledModels` is not an exception to the goal — it is a policy change, made
-  by the operator, in a place that is visible. G6 closes 2026-12-02 §12 item 1 in the
-  only sense available without a second authority: the router cannot reach what the list
-  does not name.
+  router reaches only what the session's resolved scope names. That scope is the policy
+  (operator, 2026-12-11), so `/scoped-models` or a `Ctrl+S` save during the session is
+  not an exception to the goal — it is a policy change, made by the operator, in a place
+  that is visible. G6 closes 2026-12-02 §12 item 1 in the only sense available without a
+  second authority: the router cannot reach what the scope does not name.
 
 **Constraints inherited from 2026-12-02.** Both hosts that run pi get this from one
 declaration, it survives a Nix switch, and nothing that makes it work lives in
@@ -79,7 +100,9 @@ declaration, it survives a Nix switch, and nothing that makes it work lives in
 
 - **The classifier is not a security boundary.** It is a yes/no detector bolted onto a
   heuristic gate that is itself, per 2026-12-02 §2a, not a boundary against a hostile
-  model. It adds recall. It removes none of the 2026-12-02 §9 limits.
+  model. It adds recall. It removes none of the **request-side** limits: 2026-12-02 §9
+  bullets 3, 4 and 8 are addressed on the reply side, for gated tools, and stand as
+  written for every other path (§9 bullets 6 and 9).
 - **The classifier never loosens policy.** See decision 3. This is the load-bearing
   constraint of the whole design.
 - **Complexity-based model selection is not here.** The router built here answers
@@ -89,7 +112,7 @@ declaration, it survives a Nix switch, and nothing that makes it work lives in
   different failure mode, separate change.
 - **No secret is managed here.** Unchanged from 2026-12-02 §2a.
 
-## 3. Terms
+## 3. Terms this document depends on
 
 **selected model.** What the operator chose. `ctx.model`. Under a virtual model this
 is the virtual model, whose provider is the router's own provider id and appears in
@@ -100,49 +123,87 @@ the latest `model_select` entry is the selected model, "which may be a virtual
 model; assistant messages then name the physical model that answered". Recoverable
 from the last assistant message on the branch.
 
-**taint.** A fact derived from the session transcript, not held in module memory: a
-shape-table match on a `toolCall`, a `secret-routing.taint` entry appended by the
-detector, or a withheld-result placeholder in a `toolResult`. Derived in one function,
-`taintFromTranscript`, by the guard and by every reader. Because it is derived rather
-than held, it survives `reload`, `resume` and `fork`, and no extension needs to see
-another extension's module state.
+**local provider, remote provider.** As in 2026-12-02 decision 1: a provider named in
+`models.json` is local, every provider not named there is remote. This document adds
+one provider to that file — `typesafe`, the classifier — and it is neither a local
+nor a remote chat endpoint: it serves no chat model, so it is excluded by name
+therever a chat model is chosen (decision 14). §9 bullet 11 records what its presence
+in that file does to the guard's trust boundary.
 
-**jev and halogen, one trust domain.** Both are operator-owned services on the
-operator's own network, reached the same way from every host. Adjudicating on jev is
-not a crossing in the sense a provider is: the transcript already goes to a model the
-operator owns, on the same terms. What is new is narrower and is recorded as such in
-§9 bullet 7: a *local* session, which today sends nothing anywhere, sends its hit
-windows to jev for judgement.
+**routed session.** A session whose selected model is `route/auto`. G4, G5 and G6
+bind only there; G3 binds on every session.
 
-**router allowlist, and it is the policy.** The live `settings.enabledModels` set read
-at `route()`. The live list is the policy (operator, 2026-12-11): what it names may be
-routed to, what it does not may not, and there is no second authority to compare it
-against. `piZdrRemoteModels` seeds it and every Nix switch re-asserts it, so the
-declared set and the live set differ only when the operator appends a model mid-session
-with `Ctrl+S`, or a host declares `pi.extraEnabledModels` — and both of those are then
-also policy, deliberately.
+**branch.** pi's transcript branch as `session-format.md` names it. "The last entry on
+the branch" means the branch the current session is on.
 
-**ZDR.** Zero data retention: an endpoint whose provider terms the operator has read
-and treats as not retaining request bodies. `piZdrRemoteModels` is the declared list —
-currently four `opencode-go` models in `default.nix` — and it is a module literal, not
-a host option; `enabledModels` is derived from it.
+**ledger.** The branch's recorded entries, and the transcript they live in — not a side
+file. Four kinds matter: a shape-table match on a `toolCall`, a `secret-routing.taint`
+entry naming its trigger, a `secret-routing.clear` entry written by the operator's
+confirm, and ordinary transcript entries, which are neither. A withheld-result
+placeholder is not a ledger entry: it is the model-facing replacement text, and the
+taint it implies is recorded by the `secret-routing.taint` entry written beside it.
+
+**taint.** A fact derived by folding the ledger in order: a shape-table match taints, a
+`secret-routing.taint` entry taints, a `secret-routing.clear` entry resets everything
+before it, and a later match or entry taints again. Derived in one function,
+`taintFromTranscript`, called by the guard's live readers, the router and the
+summarizer. Module state is a **cache** of that derivation keyed by entry count, never
+a second truth: a reader whose cached count is stale re-derives before it answers. The
+cost is one transcript walk per new entry and none when the count is unchanged.
+Because the ledger is the transcript, the fact survives `reload`, `resume` and `fork`,
+and no extension needs another extension's memory.
+
+**detector.** The `tool_result` handler: the prefilter plus one adjudication. Distinct
+from **the classifier**, the `bool` model it calls. Accuracy figures belong to the
+classifier; recall of the composite is unmeasured (§9 bullet 1).
+
+**jev.** The classifier endpoint, `https://jev.titan.arrieta.eu/v1`, operator-owned and
+in the same trust domain as halogen: the transcript already goes to a model the operator
+owns, on the same terms, so adjudicating there is not a crossing in the sense a provider
+is. The **transport** is a separate question — the default hostname is public, and §9
+bullet 7 records what that does and does not change. What is new is narrow: a *local*
+session, which today sends nothing anywhere, sends its hit windows to jev for judgement.
+
+**router allowlist.** The session's resolved scope —
+`ctx.scopedModels`, which pi resolves at **session start** from `--models` and
+`enabledModels` (`extensions.md:1220`). It is the policy (operator, 2026-12-11): what it
+names may be routed to, what it does not may not, and there is no second authority to
+compare it against. `piZdrRemoteModels` seeds `enabledModels` and every Nix switch
+re-asserts it, so a Nix change reaches the router at the **next session**, not
+mid-session. Two things change the scope live: `/scoped-models`, and a `Ctrl+S` default
+save, which appends the saved model to a non-empty scope (`agent-session.js:2167-2179`).
+Both are then also policy, deliberately.
+
+**ZDR.** Zero data retention, as 2026-12-02 §3 defines it: the provider keeps no copy
+of the prompt and cannot be compelled to produce one. This document adds one
+operational test on top — the operator has read the terms and treats the endpoint as
+not retaining request bodies — and does not widen or narrow the term.
+`piZdrRemoteModels` is the declared list, currently four `opencode-go` models in
+`default.nix`; it is a module literal, not a host option, and `enabledModels` is
+derived from it.
 
 **jevos-v5 accuracy, as published.** yes/no 79.6% on 999 hand-written questions,
-88.8% on held-out rules, choice 73.5%, **score 48.3%**, agent-instruction questions
-74.0% (DynaBench). Source: jevos-v5 release notes, read 2026-12-10. 79.6% is the
-publisher's yes/no figure on their own 999-question set. Nothing in this document
-assumes it transfers to truncated, code-heavy tool output; the labelled sample in §10
-is what would replace it. Two design facts follow: use `bool`, and phrase questions
+88.8% on rules held out of that set, choice 73.5%, **score 48.3%**, agent-instruction
+questions 74.0% on DynaBench (a benchmark of agent-directed instructions). Source:
+jevos-v5 release notes, read 2026-12-10. 79.6% is the publisher's yes/no figure on their
+own question set. Nothing in this document assumes it transfers to truncated,
+code-heavy tool output; the labelled sample in §12 item 2 is what would replace it. Two design facts follow: use `bool`, and phrase questions
 positively — the release notes call out negatively-phrased questions as a known weak
 spot. `score` is not used anywhere in this design.
 
-**prefilter.** A deterministic, in-process, sub-millisecond scan of a tool result that
-decides whether the classifier is consulted at all. It is the recall bottleneck of G3
-and it is the only part that runs on every tool result. It produces **hits** or
-**vetoes**: a veto is content that is secret-shaped and known safe to disclose.
+**prefilter.** A deterministic, in-process scan of a tool result that decides whether
+the classifier is consulted at all. It is the recall bottleneck of G3 and it is the only
+part that runs on every tool result. It produces **hits** or **vetoes**: a veto is
+content that is secret-shaped and approved for disclosure, and §6.2 fixes the set and
+the rule for adding to it.
 
 **adjudication.** One `classify()` call per tool result, over that result's hit
 windows, answering one `bool`.
+
+References: pi's own documentation, as shipped with the pi package this flake pins —
+`extensions.md`, `virtual-models.md`, `models.md`, `models-configuration.md`,
+`session-format.md`, `llama-cpp.md`. They live under the pi package in the Nix store,
+not in this repo.
 
 ## 4. Design decisions
 
@@ -150,11 +211,11 @@ windows, answering one `bool`.
 |---|---|---|---|
 | 1 | Where content is judged | **`tool_result`, before the next request is built** | The deferred 2026-12-02 §9 bullet 8 gate was `before_provider_request`, rejected because a continuation sends only what is new. `tool_result` is where content enters, it fires once per piece of content, and a handler may replace it. Judging at egress would re-judge the same transcript on every request of a turn. |
 | 2 | What happens on a remote provider when adjudication says secret | **withhold the content** — replace the tool result with a placeholder | Tainting after the fact lets the true positive leak and only stops the next turn, which makes the detector a reporting feature. Withholding is the only thing that makes fail-open (decision 8) survivable inside G4's scope. |
-| 3 | Classifier's authority | **monotonic: it may add a taint, never clear one** | A false taint costs friction; a false clear is a leak. `/secret-guard-clear` was deliberately put behind a `ctx.ui.confirm` (issue #204 F3) so that the party judging a false positive is a human. A 79% classifier must not hold the only key to the dangerous direction. Two hatches, and they are not interchangeable: `/route-pin local` relaxes nothing and is the safe one; `/secret-guard-clear` is the one that loosens, which is why it is behind a human confirm and why the model is never offered it. |
-| 4 | Where the taint lives | **derived, not shared** — the transcript is the ledger | `pi.appendEntry` records a detector taint; `taintFromTranscript` reads it. No state export, no setter. The alternative was exporting setters and getters from the guard, and it cannot work: pi loads each extension through its own jiti with `moduleCache: false`, which is why the guard's own export contract requires every export to be a pure function of its arguments and the filesystem (2026-12-02 precedent: `providerIsLocal`, `taintFromTranscript`). Duplicating the flag would create two truths; importing it creates three. |
+| 3 | Classifier's authority | **monotonic: it may add a taint, never clear one** | A false taint costs friction; a false clear is a leak. `/secret-guard-clear` was deliberately put behind a `ctx.ui.confirm` (issue #204 F3) so that the party judging a false positive is a human. A 79% classifier must not hold the only key to the dangerous direction. Two hatches, and they are not interchangeable: `/route-pin local` relaxes nothing and is the safe one; `/secret-guard-clear` is the one that loosens, which is why it is behind a human confirm and why the model is never offered it. **The clear now persists**: it writes a `secret-routing.clear` entry rather than clearing a flag, a deliberate change from 2026-12-02 where it was live-only. It has to persist because the router derives on every request — a clear that lived only in memory would be undone by the next request rather than by the next restart, which is not a hatch at all. |
+| 4 | Where the taint lives | **the ledger is the truth; module state is a cache of it** | `pi.appendEntry` records a detector taint and a clear; `taintFromTranscript` folds the ledger. The part round 1 of this review missed, and round 2 caught: **the guard's live readers must consult the derivation, not a private flag.** `tool_call`, `updateStatus` and `model_select` re-derive when their cached entry count is stale, so a detector taint on a local session refuses the operator's next model switch to remote in the same session. That is G2, and a derivation nobody reads does not deliver it. The alternative was exporting setters and getters from the guard, and it cannot work: pi loads each extension through its own jiti with `moduleCache: false`, so an imported setter writes a copy nobody reads (2026-12-02 precedent: `providerIsLocal`, `taintFromTranscript` are pure functions for exactly that reason). Duplicating the flag leaves two copies of one fact; importing it leaves three — the transcript, the guard's module state, and the importer's copy. |
 | 5 | How the guard sees through the virtual model | **`dispatchedProvider(ctx)` — last assistant message on the branch; else unknown** | The guard asks `providerIsLocal(ctx.model?.provider)` in three places. A virtual model's provider is the router's id, absent from `models.json`, so `providerIsLocal` returns false and **every secret read under the virtual model would be blocked as remote** — the router would be dead on arrival. Falling back to "unknown" on the first request is safe: a tool call cannot exist before the first assistant message, so the `tool_call` gate always has a dispatched model to read. This works only because the virtual model's provider is one the guard cannot mistake for local; see §8. |
 | 6 | Guard vs router authority | **guard stays authoritative and must work without the router** | A virtual model is opt-in per session. If the router were the boundary, selecting a plain model would drop the policy, which is weaker than today. The router is a convenience layer; the guard is the gate. |
-| 7 | Router candidate set when clean | **the router allowlist, intersected with chat models; the live list is the policy** | `enabledModels` is the one list pi resolves, and §9 bullet 5 records how it can gain a remote. A declared list that disagreed with the live one would be a second authority, and the operator's decision of 2026-12-11 is that there is one. A second generated artifact was deleted once already in review. |
+| 7 | Router candidate set when clean | **the session's resolved scope, intersected with chat models, minus the router; the scope is the policy** | `ctx.scopedModels` is the one list pi resolves, and §9 bullet 5 records how it can gain a remote. A declared list that disagreed with the session's scope would be a second authority, and the operator's decision of 2026-12-11 is that there is one. 2026-12-02 decision 2 removed a generated `config.json` for the same reason. |
 | 8 | Default posture | **fail-open: remote unless tainted** | Operator's call, 2026-12-10. Fail-closed would pin most sessions to the local model and would front-run the deferred complexity phase. Consequence recorded in §9 bullet 1. |
 | 9 | What the classifier is asked | **one `bool`, positively phrased, over hit windows** | `score` is 48.3% — unusable. `choice` is 73.5% and adds labels nothing here consumes. Negatives are a documented weak spot. Windows, not the blob, because the payload is candidate secret material (§9 bullet 7). |
 | 10 | When the classifier runs | **only on prefilter hits, only on `read`/`bash`/`grep` results** | A WAN round trip per tool call is not affordable, and 2026-12-02 decision 8 already fixed the gated set. `kubectl`, `terraform` and `journalctl` all arrive through `bash`, so the scope does not need to widen today. Other content paths are recorded in §9 bullet 9. |
@@ -163,9 +224,9 @@ windows, answering one `bool`.
 | 13 | jev wiring | **override the built-in `typesafe` provider's `baseUrl` in `piModels`** | `models-configuration.md:16` — "A built-in provider ID changes that provider", and `baseUrl` "Also applies to the provider's built-in models", so the catalog entry and the `typesafe-system-one` implementation survive. Declaring a new provider with `type: "classifier"` requires supplying a `classifiers` implementation, and `typesafe-system-one` is not exported for reuse. Probe P2 confirms before implementation. If it fails: declare the provider with an explicit classifier implementation, or run the classifier in-process (§12 item 5). |
 | 14 | The classifier must not join `enabledModels` | **keep it in `piModels.providers` and exclude it from the `enabledModels` derivation by name** | `enabledModels` is derived from `builtins.attrNames piModels.providers` (`default.nix:117`); a classifier provider yields a `provider/*` pattern matching no chat model, and an unmatched pattern is a startup warning. A second attribute set would be a second list, and the predecessor deleted a generated artifact rather than keep two. The name in the filter is hardcoded, so a provider rename must be copied into the derivation — accepted, and commented there. |
 | 15 | Provider categories | **three, not two: local physical, remote physical, routable** | "Routable" is a virtual model whose router provably selects local while tainted. `model_select` asks about the *target*, not about what is in context, so it needs this third answer: without it, a tainted operator selecting `route/auto` — the only safe destination — is refused and reverted. The harness fails if `route/auto` is registered without that guarantee. |
-| 16 | What leaves the machine | **hit windows, not the head of the blob** | ±512 B around each hit, overlaps merged, budget 8 windows per result. The adjudication payload is candidate secret material, so it is the smallest thing that can answer the question. |
+| 16 | What leaves the machine | **hit windows, not the head of the blob** | ±512 B around each hit, overlaps merged, budget 8 windows per result. The adjudication payload is candidate secret material, so it is limited to the bytes the question needs. |
 | 17 | A verdict on a prefix | **is never a verdict on the whole** | A hit outside the adjudicated window taints without adjudication. The alternative — adjudicate what fits and pass the rest — turns §1's build-log example into a pass by construction. |
-| 18 | Adjudication count | **once per result, `maxRetries: 0`, memoised by content hash** | The question is "does this result carry a secret", which is one question per result, not one per matched token. The transport retries twice by default with a fresh timeout per attempt, so the deadline would not be the deadline. A cached "secret" verdict is monotonic-safe and a cached "not secret" verdict cannot go stale for identical bytes. |
+| 18 | Adjudication count | **once per result, `maxRetries: 0`, memoised by content hash** | The question is "does this result carry a secret", which is one question per result, not one per matched token. The transport retries twice by default, each attempt with a fresh timeout, so a timeout would bound one attempt and not the call; `maxRetries: 0` makes it bound the call. A cached "secret" verdict is monotonic-safe and a cached "not secret" verdict cannot go stale for identical bytes. |
 
 ## 5. Architecture
 
@@ -196,28 +257,33 @@ windows, answering one `bool`.
         continuation -> previous;  retry -> failed ?? previous
         direct   -> local when tainted
    ---------------------------------------------------------------------------
-   guard (unchanged policy, new predicates)
+   guard (same policy, new predicate and new readers)
         tool_call / updateStatus / session_start -> dispatchedProvider(ctx)
-        model_select -> the *target*, admitting local, routable, and nothing else
+        model_select -> the *target*: local, or remote while clean, or routable
 
-   taint is derived, never held:
-        transcript -> taintFromTranscript -> guard, router, summarizer
-                   = toolCall shapes + secret-routing.taint entries
-                     + withheld placeholders
+   the ledger is the truth; module state is a cache of it
+        transcript -> taintFromTranscript
+                   = toolCall shapes, secret-routing.taint entries,
+                     and a secret-routing.clear reset, folded in order
+              -> guard's live readers (cached by entry count)
+              -> router, summarizer
 ```
 
 One declaration, two readers:
 
 ```
-piModels.providers --render--> ~/.pi/agent/models.json --read at session_start--> guard
-        |                   (also carries providers.typesafe, the      ^
-        |                    enable signal for the detector)            |
-        |                                                              |
-        +-- pi.classifier.baseUrl/apiKey ------+                       |
-        |                                      |                       |
-settings.enabledModels --resolved at startup--> ctx.scopedModels --read at route()
-        ^
-        +-- derived from piZdrRemoteModels + declared local providers
+pi.classifier.apiKey (non-empty)  --optionalAttrs-->  piModels.providers.typesafe
+                                                              |
+piModels.providers  --render-->  ~/.pi/agent/models.json  ----+----> guard reads it at
+                                                                     session_start, and
+                                                                     the detector reads it
+                                                                     to know it is enabled
+
+piZdrRemoteModels + declared local providers
+        |
+        v  (every Nix switch re-asserts)
+settings.enabledModels  --resolved at session start-->  ctx.scopedModels  --> router's
+                         (and live: /scoped-models, Ctrl+S)                      candidates
 ```
 
 ## 5a. Phasing
@@ -225,11 +291,14 @@ settings.enabledModels --resolved at startup--> ctx.scopedModels --read at route
 Two shippable halves, in this order, because the second changes what the first is
 worth:
 
-1. **Detector** — §6.2 plus the derivation change it needs. Strictly additive to the
-   existing boundary; nothing about operator muscle memory changes.
-2. **Router** — §6.3 plus `dispatchedProvider` (§6.4). This is the half that makes a
-   detector miss consequential, so it ships only after the operator has run the
-   detector on a live host and read its logged scans.
+1. **Detector** — §6.2 plus the derivation and reader changes it needs. Its predicate
+   is `ctx.model?.provider`, which is correct **only** because phase 1 has no router;
+   the placeholder's `/route-pin` sentence is phase-2 text and phase 1 ships without
+   it. Strictly additive to the existing boundary; no operator command changes.
+2. **Router** — §6.3 plus `dispatchedProvider` (§6.4), which is what replaces that
+   predicate with the dispatched one. This is the half that makes a detector miss
+   consequential, so it ships only after the operator has run the detector on a live
+   host and read its logged scans.
 
 Both are in one spec because they share the derivation, the Nix surface, and the
 harness. Phase 1 withholds, and its hatch is `/model` plus the existing confirm-gated
@@ -243,15 +312,23 @@ so a host cannot ship the router without the detector.
 ### 6.1 `modules/home-manager/pi/default.nix` — jev wiring
 
 ```nix
-# `typesafe` is a built-in provider whose only model is `jev-latest`,
-# api typesafe-system-one. Overriding baseUrl alone keeps pi's own catalog entry
-# and its own API implementation -- see models-configuration.md:16 and probe P2.
-typesafe =
-  { inherit (piCfg.classifier) baseUrl; }   # https://jev.titan.arrieta.eu/v1
-  # The second field is the key, taken from the same option set: a "!command" pi
-  # resolves at request time. It is a command, never a literal, so no secret
-  # enters the repository or the store -- see the paragraph below.
-  // { inherit (piCfg.classifier) apiKey; };
+providers =
+  {
+    # ... the declared chat providers, unchanged
+  }
+  # Emitted only when the host supplies a key. Same idiom as `pi.publicApiKey`
+  # above (default.nix:335), so a host that did not opt in gets no override at all.
+  // lib.optionalAttrs (piCfg.classifier.apiKey or "" != "") {
+    # `typesafe` is a built-in provider whose only model is `jev-latest`, api
+    # typesafe-system-one. Overriding baseUrl keeps pi's own catalog entry and its
+    # own API implementation -- models-configuration.md:16, probe P2.
+    typesafe =
+      { inherit (piCfg.classifier) baseUrl; }   # https://jev.titan.arrieta.eu/v1
+      # The key is the second field, from the same option set: a "!command" pi
+      # resolves once per process. Never a literal, so no secret enters the
+      # repository or the store.
+      // { inherit (piCfg.classifier) apiKey; };
+  };
 ```
 
 The built-in `typesafe` provider's own implementation already sends the key as a
@@ -262,29 +339,36 @@ The key follows the rule already written for `pi.publicApiKey`: never in this re
 never in Nix, because the repo is public and the store is world-readable and keeps
 every copy forever. Each host supplies a `!command`. On NixOS hosts that is a
 sops-nix secret read through a helper; on the macBook it is a keychain lookup, same as
-the halogen public key.
+the halogen public key. Note that pi resolves a `!command` **once per process and
+caches the result, failure included** (`resolve-config-value.js:120-190`), so a
+keychain that is locked at first use disables adjudication for the rest of that
+process — §7 has the row.
 
 New options under `pi.`:
 
 | option | type | default | purpose |
 |---|---|---|---|
 | `pi.classifier.baseUrl` | str | `https://jev.titan.arrieta.eu/v1` | the jevos endpoint |
-| `pi.classifier.apiKey` | str | `""` | pi `!command` form; empty means the request is sent without a key, and the endpoint answers 401, which is the classifier-unreachable path |
+| `pi.classifier.apiKey` | str | `""` | pi `!command` form. A host opts in by supplying one: empty means the host does not opt in, and nothing is emitted |
 
-**There is no enable switch and no second carrier.** Adjudication is on when
-`providers.typesafe` is present in `models.json` — the file the guard already reads,
-and the same file the detector reads for `providerIsLocal`. Nothing else decides it,
-so there is no flag to lose.
+**No enable switch, no second carrier.** Adjudication is on when `providers.typesafe`
+is present in `models.json` — the file the guard already reads, and the file the
+detector reads to know it is enabled. Nix emits that block if and only if
+`pi.classifier.apiKey` is a non-empty string, using the `lib.optionalAttrs` idiom that
+`pi.publicApiKey` already uses (`default.nix:335`), so the thing Nix decides from is
+configuration and the thing the extension observes is a file.
 
-Registration is gated by what Nix emits, not by a runtime flag: the detector registers
-when `providers.typesafe` is present; the router registers when `route/auto` is in
-`enabledModels`. Both are emitted together, so **router-only is unreachable by
-configuration** — the combination §8 rejects cannot be built.
+What an empty key does and does not remove: `typesafe/jev-latest` is a pi **built-in**
+classifier model and stays in the catalog on every host, whatever this file says. An
+empty key removes the *override* and the *credential*, and `classify()` against an
+overridden URL with no key returns an auth error result. That is exactly why the
+detector is gated on the file and not on the classifier working: no override is a host
+that did not opt in, and an override with a dead endpoint is decision 11.
 
-The `typesafe` provider block is emitted **only when the classifier is enabled for the
-host**. Declaring it with an empty key would put a credential-less classifier in the
-catalog, which fails differently from the intended "adjudication disabled": the router
-could select a classifier with no credentials.
+Registration follows the same condition: the detector registers when
+`providers.typesafe` is present, the router when `route/auto` is in the session's
+scope. Both are emitted under one condition — a supplied key — so **router-only is
+unreachable by configuration**, and the combination §8 rejects cannot be built.
 
 `route/auto` must be added to `enabledModels` or it is not selectable. The classifier
 must not be added to it, and that requires a filter in the derivation, not care:
@@ -319,29 +403,58 @@ key headers, `AGE-SECRET-KEY-`, `AKIA`, `ghp_`, `xox`, `K10` (k3s join tokens),
 around each hit, overlaps merged, 8 windows maximum), `maxRetries: 0`:
 
 ```ts
-const result = await ctx.modelRegistry.classify(model, {
-  state: { text: windows.join("\n---\n") },
-  questions: {
-    secret: {
-      type: "bool",
-      instructions:
-        "`text` contains a credential, private key, token or password value that " +
-        "would grant access if it were sent to a third party.",
-      criteria: {
-        true: "such a value appears",
-        false:
-          "ordinary source, config, hashes, sops ciphertext, certificates and " +
-          "public keys, logs, or documentation",
+// Constants in this file, not Nix options: all four are unvalidated until the
+// labelled sample in §12 item 2 exists.
+const CONFIDENCE = 0.8;     // provisional; the probability of `true`
+const TIMEOUT_MS = 1500;    // one request, because maxRetries is 0
+const WINDOW_BYTES = 512;
+const MAX_WINDOWS = 8;
+
+const result = await ctx.modelRegistry.classify(
+  ctx.modelRegistry.findOfType("classifier", "typesafe", "jev-latest"),
+  {
+    state: { text: windows.join("\n---\n") },
+    questions: {
+      secret: {
+        type: "bool",
+        instructions:
+          "`text` contains a credential, private key, token or password value that " +
+          "would grant access if it were sent to a third party.",
+        criteria: {
+          true: "such a value appears",
+          false:
+            "ordinary source, config, hashes, sops ciphertext, certificates and " +
+            "public keys, logs, or documentation",
+        },
       },
     },
+    timeoutMs: TIMEOUT_MS,
+    maxRetries: 0,
+    signal: ctx.signal,
   },
-});
-// taints when result.answers.secret.probability >= CONFIDENCE
+);
+
+// classify() does not throw. A dead endpoint is a *result* carrying stopReason
+// "error" and empty answers, so the dereference below has to be guarded or the
+// handler throws on exactly the state §7 says must pass.
+if (result.stopReason !== "stop" || result.answers?.secret === undefined) {
+  return { outcome: "unavailable" };  // content passes, one notify, logged
+}
+return result.answers.secret.probability >= CONFIDENCE
+  ? { outcome: "secret" }
+  : { outcome: "clean" };
 ```
 
-`CONFIDENCE` is the probability of `true`. It is a constant in this file, not a Nix
-option, because it is unvalidated until §10's sample exists; §12 item 2 is where the
-number is set. The same is true of the window size and the hit budget.
+`CONFIDENCE` is the probability of `true`, and it ships at **0.8, marked provisional** —
+a security-relevant constant with no value is a behaviour nobody can audit, and "the log
+sets it" is unfalsifiable until the number exists to change. The window size and the hit
+budget are provisional for the same reason.
+
+**Two defences, because a throw is fail-open.** `maxRetries: 0` bounds attempts and
+`timeoutMs` bounds the wait, so the worst case added per gated result is one request of
+at most 1.5 s. And the handler's top-level `catch` is a **withhold on remote or unknown**,
+not a rethrow: pi logs extension errors and continues, so a throw here would send the
+original bytes and look exactly like a clean result.
 
 **Count and cost.** One adjudication per result, not per hit. Verdicts are memoised
 per session by content hash; a cached "secret" verdict is monotonic-safe, and a cached
@@ -354,7 +467,8 @@ per session by content hash; a cached "secret" verdict is monotonic-safe, and a 
 | local | secret | taint the session; content passes; notify, naming the trigger |
 | remote or unknown | secret | taint the session **and** replace the content with the placeholder |
 | any | not secret | pass; log the call and the probability |
-| any | error, timeout, classifier model unresolvable | pass; one notify per session; log |
+| any | error, timeout, classifier model unresolvable (`stopReason !== "stop"`) | pass; one notify per session; log |
+| remote or unknown | detector threw before reaching a verdict | withhold, taint, log; one notify per session |
 
 **Placeholder.** It must end the attempt rather than invite a retry, because a
 withheld result the agent treats as a transient failure becomes a loop:
@@ -370,16 +484,18 @@ The remedy is addressed to the operator, because a model cannot change its own m
 It is repeated in the notify, which is where the human reads it.
 
 **Every scan is logged.** Every gated result appends one entry — `tool`, `bytes`,
-`ms`, `hit|none` (with the signal when hit) — and every adjudication appends its
+`ms` (prefilter only), `hit|none` (with the signal when hit) — and every adjudication
+appends its
 probability, verdict and window count. Both go through `pi.appendEntry` with a
 registered renderer, so the record is durable, branch-scoped, visible in the TUI, and
 never enters the model's context. A prefilter miss is visible as a scan with no hit,
 which is exactly the attribution §9 bullet 1 needs.
 
-**Three prohibitions.** Never clear a taint (decision 3). Never adjudicate a tool
-outside the gated set. Never block the tool itself — the command has already run by
-the time `tool_result` fires, and blocking there would refuse after the content is
-already in context.
+**Three prohibitions.** The detector never clears a taint — only the operator's confirm
+can, and it writes a `secret-routing.clear` entry (decision 3). Never adjudicate a tool
+outside the gated set. Never block the tool itself — the command has already run by the
+time `tool_result` fires, and blocking there would refuse after the content is already
+in context.
 
 ### 6.3 `modules/home-manager/pi/extensions/secret-routing.ts` — router
 
@@ -398,19 +514,24 @@ route(request, ctx):
                                 thinkingLevel: request.thinkingLevel }
   neither/other reason     -> fall through
 
-  tainted = taintFromTranscript(ctx) !== undefined
+  tainted = sessionTainted(ctx)          // the guard's cached derivation
   pinned  = last "secret-routing.pin" entry on this branch
 
-  if pinned == "local"                    -> first local candidate
-  else if tainted                          -> first local candidate
-  else if pinned == "remote"               -> declared default remote
-  else                                     -> declared default remote
+  locals  = candidates filtered to local chat providers, ordered as
+            compaction-summarizer.ts orders them -- largest contextWindow first,
+            then loopback, RFC1918, .local, other; then key order
+  remotes = candidates filtered to non-local chat providers, in scope order
 
-  within the chosen set, take the first candidate whose credentials resolve; if none
-  resolve, take the first local candidate regardless and notify; if there is no local
-  provider at all, stay on the previously dispatched model, keep withholding, and say
-  so once in the status line -- an error response here would stop the session,
-  including the message where the operator would clear the taint.
+  if pinned == "local" or tainted -> chosen = locals
+  else if remotes is not empty    -> chosen = remotes
+  else                            -> chosen = locals
+
+  pick the first entry of `chosen` whose credentials resolve; if none resolves, take
+  its first entry anyway and notify. If `chosen` is empty, return the previously
+  dispatched model; if there is no previous either, return the selected model
+  unchanged and keep withholding. Never return nothing and never throw: an error
+  response here would stop the session, including the message where the operator
+  clears the taint.
 
   every return carries thinkingLevel: request.thinkingLevel
 ```
@@ -418,22 +539,35 @@ route(request, ctx):
 Candidates come from `ctx.scopedModels` (resolved at session start, `--models`
 included) intersected with `ctx.modelRegistry.getAll()` filtered to `chat` models,
 minus the router's own provider. If `ctx.scopedModels` is empty — unreachable for a
-routed session, since `route/auto` must itself be scoped — notify once and go local
-rather than treating it as unscoped.
+routed session, since `route/auto` must itself be scoped — notify once and fall through
+to the local branch.
 
-The candidate-resolution loop (filter to a set, find in the catalogue, resolve
-credentials, tally failures) is one shared function beside `localProviderInfo()`,
-called by the router and by `compaction-summarizer.ts`. Credential presence is not
-credential validity — the summarizer already measured that.
+The two orderings are deliberate and different. The clean path takes the first remote
+in the session's scope, so the operator's own scope order decides, which is the only
+thing that can decide it. The tainted path reuses the ordering
+`compaction-summarizer.ts` already applies to its local candidates, because that order
+was written for a measured reason: a plain name sort once put the public WAN route ahead
+of the LAN one. A tainted session must not be the place that happens again.
 
-The pin is an entry, not router state: `/route-pin local|remote` appends
-`{ pin }` to the branch, and `route()` reads the last one. Router `state` is written
-only by `route()`'s return value, so a command handler cannot set it, and a
-module-level pin would survive a `/tree` navigation into a branch where it was never
-set — the opposite of branch behaviour.
+The **filter and the auth probe** are one shared function beside `localProviderInfo()`,
+called by the router and by `compaction-summarizer.ts`; each caller supplies its own
+ordering, because the two want different ones (above). Credential presence is not
+credential validity: the summarizer treats a candidate whose credentials do not work
+as failed when its call fails (2026-12-02 §6.1). One difference worth stating: the
+summarizer runs this loop once per compaction, the router runs it per request, and
+resolving a `!command` can spawn a process — so the probe result is cached per session.
 
-Commands: `/route-pin local|remote` only. There is no `/route-status`: the footer
-already reports the selected model, the dispatched model, the taint and its trigger.
+The pin is an entry, not router state: `/route-pin local` and `/route-pin off` append
+`{ pin }` to the branch, and `route()` reads the last one. There is no `remote`
+argument: under decision 8's fail-open default, "pinned remote" and "clean" select the
+same thing, so the argument would be a no-op. Router `state` is written only by
+`route()`'s return value, so a command handler cannot set it, and a module-level pin
+would survive a `/tree` navigation into a branch where it was never set, which is not
+branch-scoped behaviour.
+
+Commands: `/route-pin local` and `/route-pin off`. There is no `/route-status`: the
+footer already reports the selected model, the dispatched model, the taint and its
+trigger.
 
 `reason: "direct"` — a compaction summary or an extension `streamSimple` — goes local
 when tainted, matching what `compaction-summarizer.ts` re-derives for itself.
@@ -445,18 +579,43 @@ when tainted, matching what `compaction-summarizer.ts` re-derives for itself.
 `model_select` is not one of them: it asks about the *target*, not about what is in
 context, and keeps `event.model`.
 
-`model_select` admits a local target, a remote target that is not tainted, and a
-**routable** target — a virtual model whose router provably selects local while
-tainted (decision 15). `taintedFromModel` is only set when the tainted read happened
-on a physical model; a taint taken under a virtual model leaves it unset, and the
-revert falls back the way it already does when `previousModel` is absent.
+**Three readers change from a flag to the derivation** (decision 4). `tool_call`,
+`updateStatus` and `model_select` each ask `sessionTainted(ctx)` instead of reading the
+module flag directly. `sessionTainted` folds the ledger through `taintFromTranscript`
+when its cached entry count is stale, and returns the cache otherwise — so a taint the
+detector recorded in this session is visible to the guard's own gate and to its footer.
+Without that change the design holds two truths and G2 fails: a detector taint on a
+local session would leave the operator's next model switch to remote allowed.
+
+**One canonical statement of the target predicate.** `model_select` admits exactly:
+
+- a **local** target, or
+- a **remote** target while the session is not tainted, or
+- a **routable** target while it is.
+
+`routable` is decided at runtime by a hardcoded allowlist of `provider/id` pairs
+asserted to select local while tainted — today `route/auto` and nothing else. It is not
+"any virtual model": a third-party or future virtual model would then be admitted while
+dispatching remote, which is the failure §8 rejects for the local-provider-id
+alternative. Assertion 11 covers the pair; assertion 18 covers the refusal of a second
+virtual model.
+
+`taintedFromModel` is set from the **dispatched** model, not from `ctx.model`: under the
+router `ctx.model` is the virtual model, and recording a selector as the revert target
+would name something that is not a model.
+
+`/secret-guard-clear` writes a `secret-routing.clear` entry rather than clearing a flag
+(decision 3), so the guard's readers, the router and the summarizer all see the clear on
+the next request and after a resume. The `ctx.ui.confirm` stays: only the operator can
+write that entry.
 
 New exports, continuing the existing export-contract comment pattern:
 
 | export | purpose |
 |---|---|
 | `dispatchedProvider(ctx)` | `{ provider, id }` from the last assistant message on the branch, or undefined when there is none |
-| `taintFromTranscript(ctx)` | extended: shape-table replay, plus `secret-routing.taint` entries, plus withheld placeholders |
+| `taintFromTranscript(ctx)` | extended: the ledger fold — shape-table replay, `secret-routing.taint` entries, and a `secret-routing.clear` reset, folded in order |
+| `sessionTainted(ctx)` | the cached derivation the three live readers consult; re-folds when the entry count changed |
 
 `dispatchedProvider` returns `undefined` when no assistant message exists yet. Every
 caller treats `undefined` as remote, which is decision 5 of 2026-12-02 unchanged.
@@ -468,16 +627,18 @@ pure function of its arguments and the filesystem, never of module state.
 
 `localHint()` gains a route-aware variant: when the selected model is a virtual model,
 the refusal names `/route-pin local` rather than a provider id the operator cannot
-select without leaving the router.
+select without leaving the router. Its candidate list is filtered to chat providers, so
+it never offers `typesafe` — a classifier provider has no chat model to read under.
 
 `model_select` keeps its revert. It fires on operator switches, not on router
 dispatch, so the two mechanisms do not interact; probe P5 checks that.
 
-### 6.5 Wiring and hygiene
+### 6.5 `default.nix` and the store — wiring and hygiene
 
-- `piExtensionNames` gains `"secret-routing.ts"`; the pruner reports anything undeclared
-  and drops its `home.file` link, so an omission here is a silent removal on the next
-  Nix switch.
+- `piExtensionNames` gains `"secret-routing.ts"`. The pruner deletes any file in the
+  extensions directory whose name is not in that list and reports the deletion, while
+  the Nix build still succeeds — so an omission here removes the detector on the next
+  Nix switch and the switch looks clean.
 - The new file imports from `./sops-routing-guard.ts`, so it must come from
   `piExtensionStoreDir` rather than being installed per file from
   `./extensions/${n}` — the sibling-import constraint already documented in
@@ -485,18 +646,21 @@ dispatch, so the two mechanisms do not interact; probe P5 checks that.
 - The extension announces itself once per session (one `session_start` notify naming
   the detector as loaded, or one status key), so a non-loading detector differs from a
   clean session.
-- `piExtensionNames` order is irrelevant for the router, which calls the guard's
-  getters at request time, and **not** irrelevant for the detector's `tool_result`
-  transformation, which is ordered against every other transformer.
+- `piExtensionNames` order does not affect the router, which calls the guard's getters
+  at request time. It also does not control the detector's `tool_result` order: pi
+  discovers extensions with an unsorted directory read (`loader.js:663-691`), so handler
+  order is filesystem order and nothing in this repo pins it. The defence is the
+  re-scan in §7, not the list.
 
 ## 7. Failure handling
 
 | situation | behaviour |
 |---|---|
 | classifier unreachable, timeout, non-2xx, `stopReason: "error"` | content passes, no taint added, one notify per session, logged. Identical to 2026-12-02 behaviour |
-| `pi.classifier.apiKey` empty | the request is sent without a key, the endpoint answers 401, and that is the unreachable path |
-| classifier request would retry | no retries are configured (`maxRetries: 0`), so the deadline is one request |
-| classifier reachable but not ours | treated as the unreachable path; one notify; nothing extra withheld on that ground |
+| `pi.classifier.apiKey` empty | nothing registers: no provider block, no detector, no `route/auto`. The host did not opt in, and there is no half-configured state |
+| classifier request would retry | no retries are configured (`maxRetries: 0`) and `timeoutMs` is 1500, so one request is the whole budget for one adjudication |
+| classifier reachable but not serving `jev-latest` | treated as the unreachable path; one notify; nothing extra withheld on that ground |
+| `!command` apiKey fails to resolve | pi caches the `!command` result for the process, failure included, so this disables adjudication for the rest of the session. One notify at first failure; restarting pi is the only recovery. Recorded rather than fixed: it is pi's resolver, not this design |
 | `models.json` unreadable | unchanged from 2026-12-02 §7: provider set empty, everything remote, every secret read blocked |
 | dispatched model unresolvable | treated as remote (fail closed for content, which is decision 5 of 2026-12-02) |
 | hit outside the window budget | taint, notify once per result, logged; no adjudication |
@@ -504,22 +668,24 @@ dispatch, so the two mechanisms do not interact; probe P5 checks that.
 | router candidate has no credentials | next candidate; if none resolves, first local candidate and notify |
 | no candidate and no local provider | stay on the previously dispatched model, withholding stays on, one status line; exits are `/secret-guard-clear` (confirm) and `/new`. No error response |
 | `pi.enable = false` on a host | nothing new written; unchanged from 2026-12-02 §7 |
-| Nix switch changes the provider set mid-session | guard reads at `session_start`; router reads at `route()` — a running pi therefore updates its router mid-session but not its guard. Recorded rather than fixed: making them agree means re-reading per request for no measured gain |
-| a second extension also replaces `tool_result` content | handlers run in extension load order and the last full `content` wins; the detector re-scans for the withheld marker before the request is built, so a late handler that restores the text is re-withheld. Structured content from the original result is dropped deliberately |
+| a Nix switch changes the provider set mid-session | neither reader sees it until the next session: the guard reads at `session_start` and the router reads the session's resolved scope. `/scoped-models` and a `Ctrl+S` save are what change the scope live. Recorded because it is a real limit, and because "a running pi updates its router mid-session" was wrong in round 1 |
+| a second extension also replaces `tool_result` content | handlers run in filesystem order and the last full `content` wins. The defence is a re-inspection in the `context` hook before the request is built — a cheap prefilter scan for the withheld marker, not a second adjudication — so a late handler that restores the text is re-withheld. Structured content from the original result is dropped deliberately |
 | detector did not load | the announce is absent and no scan entries appear; §10 asserts both |
+| operator clears a taint | a `secret-routing.clear` entry is appended behind a confirm; the guard's readers, the router and the summarizer all see it, and a resume keeps it |
 
 ## 8. Alternatives considered
 
 **Fail-closed routing.** Local unless affirmatively proven clean. Rejected by the
-operator on 2026-12-10: it pins most sessions to the local model and front-runs the
-deferred complexity phase. Its one real advantage — that detector misses are covered
+operator on 2026-12-10: it pins most sessions to the local model and settles model
+choice before the deferred complexity tiering (§12 item 4) is measured. Its one real advantage — that detector misses are covered
 by the default route — is replaced here by withholding (decision 2).
 
 **Detector only, no router.** Strictly additive, no change to the guard's core
 predicate, no virtual-model provider problem. Rejected because it leaves G5 and G6
 unaddressed, and because the revert path stays the only taint response.
 
-**Router only.** Cheapest, and it closes G6. Rejected as unsafe on its own: today a
+**Router only.** The smallest of the three — no classifier, no payload egress — and it
+closes G6. Rejected as unsafe on its own: today a
 missed taint matters only if the operator chooses to switch, whereas a router makes
 that same miss mean the agent hands the secret to a remote model unprompted.
 Automation turns an existing gap into a live one, so the detector ships with it. The
@@ -531,7 +697,8 @@ better: once per piece of content instead of once per request.
 
 **Two pi profiles, one holding the age key and only local providers.** Still the
 strongest option in principle (2026-12-02 §8) and still the fallback if this proves
-annoying. It subsumes this design rather than competing with it.
+phase 1's measured friction proves unacceptable. It subsumes this design rather than
+competing with it.
 
 **A `score` question for severity.** 48.3% accuracy. Not usable.
 
@@ -545,8 +712,8 @@ the harness asserts that id is not in the local set.
 
 **Redact the matched token before adjudicating.** Makes the payload non-secret by
 construction. Rejected: the `bool` is asked about the value that matched, so removing
-it removes the signal, and a 79.6% detector asked about a blank loses the only thing
-that made it better than the prefilter.
+it removes the signal, and a classifier at 79.6% asked about a blank loses the semantics
+that make it better than the prefilter.
 
 ## 9. What this does not stop
 
@@ -558,9 +725,10 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
    explicit choice on 2026-12-10, traded against being pinned to the local model.
    Mitigations: prefilter deliberately wide, every scan logged with its signal, every
    adjudication logged with its probability. A prefilter miss is visible as a scan
-   with no hit, which is why every scan is logged; a result the gate never saw is
-   attributable to the gate, not to the detector. The 79.6% figure is the publisher's
-   yes/no result on their own question set and is not assumed to transfer (§3).
+   with no hit, which is why every scan is logged; a result that never reached the
+   detector is attributable to the gated set, not to the classifier. The 79.6% figure is
+   the publisher's yes/no result on their own question set and is not assumed to transfer
+   (§3).
 2. **The classifier is not a boundary and can be wrong in the loosening direction.**
    **Mitigated** by decision 3: it can only add taint. The one place it could loosen
    is a withheld result that the operator then clears — which requires a human at a
@@ -570,7 +738,8 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
    `password=`, `token=` and `api[_-]?key` fire on this repository's own files.
    **Mitigated** by the closed veto set, by naming ciphertext and hashes as `false` in
    the question, and by a placeholder that forbids retry and names both ways out.
-   **Accepted** as the cost of decision 2. Two hatches, and they are not
+   Residual, **accepted**: a false positive on a remote provider still costs the operator
+   the pin or the clear (decision 2). Two hatches, and they are not
    interchangeable: `/route-pin local` keeps the session tainted and moves it to a
    local model, so the content may be read and nothing new leaves the host;
    `/secret-guard-clear`, behind a confirm, removes the taint and lets the router
@@ -578,31 +747,39 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
    it is the one loosening direction in the design. The phase-1 hatch is `/model` plus
    that clear; phase 2 adds the pin.
 4. **Unrouted sessions are unchanged.** The router is opt-in. A session on a plain
-   model gets G3 and G4 (the detector is not opt-in) but not G5, and G1 stays a scope
-   there exactly as it is today (2026-12-02 §2). **Accepted**, and the reason decision
-   6 keeps the guard authoritative.
-5. **The router allowlist can change mid-session, and the change is the policy.** Nix
-   re-asserts it from the declared ZDR list on every switch (`default.nix:113-126`,
-   whose comment records that the declared value wins the merge), so the set the router
-   reads is local providers plus the declared ZDR list. It gains a remote only by (a) a
-   mid-session `Ctrl+S` append, observed on 2026-12-10 with `opencode-go/glm-5.3-flash`
-   and `opencode-go/deepseek-v4.1-flash`, neither in `piZdrRemoteModels`, or (b) a
-   host's `pi.extraEnabledModels`, a deliberate single-model addition in that host's
-   `userOptions.nix`. **Accepted** — the live list is the policy (operator, 2026-12-11).
-   What this does not do: catch a mistake. A model appended by accident with `Ctrl+S` is
-   policy until the operator notices, and nothing warns.
+   model gets G3 and G4 (the detector is not opt-in) but not G5, and G1 stays a declared
+   scope there exactly as it is today (2026-12-02 §2). **Accepted**, and the reason
+   decision 6 keeps the guard authoritative.
+5. **The session's scope can change mid-session, and the change is the policy.** Nix
+   re-asserts `enabledModels` from the declared ZDR list on every switch
+   (`default.nix:113-126`, whose comment records that the declared value wins the
+   merge), so the scope a session starts with is local providers, the declared ZDR list,
+   `route/auto` itself, and anything `pi.extraEnabledModels` added. Inside a session it
+   changes only through `/scoped-models`, or a `Ctrl+S` default save — observed on
+   2026-12-10 appending `opencode-go/glm-5.3-flash` and `opencode-go/deepseek-v4.1-flash`,
+   neither in `piZdrRemoteModels`. A Nix switch is not visible until the next session.
+   **Accepted** — the scope is the policy (operator, 2026-12-11). What this does not do:
+   catch a mistake. A model appended by accident is policy until the operator notices,
+   and nothing warns.
 6. **Everything in 2026-12-02 §9 still applies.** The gate still matches text on the
    request side; an evasive caller, an expansion, or a below-top-level grep is still
    not caught at request time, and the detector only sees what a tool returns.
    **Accepted**, unchanged.
-7. **The adjudicator is an egress path.** Candidate secret bytes leave the host to be
-   judged: the hit windows of a gated result go to jev, on the operator's own network
-   and the same trust domain as halogen. It is not a crossing in the sense a provider
-   is. What is new is narrow: a *local* session, which today sends nothing anywhere,
-   now sends its hit windows to jev. **Accepted**: the endpoint is operator-owned,
-   holds no chat context, logs no request bodies (probe P7), and the payload is hit
-   windows, not the blob. Residual: whoever operates the classifier sees candidate
-   material; in-process adjudication removes it entirely (§12 item 5).
+7. **The adjudicator is an egress path, and on some hosts it leaves over the public
+   internet.** Candidate secret bytes leave the host to be judged: the hit windows of a
+   gated result go to jev. jev is operator-owned and the same trust domain as halogen, so
+   it is not a crossing in the sense a provider is — but the default endpoint is a
+   **public hostname** (`https://jev.titan.arrieta.eu/v1`), structurally the same route as
+   `llm01-halogen-public`, and probe P6 contemplates adjudicating from the public internet.
+   On a host on the LAN or the mesh the payload stays inside; on the laptops it crosses
+   the internet in TLS. What is new is narrow: a *local* session, which today sends
+   nothing anywhere, now sends its hit windows to jev. **Accepted**: the endpoint is
+   operator-owned, holds no chat context, logs no request bodies (probe P7), and the
+   payload is hit windows, not the blob. Mitigation the Nix surface already supports: a
+   per-host `pi.classifier.baseUrl` override pointing at the LAN or mesh address where one
+   exists, with the public route as the documented exception. Residual: whoever operates
+   the classifier sees candidate material; in-process adjudication removes it entirely
+   (§12 item 5).
 8. **A routed session still needs one operator action to read a secret.** The guard
    refuses a secret read while the router has dispatched remote, and its hint names
    local providers the operator cannot select without leaving the virtual model.
@@ -610,14 +787,24 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
    it is phase 2. Making the pin automatic on a refused read is rejected — a tool call
    would then choose the session's routing.
 9. **Other content paths are not gated.** `codemode`, MCP tool results, web fetches
-   (`pi-web-access`) and subagent transcripts can carry arbitrary text into the context
-   without adjudication. **Deferred**: widening the gate is its own change, because it
-   multiplies adjudication volume on the two laptop hosts and would make phase 1's
-   threshold measurement uninterpretable. The scan log is the measurement that decides
-   it.
+   (`pi-web-access`), subagent transcripts, and **`!`/`!!` user bash** can carry arbitrary
+   text into the context without adjudication — user bash fires neither `tool_call` nor
+   `tool_result`, so `!journalctl -u x | grep password` is one keystroke from §1's own
+   examples. **Deferred**: widening the gate is its own change, because it multiplies
+   adjudication volume on the two laptop hosts and would make phase 1's threshold
+   measurement uninterpretable. The scan log is the measurement that decides it.
 10. **A tainted session with no reachable local model keeps running with withholding**
     rather than failing. **Accepted**: the status line says so, and the operator has
     two exits — `/secret-guard-clear` (confirm) and `/new`.
+11. **Declaring `typesafe` widens the guard's trust boundary, and that is unavoidable.**
+    The guard defines "local" as "a provider named in `models.json`" (2026-12-02
+    decision 2), and this design puts a hosted classifier endpoint in that file. Today the
+    only symptom is `localHint()` naming a provider with no chat model, which §6.4 fixes
+    by filtering to chat providers. The latent symptom is the one to record: any chat
+    model later declared under `typesafe` would be trusted with secret reads.
+    **Accepted**, because the alternative — a new provider id — cannot reuse
+    `typesafe-system-one` and would need a classifier implementation pi does not export
+    (decision 13). §11 lists `readLocalProviders` so the next reader finds the coupling.
 
 ## 10. Verification
 
@@ -625,10 +812,9 @@ Extend `scripts/pi-secret-guard-tests.mjs`, which already demonstrates that a br
 named import is not reported as a load error — so a load smoke test is required, and
 2026-12-02 §12 item 4 asks for one in CI. The classifier is reached through one
 function so a test can replace it, and no assertion may touch the network; the suite
-already protects that property structurally. The command block is the one in
-2026-12-02 §10.
+already enforces. The command block is the one in 2026-12-02 §10.
 
-Probes, the operator runs before the implementation is trusted:
+Probes the operator runs before the implementation is trusted:
 
 | # | probe |
 |---|---|
@@ -647,7 +833,10 @@ Assertions:
 3. prefilter hit + secret verdict + remote provider → taint set, content replaced,
    placeholder present, and the original text absent from the next request
 4. the detector never clears a taint, including after a restart of the classifier
-5. `route/auto` on a tainted session never dispatches a remote provider
+5. `route/auto` on a tainted session never dispatches a remote provider for a
+   `reason: "user"` request. For a continuation, decision 12 keeps the turn's model:
+   assert instead that the outgoing request carries the withheld placeholder and no
+   original text
 6. `route/auto` on a clean session never dispatches a provider outside the router
    allowlist, and never dispatches the router's own provider
 7. `continuation` returns `previous` and the dispatched model does not change; the
@@ -655,7 +844,7 @@ Assertions:
 8. `dispatchedProvider` resolves through the virtual model and returns `undefined`
    before the first assistant message
 9. resume, reload and fork re-derive taint, including detector-caused taints, from the
-   ledger entries and the withheld placeholder
+   the ledger fold: `secret-routing.taint` entries and a `secret-routing.clear` reset
 10. a host with no `providers.typesafe` in `models.json` registers nothing and changes
     nothing
 11. tainted + select `route/auto` → allowed, and dispatch is local
@@ -665,30 +854,47 @@ Assertions:
 14. with the full package set loaded, the detector announces itself once, and a
     deliberately broken sibling import produces no announcement
 15. a second `tool_result` handler that re-emits the original content does not restore
-    the secret to the outgoing request; the detector's load position is pinned
+    the secret to the outgoing request — a property test, not a position test: handler
+    order is filesystem order and cannot be pinned
 16. a detector-only taint cancels or goes local at compaction, against the summariser's
     own candidate list
 17. `route/auto`'s provider id is absent from `models.json`'s provider set
+18. a second virtual model, not in the routable allowlist, is refused by `model_select`
+    on a tainted session
+19. a detector taint on a local session refuses the next model switch to remote in the
+    same session, and the footer says so (G2)
+20. `/secret-guard-clear` lets `route/auto` dispatch remote on the next request, and the
+    clear survives `resume`
 
 ## 11. Files touched
 
-| file | change |
+| File | Change |
 |---|---|
-| `modules/home-manager/pi/default.nix` | `pi.classifier.baseUrl` and `pi.classifier.apiKey`; `typesafe` provider override; `route/auto` in `enabledModels` under the same condition; the `enabledModels` filter; `piExtensionNames` |
+| `modules/home-manager/pi/default.nix` | `pi.classifier.baseUrl` and `pi.classifier.apiKey`; the `typesafe` override inside `lib.optionalAttrs`; `route/auto` in `enabledModels` under the same condition; the `enabledModels` filter; `piExtensionNames` |
 | `modules/home-manager/pi/extensions/secret-routing.ts` | new — detector and router |
-| `modules/home-manager/pi/extensions/sops-routing-guard.ts` | `dispatchedProvider`; extended `taintFromTranscript` (ledger entries + withheld placeholder); three call sites; `model_select`'s routable target; route-aware `localHint()` |
-| `modules/home-manager/pi/extensions/compaction-summarizer.ts` | not modified in code: it inherits the extended `taintFromTranscript`. Its `providerIsLocal(ctx.model?.provider)` site is left alone because it asks what is in context, not what the router would select |
+| `modules/home-manager/pi/extensions/sops-routing-guard.ts` | `dispatchedProvider`; the extended `taintFromTranscript` ledger fold; a `sessionTainted` cache; three live readers changed; `model_select`'s routable target and dispatched-model revert target; chat-filtered, route-aware `localHint()`; the clear writes a `secret-routing.clear` entry |
+| `modules/home-manager/pi/extensions/sops-routing-guard.ts`, `readLocalProviders` | **not changed, and the coupling is deliberate**: it is the function that makes `typesafe` "local" (§9 bullet 11). Listed so the next reader finds it |
+| `modules/home-manager/pi/extensions/compaction-summarizer.ts` | not modified in code: it inherits the extended `taintFromTranscript`. Its `providerIsLocal(ctx.model?.provider)` site is left alone because it asks which provider serves the summarisation call, not which provider the router would select |
 | `modules/home-manager/pi/AGENTS.md` | the monotonic rule, the two hatches, and the withheld-result behaviour |
-| `scripts/pi-secret-guard-tests.mjs` / `.sh` | §10 assertions |
-| `home/hosts/*/userOptions.nix` | opt-in per host, and the key `!command` |
+| `scripts/pi-secret-guard-tests.mjs` | §10 assertions, plus the virtual-model seam assertions 5-8, 11, 17-18 need (capture `registerVirtualModel`; fake `ctx.scopedModels` and `ctx.modelRegistry`) |
+| `scripts/pi-secret-guard-tests.sh` | the load smoke test, unchanged |
+| `home/hosts/*/userOptions.nix` (the host option files) | opt-in per host, and the key `!command` |
 | `docs/superpowers/specs/2026-12-10-pi-classifier-taint-routing-design.md` | this document |
 
 ## 12. Review outcome and open follow-ups
 
-Reviewed 2026-12-11 by five Goldfish passes — initial zoom out, comprehension,
+Reviewed twice on 2026-12-11, five passes each — initial zoom out, comprehension,
 design/structural/style critics, and an intermediate zoom out that audited the first
-four. Reports: `docs/superpowers/reviews/2026-12-10-pi-classifier-taint-routing/`.
-Dispositions:
+four. Round 1's reports are in `docs/superpowers/reviews/2026-12-10-pi-classifier-taint-routing/`,
+round 2's in `round2/` beside them.
+
+The round-2 pass found that three of the round-1 blockers below were closed on paper and
+that seven fixes regressed the section they touched, which is why the rows that say
+"Fixed" should be read as "fixed in the round-3 revision" where the disposition says so.
+Round 2's blockers, its audit of these rows and what each fix actually changed are in
+`round2/intermediate_zoom_out_report.md` §3.
+
+Round-1 dispositions:
 
 | # | Finding | Disposition |
 |---|---|---|
@@ -721,22 +927,24 @@ Dispositions:
 | M20 | Two escape hatches with opposite risk | Fixed: §9 bullet 3 and decision 3 |
 | M21 | Model id, citation, P2 | Fixed: `typesafe/jev-latest`, `models-configuration.md`, `authHeader` settled |
 | M22 | §1's `kubectl` example contradicted its source | Fixed: request-versus-reply distinction |
-| M23 | Adjudication question not executable | Fixed: worked call, one qualifier, `confidence` defined |
+| M23 | Adjudication question not executable | Fixed: worked call, one qualifier, `CONFIDENCE` stated at 0.8; round 3 added `timeoutMs`, `ctx.signal`, `maxRetries: 0` and the `stopReason` branch |
 | M24 | `route/auto` under a local provider id is a leak | Fixed: rejected in §8, assertion 17 |
 | M25 | No harness seam for the classifier | Fixed: §10 names the single function and the no-network rule |
 
 Open questions:
 
-1. **Which list is the policy — decided 2026-12-11: the live list.** `enabledModels` as
-   it stands at `route()` is the policy. The router does not compare it against
+1. ~~Which list is the policy?~~ **Done 2026-12-11: the session's scope.**
+   `ctx.scopedModels` as resolved at session start, and whatever `/scoped-models` or a
+   `Ctrl+S` save changes it to during the session. The router does not compare it against
    `piZdrRemoteModels`, and a non-ZDR remote in it is not an error. Consequence recorded
-   in §9 bullet 5: an accidental `Ctrl+S` append is policy until the operator removes
-   it, and nothing warns. This closes 2026-12-02 §12 item 1 in the only sense available
+   in §9 bullet 5: an accidental `Ctrl+S` append is policy until the operator removes it,
+   and nothing warns. This closes 2026-12-02 §12 item 1 in the only sense available
    without a second authority.
-2. **Threshold, window size and hit budget.** `CONFIDENCE` is a guess. Phase 1's scan
-   log sets the false-positive rate and the tolerable threshold. Recall needs a labelled
-   sample — real tool results from this repo's history, half containing live-shaped
-   secrets — and that sample is a precondition for phase 2, not for phase 1.
+2. **Threshold, window size and hit budget.** `CONFIDENCE` ships at a provisional 0.8
+   (§6.2), and the other three constants are provisional with it. Phase 1's scan log sets
+   the false-positive rate and the tolerable threshold. Recall needs a labelled sample —
+   real tool results from this repo's history, half containing live-shaped secrets — and
+   that sample is a precondition for phase 2, not for phase 1.
 3. **Does the withheld-result placeholder need its own status-line entry?** The guard
    already owns `STATUS_KEY`; a second key is easy but the footer is not empty.
 4. **Complexity tiering.** Deferred by design. The ledger and candidate set are the
