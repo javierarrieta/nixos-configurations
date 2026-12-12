@@ -104,9 +104,14 @@ while the readers stay cleared; a blocked remote read leaves the session untaint
 `assertion 19` passes for a taint recorded by the guard's own gate; and the clear's
 operator-facing text no longer makes a claim the code contradicts.
 
-### S2. Harness seams
+### S2a. Harness seams for the guard (done first)
 
-**Files:** `scripts/pi-secret-guard-tests.mjs`, `scripts/pi-secret-guard-tests.sh`
+Split from the original S2 because the rest of it cannot land before the detector exists: a
+third loader and a `SECRET_ROUTING_PATH` would point at a file that S4 has not created yet, and
+the existence guard would fail the suite for a reason that is not a defect. S2b is listed under
+S4, where the file it loads arrives.
+
+**Files:** `scripts/pi-secret-guard-tests.mjs`
 
 1. The harness has **two** fake contexts, and both need the new members:
    - `harness(agentDir, initialModel)`'s `ctx` (its `sessionManager` currently exposes
@@ -118,25 +123,23 @@ operator-facing text no longer makes a claim the code contradicts.
    and 23 can inspect the log and the ledger), `registerEntryRenderer` (no-op — the design
    registers none), `registerVirtualModel` (captured for assertions 5-8, 11, 17-18),
    `registerCommand` (captured for the pin assertions), and `on("input")`.
-3. A third loader, alongside the guard and summarizer ones, for `secret-routing.ts`.
-4. Reuse the existing fixture `agentDirWith(providers)` plus `PI_CODING_AGENT_DIR` (set inside
+3. Reuse the existing fixture `agentDirWith(providers)` plus `PI_CODING_AGENT_DIR` (set inside
    `harness()`), which already writes a `models.json` of the given provider names and writes
    **no file** when passed `null` — that is the missing-configuration case. Use two variants:
    one without `typesafe` for assertions 10 and 14 (no registration, no announce), one with it
    for everything else. The detector reads that file at **load**, so without the fixture its
    registration would depend on the developer's real `~/.pi/agent/models.json` — a test that
    passes on one machine and fails on another.
-5. The `.sh` gains `SECRET_ROUTING="$REPO/modules/home-manager/pi/extensions/secret-routing.ts"`
-   with the same `[ ! -f ]` existence guard the other two have, passes `SECRET_ROUTING_PATH`
-   alongside the existing `GUARD_PATH` / `COMPACTION_PATH` / `PI_MODULE`, and the `.mjs` copy
-   step copies three files.
-6. The load smoke test asserts the detector registered (assertion 14).
-7. The existing `.sh` checks that grep `$COMPACTION` (the `piZdrRemoteModels` subset and the
+4. The existing `.sh` checks that grep `$COMPACTION` (the `piZdrRemoteModels` subset and the
    `OPENROUTER_ADMITTED` guardrail) must keep passing untouched — they are the measurement
    behind §9 bullet 5 and G6, not decoration.
 
-**Verification:** the suite runs, a deliberately broken sibling import fails the smoke test,
-and the ZDR/OpenRouter checks still find their candidates.
+**Verification:** the suite runs green with the seams unused (they change no behaviour), a
+deliberately broken sibling import still fails the smoke test, and the ZDR/OpenRouter checks
+still find their candidates.
+
+**Done when:** `./scripts/pi-secret-guard-tests.sh` passes with the new members present and
+nothing reading them yet — a seam that changes a result has been wired wrong.
 
 **Done when:** S1's behaviour is covered by tests that fail if the reader change is reverted.
 
@@ -204,6 +207,25 @@ no registration). The phase-1 scan log starts producing data.
 
 **Done when:** a week of real use produces a scan log the operator can read, and the
 false-positive rate in it is a number rather than an adjective.
+
+### S2b. Harness seams for the detector (lands with S4)
+
+**Files:** `scripts/pi-secret-guard-tests.mjs`, `scripts/pi-secret-guard-tests.sh`
+
+1. A third loader alongside the guard and summarizer ones, for `secret-routing.ts`, copying it
+   next to the guard so the relative import resolves the way the store layout installs it.
+2. The `.sh` gains `SECRET_ROUTING="$REPO/modules/home-manager/pi/extensions/secret-routing.ts"`
+   with the same `[ ! -f ]` existence guard the other two have, passes `SECRET_ROUTING_PATH`
+   alongside `GUARD_PATH` / `COMPACTION_PATH` / `PI_MODULE`, and the `.mjs` copy step copies
+   three files.
+3. The load smoke test asserts the detector registered (assertion 14).
+4. Two `models.json` variants from the `agentDirWith(providers)` fixture: one without
+   `typesafe` for assertions 10 and 14 (no registration, no announce), one with it for
+   everything else. The detector reads that file at **load**, so without the fixture its
+   registration would depend on the developer's real `~/.pi/agent/models.json`.
+
+**Done when:** the suite runs with the detector loaded, and the keyless variant registers
+nothing rather than approximating it.
 
 ### S5. Adjudication
 

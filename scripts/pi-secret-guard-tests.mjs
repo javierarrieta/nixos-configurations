@@ -117,6 +117,33 @@ function harness(agentDir, initialModel) {
 	let confirmAnswer = true;
 	const confirmCalls = [];
 	const commands = {};
+	// Branch and ledger state. `branchEntries` models `getBranch()` -- the current
+	// branch, which is not always every entry: an abandoned /tree branch is in
+	// `transcript` and absent here. `appended` records what the extension wrote with
+	// `pi.appendEntry`, so a test can assert the ledger without parsing the session.
+	let branchEntries;
+	let leafId = null;
+	const appended = [];
+	const virtualModels = [];
+	// Registry seams for the classifier and the chat catalogue. Both are inert until a
+	// test supplies them: a detector test that forgets to must fail loudly, not reach
+	// the network.
+	let catalog = [];
+	let classifierModel;
+	let classifyResult = () => ({ api: "typesafe-system-one", answers: {}, stopReason: "stop" });
+	const classifierCalls = [];
+	// Stamp a transcript with what pi always records on an assistant message: the
+	// provider and model that produced it. `dispatchedProvider` reads that, and a fixture
+	// without it models a transcript pi cannot produce -- which made every fixture look
+	// like a session with no assistant message yet.
+	const stamp = (entries) =>
+		entries.map((entry) => {
+			const message = entry?.message;
+			if (message?.role === "assistant" && (typeof message.provider !== "string" || typeof message.model !== "string")) {
+				return { ...entry, message: { ...message, provider: model.provider, model: model.id } };
+			}
+			return entry;
+		});
 	const ctx = {
 		cwd: "/home/operator/project",
 		get model() {
@@ -128,6 +155,19 @@ function harness(agentDir, initialModel) {
 			getEntries: () => {
 				if (unreadable) throw new Error("stub: transcript unreadable");
 				return transcript;
+			},
+			getBranch: () => {
+				if (unreadable) throw new Error("stub: branch unreadable");
+				return branchEntries ?? transcript;
+			},
+			getLeafId: () => leafId,
+		},
+		modelRegistry: {
+			getAll: () => catalog,
+			findOfType: (_type, _provider, _id) => classifierModel,
+			classify: async (m, context, options) => {
+				classifierCalls.push({ model: m, context, options });
+				return typeof classifyResult === "function" ? classifyResult(context, options) : classifyResult;
 			},
 		},
 		ui: {
@@ -161,6 +201,21 @@ function harness(agentDir, initialModel) {
 		registerCommand: (name, opts) => {
 			commands[name] = opts;
 		},
+		// The ledger writer. The real `appendCustomEntry` parents the entry to the
+		// current leaf, appends it to the branch and to the raw entry list, and makes
+		// it the new leaf; a stub that only recorded it would make `sessionTaint`
+		// look broken for a reason that does not exist in pi.
+		appendEntry: (customType, data) => {
+			const entry = { type: "custom", customType, data, id: `e${transcript.length + 1}`, parentId: leafId };
+			transcript.push(entry);
+			if (branchEntries && branchEntries !== transcript) branchEntries.push(entry);
+			appended.push(entry);
+			leafId = entry.id;
+		},
+		registerEntryRenderer: () => {},
+		registerVirtualModel: (definition) => {
+			virtualModels.push(definition);
+		},
 	};
 	guard(pi);
 	const api = {
@@ -185,10 +240,31 @@ function harness(agentDir, initialModel) {
 		// `withProjected` is what buildContextEntries returns, so a test can model
 		// an earlier compaction: the raw transcript keeps the tool call, the
 		// retained projection shows only the summary.
-		start: (reason, entries, withProjected) => {
-			transcript = entries ?? [];
+		start: (reason, entries, withProjected, opts = {}) => {
+			transcript = stamp(entries ?? []);
 			projected = withProjected;
+			branchEntries = opts.branch ? stamp(opts.branch) : undefined;
+			leafId = opts.leafId ?? null;
 			return handlers.session_start({ reason }, ctx);
+		},
+		// What the extension wrote with `pi.appendEntry`, in order.
+		appended: () => appended,
+		virtualModels: () => virtualModels,
+		classifierCalls: () => classifierCalls,
+		// Model the classifier: the catalog entry `findOfType` answers, and the result
+		// `classify` returns (a value, or a function of the request).
+		setClassifier: (m, result) => {
+			classifierModel = m;
+			if (result !== undefined) classifyResult = result;
+		},
+		setCatalog: (models) => {
+			catalog = models;
+		},
+		// Model a branch that is not the whole transcript: pass the entries
+		// `getBranch()` should return, and optionally the leaf id.
+		setBranch: (entries, leaf) => {
+			branchEntries = entries;
+			leafId = leaf ?? null;
 		},
 		// Make getEntries throw, the unreadable-transcript case.
 		makeTranscriptUnreadable: () => {
@@ -199,7 +275,21 @@ function harness(agentDir, initialModel) {
 			setModelFails = value;
 		},
 		call: async (toolName, input) => {
-			const event = { toolName, toolCallId: "t", input };
+			// pi records the assistant message that issued the call *before* `tool_call`
+			// fires -- it is what `dispatchedProvider` reads, and a harness that skipped it
+			// would model a state pi cannot reach.
+			const toolCallId = `t${transcript.length + 1}`;
+			const assistant = {
+				message: {
+					role: "assistant",
+					provider: model.provider,
+					model: model.id,
+					content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: input }],
+				},
+			};
+			transcript.push(assistant);
+			if (branchEntries && branchEntries !== transcript) branchEntries.push(assistant);
+			const event = { toolName, toolCallId, input };
 			if (!isToolCallEventType(toolName, event)) throw new Error(`harness: ${toolName} is not a tool_call event`);
 			const result = await handlers.tool_call(event, ctx);
 			return result?.block === true ? result : undefined;
@@ -737,11 +827,18 @@ console.log("\nreplay walks the raw transcript, so compaction cannot blind it");
 }
 {
 	// Fail closed: an unreadable transcript is exactly the state in which a
-	// secret could be hiding, so "cannot derive" taints rather than clears.
+	// secret could be hiding, so "cannot derive" taints rather than clears. The footer
+	// says "model unknown" rather than "REMOTE model": the gate treats unknown as
+	// remote (design doc decision 5), but the footer must not assert a provider it
+	// could not read.
 	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
 	h.makeTranscriptUnreadable();
 	await h.start("resume");
-	check("an unreadable transcript fails closed", statusTainted(h, true));
+	check(
+		"an unreadable transcript fails closed",
+		statusTainted(h) && /model unknown/.test(h.status() ?? ""),
+		`status=${h.status()}`,
+	);
 }
 {
 	// The over-taint direction, on the replay path: a session whose only flagged
@@ -791,7 +888,7 @@ console.log("\ntaint attribution (issue #204 F3)");
 	await h.start("resume");
 	check(
 		"an unreadable transcript taints with a named reason",
-		statusTainted(h) && /transcript could not be read/.test(h.status() ?? ""),
+		statusTainted(h) && /transcript could not be read/.test(h.status() ?? "") && /model unknown/.test(h.status() ?? ""),
 		`status=${h.status()}`,
 	);
 }
@@ -821,15 +918,83 @@ console.log("\noperator clear of the taint (issue #204 F3, design doc §12.2)");
 	check("and a remote switch is allowed after it", h.model().provider === "remote-hosted");
 }
 {
-	// The clear is deliberately NOT a launder: it does not persist, so resume,
-	// reload and fork re-derive the taint from the transcript.
+	// The clear writes a ledger entry, so it is NOT a launder in the direction that
+	// matters: the live readers keep the clear, while compaction -- which uses the
+	// conservative arm and ignores clears -- stays transcript-gated, and a resume warns
+	// again. The fixture is the persisted session: the transcript it held plus everything
+	// the guard wrote to it. Replacing the transcript with the bare fixture would drop the
+	// clear and test a state pi cannot produce.
 	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
 	await h.start("startup");
 	await h.call("read", { path: "~/.ssh/id_ed25519" });
 	h.setConfirm(true);
 	await h.runCommand("secret-guard-clear");
+	check(
+		"the clear is recorded in the ledger, not just in memory",
+		h.appended().some((e) => e.customType === "secret-routing.clear"),
+		JSON.stringify(h.appended().map((e) => e.customType)),
+	);
+	await h.start("resume", [...transcriptWithSecret, ...h.appended()]);
+	check("a cleared session stays cleared across a resume", !statusTainted(h));
+	check(
+		"a local dispatch on resume does not warn: nothing is about to be sent out",
+		!h.notes.some((n) => /read secrets earlier/.test(n.message)),
+		JSON.stringify(h.notes.map((n) => n.message)),
+	);
+	// Now the case the warning exists for: the transcript holds the material and the
+	// model that last answered is remote, so the next request would send it out.
+	const remoteAnswer = { message: { role: "assistant", provider: "remote-hosted", model: "model-b", content: [] } };
+	await h.start("resume", [...transcriptWithSecret, ...h.appended(), remoteAnswer]);
+	check(
+		"a remote dispatch on resume warns, because the next request would carry it",
+		h.notes.some((n) => /read secrets earlier/.test(n.message)),
+		JSON.stringify(h.notes.map((n) => n.message)),
+	);
+	check("and the readers are still cleared by the entry", !statusTainted(h));
+	check(
+		"and the heal does not undo the clear",
+		h.appended().filter((e) => e.customType === "secret-routing.taint").length === 1,
+		JSON.stringify(h.appended().map((e) => e.customType)),
+	);
+}
+{
+	// Upgrade path: a transcript recorded before the ledger existed has no routing entry,
+	// so `sessionTaint` would call it clean and stop gating. The heal appends one entry,
+	// once -- a second resume sees it and appends nothing.
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
 	await h.start("resume", transcriptWithSecret);
-	check("a cleared taint re-derives on resume", statusTainted(h));
+	const first = h.appended().filter((e) => e.customType === "secret-routing.taint").length;
+	check("a pre-change transcript is healed on resume", first === 1, JSON.stringify(h.appended()));
+	check("and it gates the live readers", statusTainted(h));
+	await h.start("resume", [...transcriptWithSecret, ...h.appended()]);
+	check(
+		"a second resume heals nothing further",
+		h.appended().filter((e) => e.customType === "secret-routing.taint").length === 1,
+		JSON.stringify(h.appended().map((e) => e.customType)),
+	);
+}
+{
+	// The fold does not replay request shapes, so a *blocked* remote read taints nothing:
+	// the assistant's toolCall is in the transcript and no result follows it.
+	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
+	await h.start("startup");
+	const blocked = await h.call("read", { path: "~/.ssh/id_ed25519" });
+	check("a remote secret read is blocked", blocked !== undefined);
+	check("and it does not taint the session", !statusTainted(h) && h.appended().length === 0, JSON.stringify(h.appended()));
+}
+{
+	// The revert target has to survive a resume now that it lives in the entry: today's
+	// module variable was reset to undefined on every session_start.
+	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await h.start("startup");
+	await h.call("read", { path: "~/.ssh/id_ed25519" });
+	await h.start("resume", [...transcriptWithSecret, ...h.appended()]);
+	await h.select(REMOTE);
+	check(
+		"the revert target is recovered from the entry after a resume",
+		h.model().provider === "local-selfhosted",
+		h.model().provider,
+	);
 }
 {
 	const h = harness(agentDirWith(["local-selfhosted"]), LOCAL);
@@ -969,7 +1134,12 @@ console.log("\ncompaction summarizer is taint-aware");
 			const ctx = {
 				cwd: "/home/operator/project",
 				model,
-				sessionManager: { getEntries: () => entries, buildContextEntries: () => projected ?? entries },
+				sessionManager: {
+					getEntries: () => entries,
+					getBranch: () => entries,
+					getLeafId: () => null,
+					buildContextEntries: () => projected ?? entries,
+				},
 				modelRegistry: {
 					find: (p, id) => {
 						const ref = `${p}/${id}`;
