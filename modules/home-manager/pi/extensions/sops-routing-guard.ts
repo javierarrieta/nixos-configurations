@@ -816,13 +816,21 @@ function updateStatus(ctx: ExtensionContext): void {
 		ctx.ui.setStatus(STATUS_KEY, pinned ? "routing pinned local" : undefined);
 		return;
 	}
-	const dispatched = dispatchedProvider(ctx);
+	// The footer answers "where does the NEXT request go", so it reads the SELECTED model.
+	// `dispatchedProvider` answers the other question -- what actually ran -- and the live
+	// `tool_call` gate and the detector use it for exactly that reason (design decision 5);
+	// the taint entry's `from` is the same fact, kept as a revert target. Restoring a session
+	// does not fire `model_select` (pi docs, Model Events) and the restored model is the last
+	// `model_change` or assistant message, whichever is later, so after `/model remote` then
+	// a resume the selected provider is remote while the last assistant message is still
+	// local: keying the footer on the transcript would drop the marker exactly then.
+	const selected = ctx.model?.provider;
 	const parts = [`secrets in context${shortTaintReason(state.trigger)}`];
 	// Three states, not two. "Unknown" is a different claim from "remote": the gate treats
 	// both as unsafe (decision 5), but the footer must not assert a provider it could not
-	// read -- and an unreadable transcript is exactly that case.
-	if (!dispatched) parts.push("model unknown");
-	else if (!isLocalProvider(dispatched.provider)) parts.push("REMOTE model");
+	// read.
+	if (!selected) parts.push("model unknown");
+	else if (!isLocalProvider(selected)) parts.push("REMOTE model");
 	if (pinned) parts.push("pinned local");
 	ctx.ui.setStatus(STATUS_KEY, parts.join(" + "));
 }
@@ -855,12 +863,32 @@ export default function (pi: ExtensionAPI) {
 				// silent regression this change exists to prevent. A branch that carries a
 				// taint OR a clear is left alone: healing after a clear would undo the
 				// operator's decision on every resume.
-				if (!hasRoutingEntry(ctx)) pi.appendEntry(TAINT_ENTRY, { reason: derived });
-				const dispatched = dispatchedProvider(ctx);
-				if (!isLocalProvider(dispatched?.provider)) {
+				if (!hasRoutingEntry(ctx)) {
+					try {
+						pi.appendEntry(TAINT_ENTRY, { reason: derived });
+					} catch {
+						// A persist failure must not also silence the warning and the footer below.
+						// With no entry `sessionTaint` calls this session clean on the live path,
+						// which is the silent un-gating the heal exists to prevent, so say so loudly.
+						ctx.ui.notify(
+							`secret-guard: this session (${reason}) read secrets earlier and the taint could not be recorded ` +
+								`(${derived}). Treat this session as holding secret material: do not send another message on a ` +
+								"remote model, and start /new before using one.",
+							"error",
+						);
+					}
+				}
+				// The warning answers "where does the next request go", so it reads the SELECTED
+				// model. The last assistant message (`dispatched`) is the wrong question here:
+				// restoring does not fire `model_select`, and a `model_change` after the last
+				// assistant message wins the restore, so after `/model remote` then a resume the
+				// selected provider is remote while the last assistant message is still local.
+				// Keying on the transcript would skip this warning in exactly that case.
+				const selected = ctx.model?.provider;
+				if (!isLocalProvider(selected)) {
 					ctx.ui.notify(
-						`secret-guard: this ${reason}ed session read secrets earlier and its context still holds them ` +
-							`(${derived}), but ${dispatched?.provider ?? "the most recent model"} is remote. Do not send another ` +
+						`secret-guard: this session (${reason}) read secrets earlier and its context still holds them ` +
+							`(${derived}), but ${selected ?? "the current provider"} is remote. Do not send another ` +
 							`message on this model; switch to a local model, start /new, or have the operator confirm the ` +
 							`trigger was a false positive with /secret-guard-clear.`,
 						"error",

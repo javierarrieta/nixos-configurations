@@ -378,8 +378,12 @@ let
           };
         }
     # Deliberately AFTER the block above: a host's `pi.extraProviders.typesafe` wins,
-    # which is an unsupported half-configuration -- the detector also requires a key,
-    # so presence alone is not opt-in.
+    # which is an unsupported half-configuration. The detector's enable signal is the
+    # PRESENCE of `providers.typesafe` in models.json -- it cannot see the key at load --
+    # so a keyless entry here registers the detector and every hit then takes the
+    # fail-open "unavailable" path (one notice per session) instead of disabling it.
+    # The merge below is also shallow: a host overriding only `baseUrl` through
+    # `pi.extraProviders.typesafe` drops the `apiKey` emitted above.
     // piExtraProviders;
   };
 

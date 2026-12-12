@@ -58,8 +58,10 @@ workspace; every bullet below was observed, not assumed.
   really does print a token on success, and the guard reads the command text -- it
   cannot see that `$(...)` captures it. Under a *local* provider the call runs and
   taints, attributed to "credential fetch"; the operator confirms the trigger was
-  harmless and clears it with `/secret-guard-clear` (the clear is live-session only --
-  a resume re-derives the taint). Under a *remote* provider the call is blocked
+  harmless and clears it with `/secret-guard-clear` (the clear is written as a
+  `secret-routing.clear` entry on the session branch, so the live session keeps it --
+  compaction deliberately ignores clears and a resume on a remote model warns again,
+  because the transcript still holds the material). Under a *remote* provider the call is blocked
   outright; run the probe under the local model first.
 
 - **Local git needs nothing.** `status`, `diff`, `log`, `show`, `branch`, `checkout`,

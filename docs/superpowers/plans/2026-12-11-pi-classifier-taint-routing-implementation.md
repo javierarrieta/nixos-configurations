@@ -314,8 +314,10 @@ original text on the message, then ask for the request. Plus: a request with not
 is returned unchanged, re-imposing on an already-withheld message is a no-op, and the ids
 survive `resume`/`fork`.
 
-**Done when:** no load order of a restoring handler puts the withheld bytes in an outgoing
-request.
+**Done when:** no load order of a restoring `tool_result` handler puts the withheld bytes
+in an outgoing request. The defence covers `tool_result` handler order only: a
+`context_with_system` handler registered after this one, or a `before_provider_request`
+one, can still replace the payload, and neither is this step's contract.
 
 ### S6. Phase-1 gate
 
