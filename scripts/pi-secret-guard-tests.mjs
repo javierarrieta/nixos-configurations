@@ -27,7 +27,12 @@ const SECRET_ROUTING = process.env.SECRET_ROUTING_PATH;
 if (!SECRET_ROUTING) throw new Error("SECRET_ROUTING_PATH must point at secret-routing.ts");
 
 const { isToolCallEventType, discoverAndLoadExtensions } = await import(PI_MODULE);
-const guard = (await import(GUARD)).default;
+// The guard's namespace, not only its factory: the detector writes taints the guard's own
+// fold must see, so a test that asked the detector what it wrote would be asking the
+// wrong module. `sessionTaint` is that shared fold.
+const guardModule = await import(GUARD);
+const guard = guardModule.default;
+const { sessionTaint } = guardModule;
 // Importing the module does not call its factory, so the detector reads
 // models.json when a test invokes it -- which is how one file can be tested both
 // opted-in and not.
@@ -103,10 +108,14 @@ function agentDirWith(providers) {
 }
 
 /**
- * A harness around one loaded copy of the extension: drives the handlers the way
+ * A harness around one loaded copy of the extensions: drives the handlers the way
  * pi does and records what the extension asked for.
+ *
+ * `options.detector` loads secret-routing.ts onto the same `pi` stub. Left off, the
+ * guard-only tests run against exactly the extension set they had before the detector
+ * existed -- which is why the default is off rather than on.
  */
-function harness(agentDir, initialModel) {
+function harness(agentDir, initialModel, options = {}) {
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	const handlers = {};
 	let model = initialModel;
@@ -135,6 +144,7 @@ function harness(agentDir, initialModel) {
 	// test supplies them: a detector test that forgets to must fail loudly, not reach
 	// the network.
 	let catalog = [];
+	let toolNames = 1;
 	let classifierModel;
 	let classifyResult = () => ({ api: "typesafe-system-one", answers: {}, stopReason: "stop" });
 	const classifierCalls = [];
@@ -155,6 +165,9 @@ function harness(agentDir, initialModel) {
 		get model() {
 			return model;
 		},
+		// pi hands the handler an abort signal for nested work; the detector passes it to
+		// `classify()` so Esc cancels an in-flight adjudication.
+		signal: new AbortController().signal,
 		hasUI: true,
 		sessionManager: {
 			buildContextEntries: () => projected ?? transcript,
@@ -224,6 +237,7 @@ function harness(agentDir, initialModel) {
 		},
 	};
 	guard(pi);
+	if (options.detector) detector(pi);
 	const api = {
 		ctx,
 		notes,
@@ -271,6 +285,24 @@ function harness(agentDir, initialModel) {
 		setBranch: (entries, leaf) => {
 			branchEntries = entries;
 			leafId = leaf ?? null;
+		},
+		// The handler names the loaded extensions registered, so a test can assert that a
+		// host which did not opt in registered nothing at all.
+		registered: () => Object.keys(handlers),
+		// The per-turn boundary. pi fires `input` for a message the operator typed, before
+		// the turn's tool calls; the detector's per-turn budget counter resets here.
+		input: async () => handlers.input?.({ type: "input", text: "next question" }, ctx),
+		// Fire `tool_result` the way pi does: after execution, with the result the tool
+		// produced. The guard does not handle this event, so the only handler here is the
+		// detector's -- and a harness call without the detector loaded is a test bug, not a
+		// clean result.
+		result: async (toolName, content, extra = {}) => {
+			const handler = handlers.tool_result;
+			if (!handler) throw new Error("harness: tool_result is not registered (load the detector)");
+			return handler(
+				{ type: "tool_result", toolName, toolCallId: `t${toolNames++}`, input: {}, content, isError: false, ...extra },
+				ctx,
+			);
 		},
 		// Make getEntries throw, the unreadable-transcript case.
 		makeTranscriptUnreadable: () => {
@@ -1425,78 +1457,401 @@ console.log("\nextension loads in pi's own loader");
 	);
 }
 
+// --- the detector's fixtures ---------------------------------------------------------
+// The classifier's answer, in the shape `classify()` returns and probe P1 measured
+// (2026-12-11): a bool answer is `{ type: "bool", probability }`.
+const CLASSIFIER = { provider: "typesafe", id: "jev-latest", api: "typesafe-system-one", type: "classifier" };
+const classifiedSecret = (probability = 0.97) => ({
+	api: "typesafe-system-one",
+	answers: { secret: { type: "bool", probability } },
+	stopReason: "stop",
+});
+const classifiedClean = (probability = 0.02) => ({
+	api: "typesafe-system-one",
+	answers: { secret: { type: "bool", probability } },
+	stopReason: "stop",
+});
+
+/**
+ * The runner's documented `tool_result` patch semantics (extensions.md): assign each
+ * field the handler returned, skip `undefined` so an omitted field keeps its value,
+ * and drop `structuredContent` when `content` was replaced because it may no longer
+ * match. Assertion 3 is about what the NEXT REQUEST carries, so it is asserted on the
+ * merge, not on the patch.
+ */
+function mergeToolResult(result, patch) {
+	const merged = { ...result };
+	for (const [key, value] of Object.entries(patch ?? {})) {
+		if (value !== undefined) merged[key] = value;
+	}
+	if (patch && patch.content !== undefined) delete merged.structuredContent;
+	return merged;
+}
+
+/** The ledger and log entries the detector wrote, by customType. */
+const entriesOf = (h, customType) => h.appended().filter((e) => e.customType === customType);
+const lastScan = (h) => entriesOf(h, "secret-routing.scan").at(-1);
+const lastAdjudication = (h) => entriesOf(h, "secret-routing.adjudicate").at(-1);
+
+/** A detector-loaded harness: the guard, the detector, and a models.json with the key. */
+const detectorHarness = (model = LOCAL, providers = ["local-selfhosted", "typesafe"]) =>
+	harness(agentDirWith(providers), model, { detector: true });
+
+// One hit, one window, and a marker whose absence from the outgoing request is the
+// whole point of assertion 3.
+const SECRET_TEXT = ['api_key = "sk-live-9f8e7d6c5b4a"', "marker: SUPERSECRETMARKER"].join("\n");
+const textBlock = (text) => [{ type: "text", text }];
+
 console.log("\ndetector: load-time gate and the scan log");
 {
 	// The enable signal is `providers.typesafe` in models.json -- the same file the
 	// guard reads -- so a host without a key loads this file and registers nothing.
-	const detectorHarness = (providers) => {
-		const dir = agentDirWith(providers);
-		process.env.PI_CODING_AGENT_DIR = dir;
-		const handlers = {};
-		const entries = [];
-		const notes = [];
-		const pi = {
-			on: (name, fn) => {
-				handlers[name] = fn;
-			},
-			appendEntry: (customType, data) => entries.push({ customType, data }),
-			registerEntryRenderer: () => {},
-		};
-		detector(pi);
-		const ctx = { ui: { notify: (message, level) => notes.push({ level, message }) } };
-		return { handlers, entries, notes, ctx, registered: Object.keys(handlers) };
-	};
-
-	const off = detectorHarness(["local-selfhosted"]);
-	check("no providers.typesafe => the detector registers nothing", off.registered.length === 0, JSON.stringify(off.registered));
-
-	const on = detectorHarness(["local-selfhosted", "typesafe"]);
+	const off = harness(agentDirWith(["local-selfhosted"]), LOCAL, { detector: true });
+	// `tool_result` and `input` are the detector's alone; the guard registers neither, so
+	// their absence is what proves the unopted host got no detector. Asserting on the
+	// whole handler list would pass on the guard's own registrations alone.
 	check(
-		"providers.typesafe => it registers the scan and the announce",
-		on.registered.includes("tool_result") && on.registered.includes("session_start"),
-		JSON.stringify(on.registered),
+		"no providers.typesafe => the detector registers no tool_result",
+		!off.registered().includes("tool_result") && !off.registered().includes("input"),
+		JSON.stringify(off.registered()),
 	);
-	await on.handlers.session_start({ reason: "startup" }, on.ctx);
+
+	const on = detectorHarness();
+	check(
+		"providers.typesafe => it registers the scan and the turn boundary",
+		on.registered().includes("tool_result") && on.registered().includes("input"),
+		JSON.stringify(on.registered()),
+	);
+	await on.start("startup");
 	check(
 		"and announces itself once, so a detector that failed to load looks different",
 		on.notes.filter((n) => /detector loaded/.test(n.message)).length === 1,
 		JSON.stringify(on.notes),
 	);
 
-	const scan = (toolName, content) =>
-		on.handlers.tool_result(
-			{ type: "tool_result", toolName, toolCallId: "t1", input: {}, content, isError: false },
-			on.ctx,
-		);
+	check(
+		"a clean result is still scanned and logged",
+		(await on.result("bash", textBlock("ok"))) === undefined && entriesOf(on, "secret-routing.scan").length === 1,
+		JSON.stringify(on.appended()),
+	);
+	check(
+		"with no hit and no veto",
+		lastScan(on).data.hit === null && lastScan(on).data.veto === null,
+		JSON.stringify(lastScan(on).data),
+	);
 
-	check("a clean result is still scanned and logged", (await scan("bash", [{ type: "text", text: "ok" }])) === undefined && on.entries.length === 1, JSON.stringify(on.entries));
-	check("with no hit and no veto", on.entries[0].data.hit === null && on.entries[0].data.veto === null, JSON.stringify(on.entries[0].data));
+	await on.result("read", textBlock('api_key = "sk-live-123"'));
+	check("an api-key assignment is a hit", lastScan(on).data.hit === "api-key", JSON.stringify(lastScan(on).data));
 
-	await scan("read", [{ type: "text", text: 'api_key = "sk-live-123"' }]);
-	check("an api-key assignment is a hit", on.entries.at(-1).data.hit === "api-key", JSON.stringify(on.entries.at(-1).data));
-
-	await scan("read", [{ type: "text", text: "secrets.yaml: ENC[AES256_GCM,data:abc,iv:def]" }]);
+	await on.result("read", textBlock("secrets.yaml: ENC[AES256_GCM,data:abc,iv:def]"));
 	check(
 		"sops ciphertext is vetoed rather than hit",
-		on.entries.at(-1).data.hit === null && on.entries.at(-1).data.veto === "sops-ciphertext",
-		JSON.stringify(on.entries.at(-1).data),
+		lastScan(on).data.hit === null && lastScan(on).data.veto === "sops-ciphertext",
+		JSON.stringify(lastScan(on).data),
 	);
 
-	await scan("read", [{ type: "image", data: "AAAA", mimeType: "image/png" }]);
+	await on.result("read", [{ type: "image", data: "AAAA", mimeType: "image/png" }]);
 	check(
 		"an image block is not scanned at all",
-		on.entries.at(-1).data.bytes === 0 && on.entries.at(-1).data.hit === null,
-		JSON.stringify(on.entries.at(-1).data),
+		lastScan(on).data.bytes === 0 && lastScan(on).data.hit === null,
+		JSON.stringify(lastScan(on).data),
 	);
 
-	const before = on.entries.length;
-	await scan("ls", [{ type: "text", text: "api_key = x" }]);
-	check("a tool outside the gated set is not scanned", on.entries.length === before, `${before} -> ${on.entries.length}`);
-
+	const before = entriesOf(on, "secret-routing.scan").length;
+	await on.result("ls", textBlock("api_key = x"));
 	check(
-		"and the detector never replaces content",
-		(await scan("bash", [{ type: "text", text: "token=abc" }])) === undefined,
+		"a tool outside the gated set is not scanned",
+		entriesOf(on, "secret-routing.scan").length === before,
+		`${before} -> ${entriesOf(on, "secret-routing.scan").length}`,
 	);
+}
+
+console.log("\ndetector: a classifier that cannot answer (assertion 1)");
+{
+	// 2026-12-02 behaviour: the content passes, nothing is tainted, and the operator is
+	// told once -- a ten-result sweep must not produce ten notices.
+	const h = detectorHarness(REMOTE);
+	await h.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	h.setClassifier(CLASSIFIER, { api: "typesafe-system-one", answers: {}, stopReason: "error", errorMessage: "stub: 503" });
+
+	const patches = [];
+	for (const text of ['api_key = "a1"', 'api_key = "a2"', 'api_key = "a3"']) patches.push(await h.result("read", textBlock(text)));
+	check("a dead classifier passes every result", patches.every((p) => p === undefined), JSON.stringify(patches));
+	check("and taints nothing", entriesOf(h, "secret-routing.taint").length === 0 && !sessionTaint(h.ctx).tainted);
+	check(
+		"the operator is told once, not once per result",
+		h.notes.filter((n) => /did not answer/.test(n.message)).length === 1,
+		JSON.stringify(h.notes),
+	);
+	check(
+		"and the log records why, per call",
+		entriesOf(h, "secret-routing.adjudicate").length === 3 &&
+			entriesOf(h, "secret-routing.adjudicate").every((e) => e.data.verdict === "unavailable" && e.data.why === "error"),
+		JSON.stringify(entriesOf(h, "secret-routing.adjudicate")),
+	);
+
+	// The other half of the same guard: a non-"stop" reason with a *missing* answer.
+	// `classify(undefined)` throws, and so does dereferencing a missing answer, so both
+	// are guarded before anything reads `.probability`.
+	const missing = detectorHarness(REMOTE);
+	await missing.start("startup");
+	missing.setClassifier(CLASSIFIER, { api: "typesafe-system-one", answers: {}, stopReason: "stop" });
+	check("a stop with no answer is unavailable, not a crash", (await missing.result("read", textBlock(SECRET_TEXT))) === undefined);
+	check("and never taints", entriesOf(missing, "secret-routing.taint").length === 0);
+}
+
+console.log("\ndetector: a secret verdict on a local dispatch (assertion 2)");
+{
+	const h = detectorHarness(LOCAL);
+	await h.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+
+	const patch = await h.result("read", textBlock(SECRET_TEXT));
+
+	check("the content is left intact", patch === undefined, JSON.stringify(patch));
+	check("the session is tainted", sessionTaint(h.ctx).tainted, JSON.stringify(sessionTaint(h.ctx)));
+	check(
+		"and the ledger carries the reason and the dispatched model",
+		entriesOf(h, "secret-routing.taint").length === 1 &&
+			/api-key/.test(entriesOf(h, "secret-routing.taint")[0].data.reason) &&
+			entriesOf(h, "secret-routing.taint")[0].data.from?.provider === "local-selfhosted" &&
+			entriesOf(h, "secret-routing.taint")[0].data.from?.id === "model-a",
+		JSON.stringify(entriesOf(h, "secret-routing.taint")),
+	);
+	check(
+		"one adjudication, logged with its probability and window count",
+		h.classifierCalls().length === 1 &&
+			lastAdjudication(h).data.verdict === "secret" &&
+			Math.abs(lastAdjudication(h).data.probability - 0.97) < 1e-9 &&
+			lastAdjudication(h).data.windows === 1,
+		JSON.stringify({ calls: h.classifierCalls().length, entry: lastAdjudication(h) }),
+	);
+	check(
+		"naming the dispatch, not the operator's wish",
+		h.notes.some((n) => /is local, so the secret in a read result was allowed/.test(n.message)),
+		JSON.stringify(h.notes),
+	);
+
+	// Assertion 11, the half that exists without the router: a detector taint reaches the
+	// guard's live reader, so a LOCAL target is still allowed and the footer says why.
+	// The `route/auto` half is S8's -- phase 1 registers no router, so there is no
+	// virtual model to select and nothing here could assert its dispatch.
+	await h.select({ provider: "local-selfhosted", id: "model-a2" }, LOCAL);
+	check("a tainted session may still move to a local model", h.setModelCalls.length === 0 && h.model().id === "model-a2");
+	check("and the footer says the context holds secrets", statusTainted(h), h.status());
+}
+
+console.log("\ndetector: the withhold (assertion 3)");
+{
+	const h = detectorHarness(REMOTE);
+	await h.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+
+	const event = {
+		type: "tool_result",
+		toolName: "read",
+		toolCallId: "t9",
+		input: { path: "secrets.txt" },
+		content: textBlock(SECRET_TEXT),
+		details: { truncation: { truncated: false } },
+		structuredContent: { rows: [SECRET_TEXT] },
+		isError: false,
+		usage: { inputTokens: 12, outputTokens: 3 },
+	};
+	const patch = await h.result("read", event.content, {
+		details: event.details,
+		structuredContent: event.structuredContent,
+		usage: event.usage,
+	});
+
+	check("the result is replaced", Array.isArray(patch?.content) && patch.content.length === 1, JSON.stringify(patch));
+	check(
+		"the patch carries content and nothing else",
+		JSON.stringify(Object.keys(patch ?? {})) === '["content"]',
+		JSON.stringify(Object.keys(patch ?? {})),
+	);
+
+	const merged = mergeToolResult(event, patch);
+	check(
+		"the placeholder is there and forbids a retry",
+		/\[secret-routing\] result withheld/.test(merged.content[0].text) && /Do not retry it on this model/.test(merged.content[0].text),
+		JSON.stringify(merged.content),
+	);
+	check(
+		"and the original bytes are absent from what the next request carries",
+		!JSON.stringify(merged).includes("SUPERSECRETMARKER") && !JSON.stringify(merged).includes("sk-live-9f8e7d6c5b4a"),
+	);
+	check(
+		"isError and usage survive the omission (the runner merges field by field)",
+		merged.isError === false && merged.usage?.inputTokens === 12,
+		JSON.stringify({ isError: merged.isError, usage: merged.usage }),
+	);
+	check("structuredContent is dropped because content was replaced", !("structuredContent" in merged));
+	check(
+		"details is not carrying the withheld bytes",
+		merged.details === undefined || !JSON.stringify(merged.details).includes("SUPERSECRETMARKER"),
+		JSON.stringify(merged.details),
+	);
+	check("the session is tainted", sessionTaint(h.ctx).tainted && entriesOf(h, "secret-routing.taint").length === 1);
+	check(
+		"one call, with a deadline, no retries, and the context's abort signal",
+		h.classifierCalls().length === 1 &&
+			h.classifierCalls()[0].options?.timeoutMs === 1500 &&
+			h.classifierCalls()[0].options?.maxRetries === 0 &&
+			h.classifierCalls()[0].options?.signal === h.ctx.signal,
+		JSON.stringify(h.classifierCalls()[0]?.options),
+	);
+	check(
+		"and the question is one positively-phrased bool",
+		h.classifierCalls()[0].context?.questions?.secret?.type === "bool" &&
+			h.classifierCalls()[0].context.questions.secret.criteria?.true?.length > 0 &&
+			h.classifierCalls()[0].context.questions.secret.criteria?.false?.length > 0,
+		JSON.stringify(h.classifierCalls()[0].context),
+	);
+	check(
+		"the operator is told what was withheld and how to read it",
+		h.notes.some((n) => /withheld a read result from remote-hosted/.test(n.message) && /\/model/.test(n.message)),
+		JSON.stringify(h.notes),
+	);
+}
+
+console.log("\ndetector: a clean verdict passes and is not memoised as secret");
+{
+	const h = detectorHarness(REMOTE);
+	await h.start("startup");
+	h.setClassifier(CLASSIFIER, classifiedClean());
+	check("a clean verdict passes the content", (await h.result("read", textBlock(SECRET_TEXT))) === undefined);
+	check("and taints nothing", entriesOf(h, "secret-routing.taint").length === 0 && !sessionTaint(h.ctx).tainted);
+	check(
+		"the probability is logged so the threshold can be set from data",
+		Math.abs(lastAdjudication(h).data.probability - 0.02) < 1e-9,
+		JSON.stringify(lastAdjudication(h).data),
+	);
+}
+
+console.log("\ndetector: hit budget and window placement (assertions 12, 12a)");
+{
+	// Twelve distinct hits: over MAX_WINDOWS (8). The budget branch runs BEFORE any
+	// slice, so this taints instead of adjudicating the first eight and passing the rest.
+	const h = detectorHarness(REMOTE);
+	await h.start("startup");
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	const sweep = Array.from({ length: 12 }, (_, i) => `password = "p${i}"`).join("\n");
+
+	const patch = await h.result("bash", textBlock(sweep));
+	check("a sweep over the hit budget withholds on a remote dispatch", Array.isArray(patch?.content), JSON.stringify(patch));
+	check("with no adjudication at all", h.classifierCalls().length === 0, JSON.stringify(h.classifierCalls()));
+	check("and the session tainted", sessionTaint(h.ctx).tainted);
+	check(
+		"the log attributes it to the budget, with the hit count",
+		lastAdjudication(h).data.verdict === "budget exceeded" && lastAdjudication(h).data.hits === 12,
+		JSON.stringify(lastAdjudication(h).data),
+	);
+	check(
+		"and the taint reason names the window budget it hit, not the turn's",
+		/window budget/.test(entriesOf(h, "secret-routing.taint")[0]?.data.reason ?? ""),
+		JSON.stringify(entriesOf(h, "secret-routing.taint")),
+	);
+
+	// Assertion 12a: one hit deep inside a 200 KiB result is adjudicated normally, and
+	// what leaves the host is the window, not the head of the blob.
+	const deep = detectorHarness(REMOTE);
+	await deep.start("startup");
+	deep.setClassifier(CLASSIFIER, classifiedSecret());
+	const filler = "x".repeat(100 * 1024);
+	const big = `${filler}\n${SECRET_TEXT}\n${filler}`;
+
+	const deepPatch = await deep.result("read", textBlock(big));
+	check("a single deep hit is adjudicated", deep.classifierCalls().length === 1);
+	check("in exactly one window", lastAdjudication(deep).data.windows === 1, JSON.stringify(lastAdjudication(deep).data));
+	check(
+		"and the window is the hit's neighbourhood, not the head of the file",
+		// 600 x's is more filler than one +/-WINDOW_BYTES window can carry, and far less
+		// than the file -- so this discriminates "the window" from "the first 2 KiB".
+		deep.classifierCalls()[0].context.state.text.length < 2000 &&
+			deep.classifierCalls()[0].context.state.text.includes("sk-live-9f8e7d6c5b4a") &&
+			!/^x{600}/.test(deep.classifierCalls()[0].context.state.text),
+		`payload=${deep.classifierCalls()[0].context.state.text.length}B`,
+	);
+	check("a secret verdict on that window withholds", Array.isArray(deepPatch?.content));
+}
+
+console.log("\ndetector: the per-turn budget and the concurrency cap (assertion 21)");
+{
+	// A clean classifier makes the assertion sharp: twelve results are adjudicated and
+	// pass, and the eight past the cap taint without a call -- so the eight are withheld
+	// on a remote dispatch even though the classifier would have cleared them. That false
+	// taint is the accepted cost of decision 17's rule, applied to a turn.
+	const h = detectorHarness(REMOTE);
+	await h.start("startup");
+	h.setClassifier(CLASSIFIER, classifiedClean());
+	const results = [];
+	for (let i = 0; i < 20; i++) {
+		results.push(await h.result("read", textBlock(`api_key = "sk-${i}"`)));
+	}
+	check("exactly MAX_PER_TURN adjudications are admitted", h.classifierCalls().length === 12, `calls=${h.classifierCalls().length}`);
+	check("the turn completes and no result is dropped", results.length === 20 && results.every((r) => r === undefined || Array.isArray(r.content)), JSON.stringify(results.map((r) => typeof r)));
+	check(
+		"the eight past the cap are withheld, not passed",
+		results.slice(0, 12).every((r) => r === undefined) && results.slice(12).every((r) => Array.isArray(r?.content)),
+		JSON.stringify(results.map((r) => (r ? "withheld" : "passed"))),
+	);
+	check(
+		"and the log says which budget fired",
+		entriesOf(h, "secret-routing.adjudicate").filter((e) => e.data.verdict === "turn budget exceeded").length === 8,
+		JSON.stringify(entriesOf(h, "secret-routing.adjudicate").map((e) => e.data.verdict)),
+	);
+	check(
+		"and the taint reason names the turn's budget, not the window's",
+		/per-turn|turn's|adjudication budget/.test(entriesOf(h, "secret-routing.taint")[0]?.data.reason ?? "") &&
+			!/window budget/.test(entriesOf(h, "secret-routing.taint")[0]?.data.reason ?? ""),
+		JSON.stringify(entriesOf(h, "secret-routing.taint")),
+	);
+
+	// A new user message is a new turn: `input` resets the counter.
+	await h.input();
+	await h.result("read", textBlock('api_key = "sk-after-the-turn"'));
+	check("the next turn gets a fresh budget", h.classifierCalls().length === 13, `calls=${h.classifierCalls().length}`);
+
+	// MAX_CONCURRENT bounds the burst: pi runs a turn's tool calls in parallel, so six
+	// hit-bearing results must queue rather than all reach the endpoint at once.
+	const burst = detectorHarness(REMOTE);
+	await burst.start("startup");
+	let inFlight = 0;
+	let peak = 0;
+	burst.setClassifier(CLASSIFIER, async () => {
+		inFlight++;
+		peak = Math.max(peak, inFlight);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		inFlight--;
+		return classifiedClean();
+	});
+	await Promise.all(Array.from({ length: 6 }, (_, i) => burst.result("read", textBlock(`token = "t${i}"`))));
+	check("at most MAX_CONCURRENT adjudications run at once", peak === 4, `peak=${peak}`);
+}
+
+console.log("\ndetector: the verdict memo is bounded");
+{
+	const h = detectorHarness(REMOTE);
+	await h.start("startup");
+	h.setClassifier(CLASSIFIER, classifiedClean());
+
+	await h.result("read", textBlock(SECRET_TEXT));
+	await h.result("read", textBlock(SECRET_TEXT));
+	check("identical bytes are adjudicated once", h.classifierCalls().length === 1, `calls=${h.classifierCalls().length}`);
+	check("and the reuse is logged as such", lastAdjudication(h).data.cached === true, JSON.stringify(lastAdjudication(h).data));
+
+	// MEMO_LIMIT is 256 in the extension; 300 distinct payloads must evict the first one,
+	// so re-reading it is a new call. Raising that cap means changing this number too --
+	// the point of the check is that the map cannot grow without bound.
+	for (let i = 0; i < 300; i++) {
+		await h.input();
+		await h.result("read", textBlock(`api_key = "sk-memo-${i}"`));
+	}
+	const before = h.classifierCalls().length;
+	await h.input();
+	await h.result("read", textBlock(SECRET_TEXT));
+	check("an evicted verdict is adjudicated again", h.classifierCalls().length === before + 1, `${before} -> ${h.classifierCalls().length}`);
 }
 
 console.log("\nboth extensions load together (the cross-import resolves under pi's loader)");
