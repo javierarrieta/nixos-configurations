@@ -23,9 +23,15 @@ const GUARD = process.env.GUARD_PATH;
 if (!GUARD) throw new Error("GUARD_PATH must point at sops-routing-guard.ts");
 const COMPACTION = process.env.COMPACTION_PATH;
 if (!COMPACTION) throw new Error("COMPACTION_PATH must point at compaction-summarizer.ts");
+const SECRET_ROUTING = process.env.SECRET_ROUTING_PATH;
+if (!SECRET_ROUTING) throw new Error("SECRET_ROUTING_PATH must point at secret-routing.ts");
 
 const { isToolCallEventType, discoverAndLoadExtensions } = await import(PI_MODULE);
 const guard = (await import(GUARD)).default;
+// Importing the module does not call its factory, so the detector reads
+// models.json when a test invokes it -- which is how one file can be tested both
+// opted-in and not.
+const detector = (await import(SECRET_ROUTING)).default;
 
 /**
  * Load a copy of the summarizer whose `compact` is a stub.
@@ -1419,6 +1425,80 @@ console.log("\nextension loads in pi's own loader");
 	);
 }
 
+console.log("\ndetector: load-time gate and the scan log");
+{
+	// The enable signal is `providers.typesafe` in models.json -- the same file the
+	// guard reads -- so a host without a key loads this file and registers nothing.
+	const detectorHarness = (providers) => {
+		const dir = agentDirWith(providers);
+		process.env.PI_CODING_AGENT_DIR = dir;
+		const handlers = {};
+		const entries = [];
+		const notes = [];
+		const pi = {
+			on: (name, fn) => {
+				handlers[name] = fn;
+			},
+			appendEntry: (customType, data) => entries.push({ customType, data }),
+			registerEntryRenderer: () => {},
+		};
+		detector(pi);
+		const ctx = { ui: { notify: (message, level) => notes.push({ level, message }) } };
+		return { handlers, entries, notes, ctx, registered: Object.keys(handlers) };
+	};
+
+	const off = detectorHarness(["local-selfhosted"]);
+	check("no providers.typesafe => the detector registers nothing", off.registered.length === 0, JSON.stringify(off.registered));
+
+	const on = detectorHarness(["local-selfhosted", "typesafe"]);
+	check(
+		"providers.typesafe => it registers the scan and the announce",
+		on.registered.includes("tool_result") && on.registered.includes("session_start"),
+		JSON.stringify(on.registered),
+	);
+	await on.handlers.session_start({ reason: "startup" }, on.ctx);
+	check(
+		"and announces itself once, so a detector that failed to load looks different",
+		on.notes.filter((n) => /detector loaded/.test(n.message)).length === 1,
+		JSON.stringify(on.notes),
+	);
+
+	const scan = (toolName, content) =>
+		on.handlers.tool_result(
+			{ type: "tool_result", toolName, toolCallId: "t1", input: {}, content, isError: false },
+			on.ctx,
+		);
+
+	check("a clean result is still scanned and logged", (await scan("bash", [{ type: "text", text: "ok" }])) === undefined && on.entries.length === 1, JSON.stringify(on.entries));
+	check("with no hit and no veto", on.entries[0].data.hit === null && on.entries[0].data.veto === null, JSON.stringify(on.entries[0].data));
+
+	await scan("read", [{ type: "text", text: 'api_key = "sk-live-123"' }]);
+	check("an api-key assignment is a hit", on.entries.at(-1).data.hit === "api-key", JSON.stringify(on.entries.at(-1).data));
+
+	await scan("read", [{ type: "text", text: "secrets.yaml: ENC[AES256_GCM,data:abc,iv:def]" }]);
+	check(
+		"sops ciphertext is vetoed rather than hit",
+		on.entries.at(-1).data.hit === null && on.entries.at(-1).data.veto === "sops-ciphertext",
+		JSON.stringify(on.entries.at(-1).data),
+	);
+
+	await scan("read", [{ type: "image", data: "AAAA", mimeType: "image/png" }]);
+	check(
+		"an image block is not scanned at all",
+		on.entries.at(-1).data.bytes === 0 && on.entries.at(-1).data.hit === null,
+		JSON.stringify(on.entries.at(-1).data),
+	);
+
+	const before = on.entries.length;
+	await scan("ls", [{ type: "text", text: "api_key = x" }]);
+	check("a tool outside the gated set is not scanned", on.entries.length === before, `${before} -> ${on.entries.length}`);
+
+	check(
+		"and the detector never replaces content",
+		(await scan("bash", [{ type: "text", text: "token=abc" }])) === undefined,
+	);
+}
+
 console.log("\nboth extensions load together (the cross-import resolves under pi's loader)");
 {
 	// The layout has to be the one home-manager produces, not merely a directory
@@ -1434,11 +1514,13 @@ console.log("\nboth extensions load together (the cross-import resolves under pi
 	mkdirSync(extDir, { recursive: true });
 	copyFileSync(GUARD, join(storeDir, "sops-routing-guard.ts"));
 	copyFileSync(COMPACTION, join(storeDir, "compaction-summarizer.ts"));
+	copyFileSync(SECRET_ROUTING, join(storeDir, "secret-routing.ts"));
 	symlinkSync(join(storeDir, "sops-routing-guard.ts"), join(extDir, "sops-routing-guard.ts"));
 	symlinkSync(join(storeDir, "compaction-summarizer.ts"), join(extDir, "compaction-summarizer.ts"));
+	symlinkSync(join(storeDir, "secret-routing.ts"), join(extDir, "secret-routing.ts"));
 	const loaded = await discoverAndLoadExtensions([], process.cwd(), dir);
 	check(
-		"guard + summarizer load with zero errors from the store layout",
+		"guard + summarizer + detector load with zero errors from the store layout",
 		loaded.errors.length === 0,
 		JSON.stringify(loaded.errors.map((e) => e.error)),
 	);
