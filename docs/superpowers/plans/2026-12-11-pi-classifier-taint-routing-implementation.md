@@ -239,8 +239,9 @@ The per-turn budget lands here too: `MAX_CONCURRENT` (4) adjudications at once,
 `MAX_PER_TURN` (12) per turn, and the counter resets on `pi.on("input")` — one user message,
 one turn. Past the cap, taint without adjudication.
 
-**Verification:** assertions 1, 2, 3, 11, 12, 12a, 21. P6 sets `TIMEOUT_MS`; until it has, the
-constant is provisional and §9 bullet 13 says so.
+**Verification:** assertions 1, 2, 3, 11, 12, 12a, 21. P6 sets `TIMEOUT_MS` and is **half done**:
+0.40-0.42 s per adjudication from the llm01-side workspace (2026-12-11), laptop over the public
+route still unmeasured, so the 1500 ms constant keeps ~3.6x headroom on one host class only.
 
 **Done when:** a withheld result is absent from the next request (assertion 3), including when
 an extension loaded later re-emits the text — the `context_with_system` re-scan.

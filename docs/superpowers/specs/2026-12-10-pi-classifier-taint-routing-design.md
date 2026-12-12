@@ -57,8 +57,11 @@ measurement and the rejected alternative. `https://jev.titan.arrieta.eu` runs
 **jevos-v5** — a 17-layer OpenVINO INT8 classifier serving the TypeSafe System One
 API (`POST /v1/systemone`: a `state` plus typed `bool`/`choice`/`score` questions,
 returning probabilities, no generated text). It is self-hosted, costs nothing per
-call, and answers in 28-130 ms per single-question call on **titan's CPU** (measured
-2026-12-10; §10 P6 is where the per-host figures belong). It shares no accelerator with
+call, and answers in 28-130 ms of CPU per single-question call on **titan**
+(measured 2026-12-10) — which is **not** what a client waits. Measured round trip from the
+llm01-side workspace on 2026-12-11: **0.40-0.42 s**, two calls, both 200. The gap is the
+network, and it is the number that decides `TIMEOUT_MS` (§9 bullet 13); a laptop over the
+public route is still unmeasured (§10 P6). It shares no accelerator with
 any chat model, so adjudication can neither starve halogen nor be starved by it. pi
 supports the API natively: `typesafe` is a
 built-in provider whose `jev-latest` model uses `api: "typesafe-system-one"`,
@@ -503,7 +506,9 @@ around each hit, overlaps merged, 8 windows maximum), `maxRetries: 0`:
 // from the labelled sample (§12 item 2), the window and per-turn caps from phase 1's scan
 // log, and TIMEOUT_MS from probe P6 (§9 bullet 13). All six are provisional.
 const CONFIDENCE = 0.8;     // provisional; the probability of `true`
-const TIMEOUT_MS = 1500;    // one request, because maxRetries is 0 -- the two are a pair
+const TIMEOUT_MS = 1500;    // one request (maxRetries is 0 -- the two are a pair). Measured
+                            // round trip 0.40-0.42 s from the workspace, so ~3.6x headroom;
+                            // P6's laptop figure decides whether this stays
 const WINDOW_BYTES = 512;   // half-width: the window is +/- this around a hit
 const MAX_WINDOWS = 8;
 const MAX_PER_TURN = 12;
@@ -553,6 +558,11 @@ return result.answers.secret.probability >= CONFIDENCE
   : { outcome: "clean" };
 ```
 
+**The wire tag is `noul`, not `bool`.** `classify()` takes the public type `bool` and the transport
+maps it to the wire tag (`typesafe-system-one.js`: "public `bool` values mapped to wire-level
+`noul`"). A raw `curl` probe must send `"type": "noul"`; sending `bool` is rejected by the endpoint
+with a 422 that names the three accepted tags (`noul`, `choice`, `score`). Measured 2026-12-11.
+
 `CONFIDENCE` is the probability of `true`, and it ships at **0.8, marked provisional** —
 a security-relevant constant with no value is a behaviour nobody can audit, and "the log
 sets it" is unfalsifiable until the number exists to change. The window size and the hit
@@ -575,8 +585,9 @@ concurrency slot**: at most `MAX_CONCURRENT` (4) run at once, and at most `MAX_P
 (12) are admitted per turn. Past 12 the result taints without adjudication — decision
 17's rule, applied to the turn. The distinction that matters: results queue for a slot,
 and past the per-turn cap they taint rather than being dropped. A 20-result sweep becomes
-12 adjudications and 8 taints, and the worst case added to a turn is 12 x the 1.5 s
-deadline run 4 at a time, about 4.5 s. `MAX_CONCURRENT` is provisional like its
+12 adjudications and 8 taints. Measured cost is about 0.4 s each, so 12 run 4 at a time is
+**~1.2 s** added to that turn; the worst case, every call burning its deadline, is 12 x 1.5 s
+run 4 at a time, about 4.5 s. `MAX_CONCURRENT` is provisional like its
 neighbours: the scan log sets it, because the shipped constant is a guess about pi's
 tool-call parallelism, not a measured value.
 covers the cap.
@@ -1026,11 +1037,13 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
     unchanged from 2026-12-02, where it is governed by `SUMMARIZERS` and the OpenRouter
     guardrail measurement, not by `enabledModels`. Not folded into G6, which is about the
     router.
-13. **A classifier timeout is fail-open, and the deadline predates its measurement.**
-    `TIMEOUT_MS` is 1500 before P6 measures a laptop-to-public-endpoint round trip, and a
-    timeout passes the content with one notify. **Accepted** for phase 1: withholding on
-    timeout would cost one `/route-pin local` per slow request, which is the wrong default
-    before the latency is known. §12 item 2 owns moving the constant.
+13. **A classifier timeout is fail-open, and the deadline is only partly measured.**
+    `TIMEOUT_MS` is 1500. P6 measured **0.40-0.42 s** round trip from the llm01-side
+    workspace (2026-12-11, two calls, both 200), so the deadline has ~3.6x headroom there;
+    a laptop over the public route is unmeasured, and that is the case the constant is
+    really for. A timeout passes the content with one notify. **Accepted** for phase 1:
+    withholding on timeout would cost one `/route-pin local` per slow request, which is the
+    wrong default before the laptop latency is known. §12 item 2 owns moving the constant.
 14. **Two taint sources no longer gate during a session.** The hot path folds recorded
     entries only; the filesystem half of `grep` and abandoned `/tree` branches are seen only
     by the conservative arm, whose `session_start` answer drives a notify and the one-time
@@ -1087,11 +1100,20 @@ inspection: a model with `baseUrl: http://127.0.0.1:8799/v1` produced `POST /v1/
 settles the `authHeader` question the other way round from how it was left: the transport sends the
 bearer itself, so `authHeader` stays unset.
 
-The live endpoint answered `/health` 200 in 54 ms from this workspace — `{"status":"ready",
-"model":"jevos-v5"}`, engine openvino, device cpu — and `POST /v1/systemone` **without a key returns
-401**. So **P1 still needs the key** (the endpoint requires one and health calls the model
-`jevos-v5`, not `jev-latest`), and **P6's classify latency is still unmeasured**: 54 ms is a health
-read, not an adjudication.
+**P1 passes.** `POST /v1/systemone` with `model: "jev-latest"` returns **200** and
+`{"model":"jevos-v5","answers":{"secret":{"type":"noul","noul":0.9076,"...":...}},
+"usage":{"input_tokens":32,"output_tokens":0}}`. Two facts from that body: the request id
+`jev-latest` is accepted, and the endpoint **echoes the served model as `jevos-v5`** — so the name
+`/health` reports is the model behind the alias, not a different id. The same request with
+`model: "jevos-v5"` returned the same probability to all sixteen digits (0.9075977819470679), so the
+two ids name one model rather than two. Auth matters: without a key
+the same request returns **401**, and the wire tag is `noul` (§6.2).
+
+**P6 is half measured.** `/health` answered 200 in **54 ms**; a real adjudication from the
+llm01-side workspace took **0.40 s and 0.42 s** on two calls, both 200. The 28-130 ms figure in §1 is
+server CPU, not client wait — the difference is the network, and it is an order of magnitude. Still
+missing: the same call from a laptop over the public route, which is the case `TIMEOUT_MS = 1500`
+has ~3.6x headroom for today.
 
 **P4 is answered from the runner**, not by running it: `tool_result` fires before the final tool
 result message events (`extensions.md`), the runner merges patches field by field, and the message
