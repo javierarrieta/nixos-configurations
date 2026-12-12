@@ -1930,6 +1930,97 @@ console.log("\ndetector: a later handler cannot restore what was withheld (asser
 	check("a clean verdict leaves the transcript alone", untouched === undefined);
 }
 
+console.log("\ndetector: assertions 3 and 15 with the full package set loaded (S6's gate)");
+{
+	// Not the harness. This loads the three extensions through pi's own loader in the store
+	// layout, so the assertions run against the real module graph: the cross-import resolves,
+	// the opt-in is read from models.json by the real `agentDir()`, and no other extension's
+	// `tool_result` or `context_with_system` handler is in the way. What the harness cannot
+	// show is that the behaviour survives being loaded by pi rather than by a stub.
+	const storeDir = mkdtempSync(join(tmpdir(), "pi-ext-full-"));
+	const dir = agentDirWith(["local-selfhosted", "typesafe"]);
+	const extDir = join(dir, "extensions");
+	mkdirSync(extDir, { recursive: true });
+	for (const [source, name] of [
+		[GUARD, "sops-routing-guard.ts"],
+		[COMPACTION, "compaction-summarizer.ts"],
+		[SECRET_ROUTING, "secret-routing.ts"],
+	]) {
+		copyFileSync(source, join(storeDir, name));
+		symlinkSync(join(storeDir, name), join(extDir, name));
+	}
+	const savedPiDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		const loaded = await discoverAndLoadExtensions([], process.cwd(), dir);
+		check("the full package set loads with zero errors", loaded.errors.length === 0, JSON.stringify(loaded.errors.map((e) => e.error)));
+
+		// The loader's runtime is the application's to initialise; stand in for it so
+		// `pi.appendEntry` reaches a recorder instead of throwing "not initialized".
+		const appended = [];
+		loaded.runtime.appendEntry = (customType, data) => {
+			appended.push({ customType, data });
+			return "entry";
+		};
+
+		const detectorExt = loaded.extensions.find((e) => e.path.endsWith("secret-routing.ts"));
+		check(
+			"the detector registered both hooks under the real loader",
+			detectorExt?.handlers.get("tool_result")?.length === 1 && detectorExt?.handlers.get("context_with_system")?.length === 1,
+			JSON.stringify(loaded.extensions.map((e) => e.path)),
+		);
+
+		// A ctx with the members the detector reads. The classifier is a stub: the suite never
+		// puts a request on the wire, and that is structural, not a convention.
+		const calls = [];
+		const ctx = {
+			cwd: process.cwd(),
+			model: REMOTE,
+			signal: new AbortController().signal,
+			sessionManager: { getBranch: () => [], getEntries: () => [], getLeafId: () => null },
+			modelRegistry: {
+				getAll: () => [],
+				findOfType: () => CLASSIFIER,
+				classify: async () => {
+					calls.push(1);
+					return classifiedSecret();
+				},
+			},
+			ui: { notify: () => {}, setStatus: () => {} },
+		};
+		const [onToolResult] = detectorExt.handlers.get("tool_result");
+		const [onRequest] = detectorExt.handlers.get("context_with_system");
+
+		const patch = await onToolResult(
+			{ type: "tool_result", toolName: "read", toolCallId: "rt1", input: {}, content: textBlock(SECRET_TEXT), isError: false },
+			ctx,
+		);
+		check(
+			"assertion 3 under the loaded set: the result is withheld",
+			Array.isArray(patch?.content) && !JSON.stringify(patch).includes("SUPERSECRETMARKER"),
+			JSON.stringify(patch),
+		);
+		check(
+			"and it came from an adjudication, not from the failure path",
+			calls.length === 1 && appended.some((e) => e.customType === "secret-routing.taint"),
+			JSON.stringify(appended.map((e) => e.customType)),
+		);
+
+		// A second `tool_result` handler restores the original text and wins the merge.
+		const restored = { role: "toolResult", toolCallId: "rt1", toolName: "read", content: textBlock(SECRET_TEXT), isError: false, timestamp: 1 };
+		const outgoing = await onRequest({ type: "context_with_system", messages: [{ role: "user", content: "carry on" }, restored] }, ctx);
+		check(
+			"assertion 15 under the loaded set: the restored text is re-withheld",
+			outgoing !== undefined &&
+				!JSON.stringify(outgoing.messages).includes("SUPERSECRETMARKER") &&
+				JSON.stringify(outgoing.messages).includes("result withheld"),
+			JSON.stringify(outgoing),
+		);
+	} finally {
+		process.env.PI_CODING_AGENT_DIR = savedPiDir;
+	}
+}
+
 console.log("\nboth extensions load together (the cross-import resolves under pi's loader)");
 {
 	// The layout has to be the one home-manager produces, not merely a directory

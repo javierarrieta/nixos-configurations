@@ -322,8 +322,26 @@ request.
 **Not code.** Ship withholding only after P4 answers "does the original still reach the
 request". If it does, G4 is false and the plan stops here for a redesign.
 
-**Verification:** P4; assertions 3 and 15 with the full package set loaded (S5b builds the
-re-scan; this step is what proves it holds with every extension in the tree).
+**P4 is answered (2026-12-12), and the answer is no.** Read out of the pinned package rather
+than a live run, at four sites: `runner.js:916-971` (the merge — `content` replaced,
+`structuredContent` deleted when the patch replaces content without it, the other three fields
+assigned only when defined), `agent-session.js:436` and `:446-450` (the hook's content becomes
+the content and the hook's fields are returned), `agent-loop.js:600-624` (`??` fold, then
+`tool_execution_end` carries the finalized result, so a second extension cannot recover the
+original there), and `agent-session.js:843` (the persisted message is built from the finalized
+result). The narrower question this plan used to leave open — whether the **session store** ever
+holds the original — is answered by the same read: it does not.
+
+**Verification:** assertions 3 and 15 with the full package set loaded. Not the harness: the
+suite loads the three extensions through pi's own loader in the store layout, drives the
+registered `tool_result` hook, and checks the patch came from an adjudication rather than from
+the catch-all failure path, then plays a second handler restoring the original and asks for the
+request. Both fail if `pi.appendEntry` is not wired, so neither can pass on the failure path.
+
+**Done when:** both hold under the loaded set. What is left is a live-host confirmation that
+the extension is in that path at all — a `read` of a secret-shaped file on a host with a
+classifier key, one withheld result, and the next request without the bytes. That is a run, not
+a step, and it is why P4 stays listed in §10 of the design alongside this answer.
 
 ## Phase 2 — router
 
