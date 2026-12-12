@@ -16,6 +16,10 @@
  * Every scan and every adjudication is appended as a `custom` entry, so the numbers
  * that set `CONFIDENCE`, `WINDOW_BYTES` and the per-turn caps come from use.
  *
+ * A withheld result is re-imposed at request time by a `context_with_system` re-scan, so a
+ * second extension that restores the original text cannot put it back in an outgoing
+ * request whatever order the two `tool_result` handlers ran in (design doc §7).
+ *
  * WHY A PREFILTER AND NOT A CLASSIFIER CALL PER RESULT
  *
  * A network call per tool result is not affordable (measured: 0.4-0.6 s round
@@ -245,18 +249,16 @@ function textOf(content: unknown): string {
  * the instruction is `/model` -- the `/route-pin` sentence is phase-2 text (design doc
  * §5a).
  */
+function placeholderText(reason: string): string {
+	return (
+		`[secret-routing] result withheld: ${reason}. The content was not sent to a remote model. ` +
+		"Do not retry it on this model. To read it, switch to a local model with /model and re-read it, " +
+		"or have the operator clear a false positive with /secret-guard-clear."
+	);
+}
+
 function withheld(reason: string): { content: Array<{ type: "text"; text: string }> } {
-	return {
-		content: [
-			{
-				type: "text",
-				text:
-					`[secret-routing] result withheld: ${reason}. The content was not sent to a remote model. ` +
-					"Do not retry it on this model. To read it, switch to a local model with /model and re-read it, " +
-					"or have the operator clear a false positive with /secret-guard-clear.",
-			},
-		],
-	};
+	return { content: [{ type: "text", text: placeholderText(reason) }] };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -280,6 +282,24 @@ export default function (pi: ExtensionAPI) {
 	let admittedThisTurn = 0;
 	// Verdict memo: payload hash -> isSecret, in insertion order so the eviction is LRU.
 	const memo = new Map<string, boolean>();
+	/**
+	 * Withheld results, by `toolCallId`, for the re-scan in `context_with_system`.
+	 *
+	 * `tool_result` patches chain in filesystem order and the last full `content` wins, and
+	 * pi discovers extensions with an unsorted directory read, so a handler loaded after
+	 * this one can restore text that was withheld. The re-scan is the defence, and the id
+	 * is the only identity it can use: the placeholder marker is exactly what a restoring
+	 * handler removes, so the marker is absent in the one case the defence exists for.
+	 *
+	 * Cleared nowhere, deliberately -- not even at `session_start`. `/resume` and `/fork`
+	 * replace the session without replacing the extension instance, and those transcripts
+	 * carry the placeholder this map owns, so a clear there would blind the re-scan exactly
+	 * where it is needed. A `/reload` re-runs the factory and so starts with an empty map
+	 * whatever this code does; the transcript still holds the placeholder, which leaves only
+	 * a handler restoring text it never withheld. Not capped either: one entry per
+	 * *withheld* result, not per scanned one (§9 bullet 16).
+	 */
+	const withheldResults = new Map<string, string>();
 
 	// Adjudications queue for a slot. pi runs tool calls in parallel, so a single turn
 	// can carry many hit-bearing results and MAX_CONCURRENT is what bounds the burst.
@@ -540,6 +560,7 @@ export default function (pi: ExtensionAPI) {
 					"have the operator clear a false positive with /secret-guard-clear.",
 				"warning",
 			);
+			withheldResults.set(event.toolCallId, reason);
 			return withheld(reason);
 		} catch {
 			// A throw is fail-open unless it is caught here: pi logs an extension error and
@@ -565,5 +586,33 @@ export default function (pi: ExtensionAPI) {
 			}
 			return local ? undefined : withheld(reason);
 		}
+	});
+
+	/**
+	 * The re-scan (design doc §7, S5b).
+	 *
+	 * Runs after every `context` handler, on the list the request will actually carry, so
+	 * it does not care what order the `tool_result` handlers ran in: a later handler that
+	 * re-emitted the original text is overwritten here, at the only point that decides
+	 * what leaves the machine. No adjudication, no prefilter -- one map lookup per message.
+	 *
+	 * Copy-on-write: the changed messages are new objects, so the session's own entries are
+	 * never mutated out from under it. A message that already carries the placeholder, and
+	 * a request with nothing withheld, are left alone (`undefined` means "no change").
+	 */
+	pi.on("context_with_system", async (event) => {
+		if (withheldResults.size === 0) return undefined;
+		let changed = false;
+		const messages = event.messages.map((message) => {
+			const candidate = message as { role?: string; toolCallId?: string; content?: unknown };
+			if (candidate?.role !== "toolResult" || typeof candidate.toolCallId !== "string") return message;
+			const reason = withheldResults.get(candidate.toolCallId);
+			if (reason === undefined) return message;
+			const text = placeholderText(reason);
+			if (textOf(candidate.content) === text) return message;
+			changed = true;
+			return { ...message, content: [{ type: "text" as const, text }] };
+		});
+		return changed ? { messages } : undefined;
 	});
 }
