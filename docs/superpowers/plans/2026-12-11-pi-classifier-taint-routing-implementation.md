@@ -216,11 +216,12 @@ guard, and a top-level `catch` that **fails closed** — withhold on remote/unkn
 rethrow. Memo on content hash, in a **bounded** LRU — an unbounded map keyed by every byte
 scanned is a leak with a long session behind it.
 
-The replacement returns **exactly** `{ content, isError: event.isError, usage: event.usage }`.
-`details` and `structuredContent` are dropped on purpose; `isError` and `usage` are carried
-over because the harness reads them from the return value with no fallback
-(`usage: hookResult?.usage`), so omitting `usage` silently erases the tool's token accounting
-for that result. Getting this wrong is invisible until someone reads a cost report.
+The replacement returns **`{ content }`** and nothing else: the runner merges patches field by
+field, so `isError` and `usage` keep their values and need not be returned, and
+`structuredContent` is deleted because replacing `content` without it drops it by design. The
+exception is `details`, which is **not** dropped by omission — overwrite it with `{}` if a tool
+whose details can carry payload ever arrives (today `read` and `bash` put only truncation/exit
+metadata there).
 
 The ledger entry this writes **carries `{ reason, from }`**, with `from` from
 `dispatchedProvider(ctx)`. That is not decoration: a detector taint is the common case, and

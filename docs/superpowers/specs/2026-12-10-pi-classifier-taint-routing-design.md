@@ -591,13 +591,20 @@ covers the cap.
 | any | error, timeout, classifier model unresolvable (`stopReason !== "stop"`) | pass; one notify per session; log |
 | remote or unknown | detector threw before reaching a verdict | withhold, taint, log; one notify per session |
 
-**How the replacement is shaped.** The handler returns
-`{ content, isError: event.isError, usage: event.usage }` and nothing else. `details` and
-`structuredContent` are dropped deliberately — the harness's own note says a handler that
-redacts `content` should replace `structuredContent`, and here the honest replacement is
-none — while `isError` and `usage` are carried over because the harness takes them from the
-return value **without a fallback** (`usage: hookResult?.usage`), so omitting `usage` silently
-erases the tool's token accounting for that result.
+**How the replacement is shaped.** The handler returns `{ content }` and nothing else, because
+the runner **merges patches field by field** (`extensions.md` "omitted fields keep their current
+values"; `runner.js` assigns only when a field is `!== undefined`). Verified consequences:
+
+- `isError` and `usage` keep their original values — returning them is unnecessary, and an
+  earlier revision of this document wrongly claimed omitting `usage` erased the tool's token
+  accounting;
+- `structuredContent` **is** deleted, because replacing `content` without it drops it by design
+  (the runner deletes it explicitly);
+- `details` **survives**. Omitting it keeps the original, so a tool whose details ever carry
+  result payload would leak it past the withhold; today `read` sets `{truncation}` or
+  `{imageUnsupportedByModel}` and `bash` sets exit metadata, so the handler overwrites
+  `details` with `{}` only when a future tool changes that — the harness offers no way to clear
+  one by omission.
 
 **Placeholder.** It must end the attempt rather than invite a retry, because a
 withheld result the agent treats as a transient failure becomes a loop:
@@ -1073,14 +1080,33 @@ Probes the operator runs before the implementation is trusted:
 | P6 | classify round-trip from each network position (LAN, mesh, public internet) |
 | P7 | does the endpoint log no request bodies? |
 
+**Probe results, 2026-12-11.** **P2 passes**, run against the shipped transport rather than by
+inspection: a model with `baseUrl: http://127.0.0.1:8799/v1` produced `POST /v1/systemone` with
+`Authorization: Bearer <key>`, payload keys `model,state,questions`, model id `jev-latest`, and a
+`bool` answer parsed as `{ type: "bool", probability: 0.93 }` with `stopReason: "stop"`. That also
+settles the `authHeader` question the other way round from how it was left: the transport sends the
+bearer itself, so `authHeader` stays unset.
+
+The live endpoint answered `/health` 200 in 54 ms from this workspace — `{"status":"ready",
+"model":"jevos-v5"}`, engine openvino, device cpu — and `POST /v1/systemone` **without a key returns
+401**. So **P1 still needs the key** (the endpoint requires one and health calls the model
+`jevos-v5`, not `jev-latest`), and **P6's classify latency is still unmeasured**: 54 ms is a health
+read, not an adjudication.
+
+**P4 is answered from the runner**, not by running it: `tool_result` fires before the final tool
+result message events (`extensions.md`), the runner merges patches field by field, and the message
+that gets persisted is the replaced one — so the withheld text does not reach the next request. The
+remaining P4 question is narrower than it was written: whether the *session store* ever holds the
+original, which the `context_with_system` re-scan covers on restore.
+
 Assertions:
 
 1. classifier down → identical behaviour to 2026-12-02, one notify
 2. prefilter hit + secret verdict + local provider → taint set, content intact
 3. prefilter hit + secret verdict + remote provider → taint set, content replaced,
-   placeholder present, and the original text absent from the next request; `isError` and
-   `usage` are carried over from the event, while `details` and `structuredContent` are
-   dropped deliberately
+   placeholder present, and the original text absent from the next request;
+   `structuredContent` gone, `isError` and `usage` unchanged (the runner merges omissions), and
+   `details` either untouched or emptied, never carrying the withheld bytes
 4. the detector never clears a taint, including after a restart of the classifier
 5. `route/auto` on a tainted session never dispatches a remote provider for a
    `reason: "user"` request. For a continuation, decision 12 keeps the turn's model:
