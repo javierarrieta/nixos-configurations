@@ -1,5 +1,5 @@
 /**
- * Content-aware secret detection: the prefilter half of the classifier design.
+ * Content-aware secret detection: the prefilter plus one classifier call per hit result.
  *
  * Managed by home-manager -- linked read-only into ~/.pi/agent/extensions/ by
  * `piExtensionNames`. Edit the repo copy; the linked file cannot be edited.
@@ -8,14 +8,13 @@
  *
  * WHAT THIS FILE IS, TODAY
  *
- * The prefilter, and the scan log that measures it. It withholds nothing and
- * classifies nothing: `tool_result` scans the text blocks of a gated result,
- * appends one `secret-routing.scan` entry, and returns undefined so the result is
- * untouched. That is deliberate -- the log is what sets the window budget, the
- * per-turn cap and the classifier threshold, and those numbers should not come
- * from the same build that acts on them.
- *
- * The adjudication and the withhold land in the next step, behind this handler.
+ * The detector: `tool_result` scans the text blocks of a gated result, and when the
+ * prefilter hits, one `classify()` call decides whether the result carries a
+ * credential. On a **remote** dispatch a secret verdict replaces the content with a
+ * placeholder, so the bytes never reach the outgoing request; on a local dispatch the
+ * content passes and the session is tainted, because a local model already read it.
+ * Every scan and every adjudication is appended as a `custom` entry, so the numbers
+ * that set `CONFIDENCE`, `WINDOW_BYTES` and the per-turn caps come from use.
  *
  * WHY A PREFILTER AND NOT A CLASSIFIER CALL PER RESULT
  *
@@ -30,24 +29,69 @@
  * is closed on purpose: a wrong veto is a false negative, which is the expensive
  * direction, so nothing joins it without a measurement.
  *
+ * FAILURE IS FAIL-OPEN, EXCEPT FOR A THROW
+ *
+ * `classify()` does not throw: a dead endpoint is a result with `stopReason: "error"`
+ * and empty answers, so the dereference is guarded and the content passes with one
+ * notify. A *throw* is different -- pi logs an extension error and continues, which
+ * would send the original bytes and look exactly like a clean result -- so the
+ * handler's top-level catch withholds on a remote or unknown dispatch and never
+ * rethrows.
+ *
  * WHAT THIS FILE DOES NOT DO
  *
  * - It does not block the tool. The command has already run by the time
  *   `tool_result` fires.
  * - It does not clear a taint. Only the operator's `/secret-guard-clear` writes a
  *   `secret-routing.clear` entry.
+ * - It does not adjudicate a tool outside the gated set, and it never sends an image
+ *   block to the classifier.
  * - It does not register on a host that has not opted in: no `providers.typesafe`
  *   in models.json means no handlers at all, so an unopted host loads this file
  *   and nothing happens.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { localProviderInfo } from "./sops-routing-guard.ts";
+import { createHash } from "node:crypto";
+import { dispatchedProvider, localProviderInfo, providerIsLocal, sessionTaint } from "./sops-routing-guard.ts";
 
 /** The scan log's entry type. Read by nothing -- it is the measurement, not state. */
 const SCAN_ENTRY = "secret-routing.scan";
+/** The adjudication log's entry type. Also read by nothing, for the same reason. */
+const ADJUDICATE_ENTRY = "secret-routing.adjudicate";
+/**
+ * The ledger entry a detector taint writes. The guard folds this `customType`, so the
+ * two files must agree on the string; `sessionTaint` is what the tests assert against,
+ * which is why a typo here fails the suite rather than silently un-gating the session.
+ */
+const TAINT_ENTRY = "secret-routing.taint";
+
+/** The classifier the design names. `typesafe` is a pi built-in provider, overridden in place. */
+const CLASSIFIER_PROVIDER = "typesafe";
+const CLASSIFIER_MODEL = "jev-latest";
 
 /** The gated set, matching the guard's. `kubectl`, `terraform` and `journalctl` all arrive through bash. */
 const GATED_TOOLS = new Set(["read", "bash", "grep"]);
+
+// Constants in this file, not Nix options. Ownership of each is split: CONFIDENCE comes
+// from the labelled sample (design doc §12 item 2), the window and per-turn caps from
+// phase 1's scan log, and TIMEOUT_MS from probe P6 (§9 bullet 13). All six are
+// provisional.
+const CONFIDENCE = 0.8; // provisional; the probability of `true`
+const TIMEOUT_MS = 1500; // one request (maxRetries is 0 -- the two are a pair). Measured
+// round trip 0.40-0.42 s from the workspace and 0.55-0.59 s from a second host, so
+// 2.5-2.7x the slower median; P6's laptop figure decides whether this stays
+const WINDOW_BYTES = 512; // half-width: the window is +/- this around a hit
+const MAX_WINDOWS = 8; // hits per result, and windows per adjudication
+const MAX_PER_TURN = 12; // adjudications admitted per user message
+const MAX_CONCURRENT = 4; // adjudications in flight at once
+/**
+ * Verdict memo size. The classifier is deterministic on this engine (measured
+ * 2026-12-11: the same request returned the same probability to all sixteen digits on
+ * four calls), so a content hash is a sound key -- but an unbounded map keyed by every
+ * byte scanned is a leak with a long session behind it, which is why this is an LRU
+ * with a cap rather than a Map that only grows.
+ */
+const MEMO_LIMIT = 256;
 
 /**
  * Secret-shaped signals. Deliberately wide: the classifier is the precision stage,
@@ -87,11 +131,33 @@ const CERTIFICATE = /-----BEGIN CERTIFICATE-----/;
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/;
 
 /** Long base64/hex-looking runs, for the entropy check. */
-const ENTROPY_RUN = /[A-Za-z0-9+/=_-]{32,}/g;
+const ENTROPY_RUN = /[A-Za-z0-9+/=_-]{32,}/;
 /** 4.0 bits per character is high for base64 of prose or a hash, low for random key material. */
 const ENTROPY_THRESHOLD = 4.0;
 
-type ScanResult = { hit?: string; veto?: string };
+/** One match inside a result: where it starts, how long it is, which signal fired. */
+type Hit = { index: number; length: number; signal: string };
+type ScanResult = { hit?: string; veto?: string; hits: Hit[] };
+
+/**
+ * What one adjudication concluded.
+ *
+ * `outcome` is the only field the handler branches on; the rest is what the
+ * measurement needs. `verdict` is the string written to the adjudication entry, so a
+ * taint caused by a budget is distinguishable in the log from one the classifier
+ * called.
+ */
+type Verdict = {
+	outcome: "secret" | "clean" | "unavailable";
+	verdict: string;
+	windows: number;
+	probability?: number;
+	hits?: number;
+	/** Which cap produced a "secret" outcome with no adjudication behind it. */
+	budget?: "hits" | "turn";
+	cached?: boolean;
+	why?: string;
+};
 
 /** Shannon entropy of a string, in bits per character. */
 function entropy(value: string): number {
@@ -112,20 +178,52 @@ function entropy(value: string): number {
  * mentions `password=` is sops ciphertext and a config line, not a live
  * credential, and sending it to the classifier would be the false positive the
  * veto set exists to avoid.
+ *
+ * Every hit carries its offset, because the adjudication windows are built around
+ * where the hits are -- the head of a 200 KiB file is not the part that needs judging.
  */
 function scanText(text: string): ScanResult {
-	if (text.length === 0) return {};
+	if (text.length === 0) return { hits: [] };
 	for (const { re, signal } of VETO_SIGNALS) {
-		if (re.test(text)) return { veto: signal };
+		if (re.test(text)) return { veto: signal, hits: [] };
 	}
-	if (CERTIFICATE.test(text) && !PRIVATE_KEY.test(text)) return { veto: "certificate" };
+	if (CERTIFICATE.test(text) && !PRIVATE_KEY.test(text)) return { veto: "certificate", hits: [] };
+	const hits: Hit[] = [];
 	for (const { re, signal } of HIT_SIGNALS) {
-		if (re.test(text)) return { hit: signal };
+		// A fresh global copy per pass: `matchAll` inherits `lastIndex` from the regex it
+		// is given, and the module-level regexes are also used bare by `test()`.
+		for (const match of text.matchAll(new RegExp(re.source, `${re.flags.replace("g", "")}g`))) {
+			hits.push({ index: match.index ?? 0, length: match[0].length, signal });
+		}
 	}
-	for (const run of text.match(ENTROPY_RUN) ?? []) {
-		if (entropy(run) >= ENTROPY_THRESHOLD) return { hit: "high-entropy" };
+	for (const match of text.matchAll(new RegExp(ENTROPY_RUN.source, "g"))) {
+		const run = match[0];
+		if (entropy(run) >= ENTROPY_THRESHOLD) {
+			hits.push({ index: match.index ?? 0, length: run.length, signal: "high-entropy" });
+		}
 	}
-	return {};
+	hits.sort((a, b) => a.index - b.index);
+	return { hit: hits[0]?.signal, hits };
+}
+
+/**
+ * The bytes one adjudication sends: `+/-WINDOW_BYTES` around each hit, with overlaps
+ * merged so a cluster of hits is judged once rather than per hit.
+ */
+function windowsFor(text: string, hits: Hit[]): string[] {
+	const spans = hits
+		.map((hit): [number, number] => [
+			Math.max(0, hit.index - WINDOW_BYTES),
+			Math.min(text.length, hit.index + hit.length + WINDOW_BYTES),
+		])
+		.sort((a, b) => a[0] - b[0]);
+	const merged: Array<[number, number]> = [];
+	for (const [start, end] of spans) {
+		const last = merged[merged.length - 1];
+		if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+		else merged.push([start, end]);
+	}
+	return merged.map(([start, end]) => text.slice(start, end));
 }
 
 /** Text blocks only. `content` is `(TextContent | ImageContent)[]`, and an image is never adjudicated. */
@@ -136,6 +234,29 @@ function textOf(content: unknown): string {
 		if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
 	}
 	return parts.join("\n");
+}
+
+/**
+ * The placeholder a withheld result is replaced with.
+ *
+ * It must end the attempt rather than invite a retry: a withheld result the agent
+ * treats as a transient failure becomes a loop. The remedy is addressed to the
+ * operator because a model cannot change its own model, and phase 1 has no router, so
+ * the instruction is `/model` -- the `/route-pin` sentence is phase-2 text (design doc
+ * §5a).
+ */
+function withheld(reason: string): { content: Array<{ type: "text"; text: string }> } {
+	return {
+		content: [
+			{
+				type: "text",
+				text:
+					`[secret-routing] result withheld: ${reason}. The content was not sent to a remote model. ` +
+					"Do not retry it on this model. To read it, switch to a local model with /model and re-read it, " +
+					"or have the operator clear a false positive with /secret-guard-clear.",
+			},
+		],
+	};
 }
 
 export default function (pi: ExtensionAPI) {
@@ -151,36 +272,298 @@ export default function (pi: ExtensionAPI) {
 	}
 	if (!enabled) return;
 
+	// Notify latches. One notice per session is the design's rule for a detector that
+	// cannot judge, so the tenth timeout does not bury the first.
+	let announcedUnavailable = false;
+	let announcedError = false;
+	// One user message is one turn: `input` resets this, `tool_result` spends from it.
+	let admittedThisTurn = 0;
+	// Verdict memo: payload hash -> isSecret, in insertion order so the eviction is LRU.
+	const memo = new Map<string, boolean>();
+
+	// Adjudications queue for a slot. pi runs tool calls in parallel, so a single turn
+	// can carry many hit-bearing results and MAX_CONCURRENT is what bounds the burst.
+	let active = 0;
+	const waiting: Array<() => void> = [];
+
+	function acquire(): Promise<void> {
+		if (active < MAX_CONCURRENT) {
+			active++;
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve) => waiting.push(resolve));
+	}
+
+	function release(): void {
+		// Hand the slot straight to the next waiter rather than decrementing and letting
+		// it race: `active` counts occupied slots, not running calls.
+		const next = waiting.shift();
+		if (next) next();
+		else active--;
+	}
+
+	function memoGet(key: string): boolean | undefined {
+		const value = memo.get(key);
+		if (value === undefined) return undefined;
+		memo.delete(key);
+		memo.set(key, value);
+		return value;
+	}
+
+	function memoSet(key: string, value: boolean): void {
+		memo.delete(key);
+		memo.set(key, value);
+		while (memo.size > MEMO_LIMIT) {
+			const oldest = memo.keys().next();
+			if (oldest.done) break;
+			memo.delete(oldest.value);
+		}
+	}
+
+	/**
+	 * The ledger write. The guard's fold is the truth, so a taint already on the branch
+	 * is not written again -- otherwise a busy sweep adds one entry per withheld result,
+	 * and the growth §9 bullet 16 accepts is for measurement, not for repetition.
+	 */
+	function appendTaint(ctx: ExtensionContext, reason: string): void {
+		if (sessionTaint(ctx).tainted) return;
+		// `from` is the *dispatched* model, never the selected one: under a virtual model
+		// `ctx.model` is the router, and a revert target has to name something that ran.
+		pi.appendEntry(TAINT_ENTRY, { reason, from: dispatchedProvider(ctx) });
+	}
+
+	function notifyUnavailableOnce(ctx: ExtensionContext, why: string): void {
+		if (announcedUnavailable) return;
+		announcedUnavailable = true;
+		ctx.ui.notify(
+			`secret-routing: the classifier did not answer (${why}), so this result passed unjudged. The detector ` +
+				"stays on and will ask again on the next hit; every scan is still logged. This notice is shown once per session.",
+			"warning",
+		);
+	}
+
+	/**
+	 * One adjudication: budget checks, memo, a queue slot, one `classify()`.
+	 *
+	 * The budget branch is **before** any slice. Truncating to the first MAX_WINDOWS hits
+	 * would adjudicate a ninth of a `printenv` sweep and pass the rest, which is the
+	 * dropping decision 17 rejects; exceeding the budget taints instead.
+	 */
+	async function adjudicate(ctx: ExtensionContext, text: string, hits: Hit[]): Promise<Verdict> {
+		if (hits.length > MAX_WINDOWS) {
+			return { outcome: "secret", verdict: "budget exceeded", windows: 0, hits: hits.length, budget: "hits" };
+		}
+		const windows = windowsFor(text, hits).slice(0, MAX_WINDOWS);
+		const payload = windows.join("\n---\n");
+		const key = createHash("sha256").update(payload).digest("hex");
+		const memoized = memoGet(key);
+		if (memoized !== undefined) {
+			// A cached verdict costs no request, so it spends no per-turn slot: the budget
+			// exists to bound network calls, not to bound re-reads of the same bytes.
+			return {
+				outcome: memoized ? "secret" : "clean",
+				verdict: memoized ? "secret" : "clean",
+				windows: windows.length,
+				cached: true,
+			};
+		}
+		if (admittedThisTurn >= MAX_PER_TURN) {
+			return {
+				outcome: "secret",
+				verdict: "turn budget exceeded",
+				windows: windows.length,
+				hits: hits.length,
+				budget: "turn",
+			};
+		}
+
+		// Guard the lookup: `classify(undefined)` throws rather than returning an error
+		// result -- the runtime asserts and its error path dereferences `model.api`.
+		const classifier = ctx.modelRegistry.findOfType("classifier", CLASSIFIER_PROVIDER, CLASSIFIER_MODEL);
+		if (!classifier) {
+			return { outcome: "unavailable", verdict: "unavailable", windows: windows.length, why: "no classifier model" };
+		}
+
+		admittedThisTurn++;
+		await acquire();
+		try {
+			const result = await ctx.modelRegistry.classify(
+				classifier,
+				{
+					state: { text: payload },
+					questions: {
+						secret: {
+							type: "bool",
+							instructions:
+								"`text` contains a credential, private key, token or password value that " +
+								"would grant access if it were sent to a third party.",
+							criteria: {
+								true: "such a value appears",
+								false:
+									"ordinary source, config, hashes, sops ciphertext, certificates and " +
+									"public keys, logs, or documentation",
+							},
+						},
+					},
+				},
+				// `timeoutMs` and `maxRetries: 0` are a pair: without the second, the
+				// transport retries twice and the budget is 3 x 1.5 s.
+				{ timeoutMs: TIMEOUT_MS, maxRetries: 0, signal: ctx.signal },
+			);
+
+			// `classify()` does not throw. A dead endpoint is a *result* carrying
+			// `stopReason: "error"` and empty answers, so this guard is what keeps the
+			// dereference from throwing on exactly the state §7 says must pass.
+			const answer = result?.answers?.secret;
+			if (result?.stopReason !== "stop" || answer?.type !== "bool") {
+				return {
+					outcome: "unavailable",
+					verdict: "unavailable",
+					windows: windows.length,
+					why: result?.stopReason ?? "no answer",
+				};
+			}
+			const secret = answer.probability >= CONFIDENCE;
+			memoSet(key, secret);
+			return {
+				outcome: secret ? "secret" : "clean",
+				verdict: secret ? "secret" : "clean",
+				windows: windows.length,
+				probability: answer.probability,
+			};
+		} finally {
+			release();
+		}
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
+		// Fresh session, fresh counters: the memo is per-session by design, and the
+		// per-turn budget has no turn behind it yet.
+		announcedUnavailable = false;
+		announcedError = false;
+		admittedThisTurn = 0;
+		memo.clear();
 		// A detector that failed to load is otherwise indistinguishable from a clean
 		// session: pi logs a failed extension and loads the rest. One line per session
 		// makes the two states different.
-		ctx.ui.notify(
-			"secret-routing: detector loaded (prefilter and scan log only; nothing is withheld yet)",
-			"info",
-		);
+		ctx.ui.notify("secret-routing: detector loaded (prefilter + classifier; a secret result is withheld from remote models)", "info");
 	});
 
-	pi.on("tool_result", async (event, _ctx: ExtensionContext) => {
+	// One user message is one turn. `input` fires before the turn's tool calls, so this
+	// is the reset the per-turn budget needs -- and it fires for a message the operator
+	// typed, not for a synthetic continuation.
+	pi.on("input", async () => {
+		admittedThisTurn = 0;
+		return undefined;
+	});
+
+	pi.on("tool_result", async (event, ctx: ExtensionContext) => {
 		if (!GATED_TOOLS.has(event.toolName)) return undefined;
 
-		const text = textOf(event.content);
-		const started = performance.now();
-		const result = scanText(text);
-		const ms = Math.round((performance.now() - started) * 1000) / 1000;
+		// The dispatch predicate. Phase 1 has no router, so the selected provider is the
+		// dispatched one; `providerIsLocal(undefined)` is false, which is the failing-closed
+		// direction for a session with no readable models.json.
+		const local = providerIsLocal(ctx.model?.provider);
 
-		// One entry per scanned result, hit or not: "no hit" is the only way a later
-		// leak can be attributed to the prefilter rather than to the classifier. No
-		// renderer is registered -- a line per tool result would flood the transcript
-		// view, and `EntryRenderer` is per entry, so it cannot be collapsed per turn.
-		pi.appendEntry(SCAN_ENTRY, {
-			tool: event.toolName,
-			bytes: text.length,
-			ms,
-			hit: result.hit ?? null,
-			veto: result.veto ?? null,
-		});
+		try {
+			const text = textOf(event.content);
+			const started = performance.now();
+			const scan = scanText(text);
+			const ms = Math.round((performance.now() - started) * 1000) / 1000;
 
-		return undefined;
+			// One entry per gated result, hit or not: "no hit" is the only way a later leak
+			// can be attributed to the prefilter rather than to the classifier. No renderer
+			// is registered -- a line per tool result would flood the transcript view, and
+			// `EntryRenderer` is per entry, so it cannot be collapsed per turn.
+			try {
+				pi.appendEntry(SCAN_ENTRY, {
+					tool: event.toolName,
+					bytes: text.length,
+					ms,
+					hit: scan.hit ?? null,
+					hits: scan.hits.length,
+					veto: scan.veto ?? null,
+				});
+			} catch {
+				// A log that cannot be written is not a reason to withhold: the scan log is
+				// the measurement, and this decision is not.
+			}
+
+			if (scan.veto !== undefined || scan.hits.length === 0) return undefined;
+
+			const verdict = await adjudicate(ctx, text, scan.hits);
+			try {
+				pi.appendEntry(ADJUDICATE_ENTRY, {
+					tool: event.toolName,
+					windows: verdict.windows,
+					verdict: verdict.verdict,
+					probability: verdict.probability ?? null,
+					...(verdict.hits !== undefined ? { hits: verdict.hits } : {}),
+					...(verdict.cached ? { cached: true } : {}),
+					...(verdict.why ? { why: verdict.why } : {}),
+				});
+			} catch {
+				// Same rule as the scan entry: logging is best effort.
+			}
+
+			if (verdict.outcome === "unavailable") {
+				// Decision 8: content passes, one notify per session, logged. Fail-open is the
+				// accepted trade recorded in §9 bullet 1 -- and a fired deadline is silent
+				// coverage loss, which is why the scan log carries the adjudication too.
+				notifyUnavailableOnce(ctx, verdict.why ?? verdict.verdict);
+				return undefined;
+			}
+			if (verdict.outcome === "clean") return undefined;
+
+			const reason =
+				verdict.budget === "hits"
+					? `a ${event.toolName} result with ${verdict.hits} distinct secret-shaped hits, over the ${MAX_WINDOWS}-window budget`
+					: verdict.budget === "turn"
+						? `the ${scan.hit} signal in a ${event.toolName} result, past this turn's ${MAX_PER_TURN}-adjudication budget`
+						: `the ${scan.hit} signal in a ${event.toolName} result`;
+			appendTaint(ctx, reason);
+
+			if (local) {
+				ctx.ui.notify(
+					`secret-routing: ${ctx.model?.provider} is local, so the secret in a ${event.toolName} result was allowed ` +
+						`(trigger: ${reason}). This session now holds secret material: switching to a remote model will be ` +
+						"refused until you start /new, or the operator judges this a false positive and clears it with " +
+						"/secret-guard-clear.",
+					"warning",
+				);
+				return undefined;
+			}
+
+			ctx.ui.notify(
+				`secret-routing: withheld a ${event.toolName} result from ${ctx.model?.provider ?? "an unknown provider"} ` +
+					`(trigger: ${reason}). The content was not sent. Switch to a local model with /model to read it, or ` +
+					"have the operator clear a false positive with /secret-guard-clear.",
+				"warning",
+			);
+			return withheld(reason);
+		} catch {
+			// A throw is fail-open unless it is caught here: pi logs an extension error and
+			// continues, so the original bytes would be sent and the result would look
+			// exactly like a clean one. Withhold on remote or unknown, never rethrow.
+			const reason = `the detector failed before reaching a verdict on a ${event.toolName} result`;
+			try {
+				pi.appendEntry(ADJUDICATE_ENTRY, { tool: event.toolName, windows: 0, verdict: "error" });
+				appendTaint(ctx, reason);
+				if (!announcedError) {
+					announcedError = true;
+					ctx.ui.notify(
+						local
+							? `secret-routing: the detector failed before reaching a verdict on a ${event.toolName} result. It passed ` +
+									"because the dispatch is local; the ledger records the failure. This notice is shown once per session."
+							: `secret-routing: the detector failed before reaching a verdict, so a ${event.toolName} result was withheld ` +
+									"to fail closed. The ledger records the failure. This notice is shown once per session.",
+						"error",
+					);
+				}
+			} catch {
+				// Even the log failed. The withhold below is the part that matters.
+			}
+			return local ? undefined : withheld(reason);
+		}
 	});
 }

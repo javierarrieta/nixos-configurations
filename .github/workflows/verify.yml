@@ -304,5 +304,5 @@ jobs:
           echo "bun: $BUN"
           echo "BUN=$BUN/bin/bun" >> "$GITHUB_ENV"
 
-      - name: Behavioural tests (guard + compaction summarizer)
+      - name: Behavioural tests (guard + compaction summarizer + detector)
         run: ./scripts/pi-secret-guard-tests.sh
