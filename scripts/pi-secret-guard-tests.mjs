@@ -145,6 +145,7 @@ function harness(agentDir, initialModel, options = {}) {
 	// the network.
 	let catalog = [];
 	let toolNames = 1;
+	let lastResultEvent;
 	let classifierModel;
 	let classifyResult = () => ({ api: "typesafe-system-one", answers: {}, stopReason: "stop" });
 	const classifierCalls = [];
@@ -299,11 +300,15 @@ function harness(agentDir, initialModel, options = {}) {
 		result: async (toolName, content, extra = {}) => {
 			const handler = handlers.tool_result;
 			if (!handler) throw new Error("harness: tool_result is not registered (load the detector)");
-			return handler(
-				{ type: "tool_result", toolName, toolCallId: `t${toolNames++}`, input: {}, content, isError: false, ...extra },
-				ctx,
-			);
+			lastResultEvent = { type: "tool_result", toolName, toolCallId: `t${toolNames++}`, input: {}, content, isError: false, ...extra };
+			return handler(lastResultEvent, ctx);
 		},
+		// The event `result()` just fired, so a test can build the transcript message that
+		// corresponds to it (the re-scan keys on `toolCallId`).
+		lastResultEvent: () => lastResultEvent,
+		// The request-time hook: pi hands it the list the request will carry and sends the
+		// result as returned.
+		contextWithSystem: async (messages) => handlers.context_with_system?.({ type: "context_with_system", messages }, ctx),
 		// Make getEntries throw, the unreadable-transcript case.
 		makeTranscriptUnreadable: () => {
 			unreadable = true;
@@ -1498,8 +1503,12 @@ const detectorHarness = (model = LOCAL, providers = ["local-selfhosted", "typesa
 	harness(agentDirWith(providers), model, { detector: true });
 
 // One hit, one window, and a marker whose absence from the outgoing request is the
-// whole point of assertion 3.
-const SECRET_TEXT = ['api_key = "sk-live-9f8e7d6c5b4a"', "marker: SUPERSECRETMARKER"].join("\n");
+// whole point of assertions 3 and 15. The hit is a PUBLIC key: the prefilter flags
+// `ssh-rsa AAAA` on purpose because it cannot tell a public key from a private one, and
+// the classifier is the stage that can -- so the fixture exercises a real signal while
+// carrying no credential. (A private-key header would say the same thing and trip the
+// repository's own secret scanner, which is not a rule to work around.)
+const SECRET_TEXT = ["ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ", "marker: SUPERSECRETMARKER"].join("\n");
 const textBlock = (text) => [{ type: "text", text }];
 
 console.log("\ndetector: load-time gate and the scan log");
@@ -1613,7 +1622,7 @@ console.log("\ndetector: a secret verdict on a local dispatch (assertion 2)");
 	check(
 		"and the ledger carries the reason and the dispatched model",
 		entriesOf(h, "secret-routing.taint").length === 1 &&
-			/api-key/.test(entriesOf(h, "secret-routing.taint")[0].data.reason) &&
+			/ssh-public-key/.test(entriesOf(h, "secret-routing.taint")[0].data.reason) &&
 			entriesOf(h, "secret-routing.taint")[0].data.from?.provider === "local-selfhosted" &&
 			entriesOf(h, "secret-routing.taint")[0].data.from?.id === "model-a",
 		JSON.stringify(entriesOf(h, "secret-routing.taint")),
@@ -1679,7 +1688,7 @@ console.log("\ndetector: the withhold (assertion 3)");
 	);
 	check(
 		"and the original bytes are absent from what the next request carries",
-		!JSON.stringify(merged).includes("SUPERSECRETMARKER") && !JSON.stringify(merged).includes("sk-live-9f8e7d6c5b4a"),
+		!JSON.stringify(merged).includes("SUPERSECRETMARKER") && !JSON.stringify(merged).includes("AAAAB3NzaC1yc2E"),
 	);
 	check(
 		"isError and usage survive the omission (the runner merges field by field)",
@@ -1769,7 +1778,7 @@ console.log("\ndetector: hit budget and window placement (assertions 12, 12a)");
 		// 600 x's is more filler than one +/-WINDOW_BYTES window can carry, and far less
 		// than the file -- so this discriminates "the window" from "the first 2 KiB".
 		deep.classifierCalls()[0].context.state.text.length < 2000 &&
-			deep.classifierCalls()[0].context.state.text.includes("sk-live-9f8e7d6c5b4a") &&
+			deep.classifierCalls()[0].context.state.text.includes("SUPERSECRETMARKER") &&
 			!/^x{600}/.test(deep.classifierCalls()[0].context.state.text),
 		`payload=${deep.classifierCalls()[0].context.state.text.length}B`,
 	);
@@ -1852,6 +1861,73 @@ console.log("\ndetector: the verdict memo is bounded");
 	await h.input();
 	await h.result("read", textBlock(SECRET_TEXT));
 	check("an evicted verdict is adjudicated again", h.classifierCalls().length === before + 1, `${before} -> ${h.classifierCalls().length}`);
+}
+
+console.log("\ndetector: a later handler cannot restore what was withheld (assertion 15)");
+{
+	const h = detectorHarness(REMOTE);
+	await h.start("startup");
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	const patch = await h.result("read", textBlock(SECRET_TEXT));
+	check("the result is withheld at tool_result first", Array.isArray(patch?.content));
+
+	// The property, not the position. Handler order is filesystem order (an unsorted
+	// directory read) and cannot be pinned, so this models the worst case: a handler
+	// loaded AFTER this one returns the original content in full, which the runner's
+	// field-by-field merge lets win. The re-scan then runs at request time on the list
+	// the request will carry.
+	const id = h.lastResultEvent().toolCallId;
+	const restored = { role: "toolResult", toolCallId: id, toolName: "read", content: textBlock(SECRET_TEXT), isError: false, timestamp: 1 };
+	const request = await h.contextWithSystem([{ role: "user", content: "carry on" }, restored]);
+	const sent = request?.messages ?? [];
+	// `sent.length` and the id are part of the predicate on purpose: with only the absence
+	// of the marker, a handler that returns no request at all would pass this vacuously.
+	check(
+		"the restored original never reaches the outgoing request",
+		sent.length === 2 &&
+			sent[1]?.toolCallId === id &&
+			!JSON.stringify(sent).includes("SUPERSECRETMARKER") &&
+			!JSON.stringify(sent).includes("AAAAB3NzaC1yc2E"),
+		JSON.stringify(sent),
+	);
+	check("the placeholder is what the request carries", JSON.stringify(sent).includes("[secret-routing] result withheld"));
+	check(
+		"and the message keeps its identity and its other fields",
+		sent[1]?.toolCallId === id && sent[1]?.toolName === "read" && sent[1]?.isError === false && sent[1]?.timestamp === 1,
+		JSON.stringify(sent[1]),
+	);
+	check("the unrelated message is passed through", JSON.stringify(sent[0]) === JSON.stringify({ role: "user", content: "carry on" }));
+
+	// Idempotent, and it does not rewrite every request: an already-placeholder message and
+	// a request with nothing withheld both come back as "no change".
+	const already = { role: "toolResult", toolCallId: id, toolName: "read", content: sent[1].content, isError: false, timestamp: 1 };
+	check("re-imposing on an already-withheld message is a no-op", (await h.contextWithSystem([already])) === undefined);
+	check("and a request with nothing withheld is untouched", (await h.contextWithSystem([{ role: "user", content: "hello" }])) === undefined);
+
+	// A session replacement is not a reload. `/resume` and `/fork` keep this extension
+	// instance, and their transcript carries the placeholder this map owns -- so the ids must
+	// survive `session_start`, or the re-scan goes blind on exactly the transcripts it is
+	// there for. (A `/reload` re-runs the factory, so an empty map afterwards is by
+	// construction, not a bug; the transcript still holds the placeholder.)
+	await h.start("fork", []);
+	const afterFork = await h.contextWithSystem([restored]);
+	check(
+		"the withheld ids survive a session replacement",
+		afterFork !== undefined && !JSON.stringify(afterFork.messages ?? []).includes("SUPERSECRETMARKER"),
+		JSON.stringify(afterFork),
+	);
+
+	// A result that was NOT withheld is not rewritten, which is what keeps the hook from
+	// touching every request in a clean session.
+	const clean = detectorHarness(REMOTE);
+	await clean.start("startup");
+	clean.setClassifier(CLASSIFIER, classifiedClean());
+	await clean.result("read", textBlock(SECRET_TEXT));
+	const cleanId = clean.lastResultEvent().toolCallId;
+	const untouched = await clean.contextWithSystem([
+		{ role: "toolResult", toolCallId: cleanId, toolName: "read", content: textBlock(SECRET_TEXT), isError: false, timestamp: 1 },
+	]);
+	check("a clean verdict leaves the transcript alone", untouched === undefined);
 }
 
 console.log("\nboth extensions load together (the cross-import resolves under pi's loader)");
