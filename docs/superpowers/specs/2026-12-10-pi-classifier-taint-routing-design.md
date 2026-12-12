@@ -1134,11 +1134,28 @@ median, which is the number §9 bullet 13 now reasons from. Worth noting from th
 probability was bit-identical every time (`0.9075977819470679`), so the classifier is deterministic
 and decision 18's content-hash memo rests on a measurement rather than an assumption.
 
-**P4 is answered from the runner**, not by running it: `tool_result` fires before the final tool
-result message events (`extensions.md`), the runner merges patches field by field, and the message
-that gets persisted is the replaced one — so the withheld text does not reach the next request. The
-remaining P4 question is narrower than it was written: whether the *session store* ever holds the
-original, which the `context_with_system` re-scan covers on restore.
+**P4 is answered from the source, and there is no remaining question.** Read 2026-12-12 against the
+pinned package, four sites:
+
+- `pi-coding-agent/dist/core/extensions/runner.js:916-971` — `emitToolResult` applies each
+  handler to a copy of the event and assigns `content` only when the patch supplies it; a patch
+  that replaces `content` without `structuredContent` **deletes** `structuredContent`
+  (:923-926); `details`, `isError` and `usage` are assigned only when defined (:927-935), so
+  omitting them keeps the original. The returned event carries all five fields.
+- `pi-coding-agent/dist/core/agent-session.js:420-451` — `_afterToolCall` passes the raw result
+  to the hook, then takes `hookResult.content` **as the content** (`:436`) and returns the hook's
+  `details`, `isError` and `usage` (`:446-450`).
+- `pi-agent-core/dist/agent-loop.js:600-624` — the loop folds the hook's return into the tool
+  result with `??` fallbacks and drops `structuredContent` when the content changed (`:608-621`),
+  and `:627-648` emits `tool_execution_end` with that **finalized** result, so a second extension
+  cannot recover the original from that event either.
+- `pi-coding-agent/dist/core/agent-session.js:843` — the message persisted by `appendMessage` is
+  the message built from the finalized result.
+
+So the original reaches neither the outgoing request nor the **session store**, and no second
+question survives that read. What the source cannot prove is that the extension is *in* that path
+in a real process: that is what S6's loaded-set assertions check, and what P4 on a live host would
+confirm.
 
 Assertions:
 
