@@ -58,10 +58,10 @@ measurement and the rejected alternative. `https://jev.titan.arrieta.eu` runs
 API (`POST /v1/systemone`: a `state` plus typed `bool`/`choice`/`score` questions,
 returning probabilities, no generated text). It is self-hosted, costs nothing per
 call, and answers in 28-130 ms of CPU per single-question call on **titan**
-(measured 2026-12-10) — which is **not** what a client waits. Measured round trip from the
-llm01-side workspace on 2026-12-11: **0.40-0.42 s**, two calls, both 200. The gap is the
-network, and it is the number that decides `TIMEOUT_MS` (§9 bullet 13); a laptop over the
-public route is still unmeasured (§10 P6). It shares no accelerator with
+(measured 2026-12-10) — which is **not** what a client waits. Measured round trips on
+2026-12-11: **0.40 s and 0.42 s** from the llm01-side workspace, and **0.55 s and 0.59 s**
+from a second host over a different route; four calls, all 200. The gap to 28-130 ms is the
+network, and it is the number that decides `TIMEOUT_MS` (§9 bullet 13). It shares no accelerator with
 any chat model, so adjudication can neither starve halogen nor be starved by it. pi
 supports the API natively: `typesafe` is a
 built-in provider whose `jev-latest` model uses `api: "typesafe-system-one"`,
@@ -299,7 +299,7 @@ not in this repo.
 | 15 | Provider categories | **three, not two: local physical, remote physical, routable** | "Routable" is a virtual model whose router provably selects local while tainted. `model_select` asks about the *target*, not about what is in context, so it needs this third answer: without it, a tainted operator selecting `route/auto` — the only safe destination — is refused and reverted. At runtime the category is a hardcoded `provider/id` allowlist, not "any virtual model" (§6.4), and the harness refuses a virtual model that is not in it (assertion 18). |
 | 16 | What leaves the machine | **hit windows, not the head of the blob** | ±512 B around each hit, overlaps merged, budget 8 windows per result. The adjudication payload is candidate secret material, so it is limited to the bytes the question needs. |
 | 17 | A verdict on a prefix | **is never a verdict on the whole** | A hit outside the adjudicated window taints without adjudication. The alternative — adjudicate what fits and pass the rest — turns §1's build-log example into a pass by construction. |
-| 18 | Adjudication count | **once per result, `maxRetries: 0`, memoised by content hash in a bounded LRU** | The question is "does this result carry a secret", which is one question per result, not one per matched token. The transport retries twice by default, each attempt with a fresh timeout, so a timeout would bound one attempt and not the call; `maxRetries: 0` makes it bound the call. A cached "secret" verdict is monotonic-safe and a cached "not secret" verdict cannot go stale for identical bytes. |
+| 18 | Adjudication count | **once per result, `maxRetries: 0`, memoised by content hash in a bounded LRU** | The question is "does this result carry a secret", which is one question per result, not one per matched token. The transport retries twice by default, each attempt with a fresh timeout, so a timeout would bound one attempt and not the call; `maxRetries: 0` makes it bound the call. A cached "secret" verdict is monotonic-safe and a cached "not secret" verdict cannot go stale for identical bytes — measured 2026-12-11: the same request returned `0.9075977819470679` on four calls across two networks, so the classifier is deterministic on this engine and the hash key is sound. |
 
 ## 5. Architecture
 
@@ -585,9 +585,9 @@ concurrency slot**: at most `MAX_CONCURRENT` (4) run at once, and at most `MAX_P
 (12) are admitted per turn. Past 12 the result taints without adjudication — decision
 17's rule, applied to the turn. The distinction that matters: results queue for a slot,
 and past the per-turn cap they taint rather than being dropped. A 20-result sweep becomes
-12 adjudications and 8 taints. Measured cost is about 0.4 s each, so 12 run 4 at a time is
-**~1.2 s** added to that turn; the worst case, every call burning its deadline, is 12 x 1.5 s
-run 4 at a time, about 4.5 s. `MAX_CONCURRENT` is provisional like its
+12 adjudications and 8 taints. Measured cost is 0.4-0.6 s each, so 12 run 4 at a time is
+**~1.2-1.8 s** added to that turn; the worst case, every call burning its deadline, is
+12 x 1.5 s run 4 at a time, about 4.5 s. `MAX_CONCURRENT` is provisional like its
 neighbours: the scan log sets it, because the shipped constant is a guess about pi's
 tool-call parallelism, not a measured value.
 covers the cap.
@@ -1037,13 +1037,15 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
     unchanged from 2026-12-02, where it is governed by `SUMMARIZERS` and the OpenRouter
     guardrail measurement, not by `enabledModels`. Not folded into G6, which is about the
     router.
-13. **A classifier timeout is fail-open, and the deadline is only partly measured.**
-    `TIMEOUT_MS` is 1500. P6 measured **0.40-0.42 s** round trip from the llm01-side
-    workspace (2026-12-11, two calls, both 200), so the deadline has ~3.6x headroom there;
-    a laptop over the public route is unmeasured, and that is the case the constant is
-    really for. A timeout passes the content with one notify. **Accepted** for phase 1:
-    withholding on timeout would cost one `/route-pin local` per slow request, which is the
-    wrong default before the laptop latency is known. §12 item 2 owns moving the constant.
+13. **A classifier timeout is fail-open, and the deadline has thin headroom.**
+    `TIMEOUT_MS` is 1500. P6 measured **0.40-0.42 s** from the llm01-side workspace and
+    **0.55-0.59 s** from a second host over a different route (2026-12-11, four calls, all
+    200) — so the deadline sits at **2.5-2.7x the slower median**, not the 10-50x the
+    original CPU figure implied. A timeout passes the content with one notify, so a fired
+    deadline is silent coverage loss. **Accepted** for phase 1 with a stated trigger: keep
+    1500 while the logged p95 stays under ~0.75 s, and move it if it does not — the scan log
+    already records the duration, so this is a reading, not a new probe. Raising it is not
+    free: the worst case per turn scales with it (12 x deadline / 4).
 14. **Two taint sources no longer gate during a session.** The hot path folds recorded
     entries only; the filesystem half of `grep` and abandoned `/tree` branches are seen only
     by the conservative arm, whose `session_start` answer drives a notify and the one-time
@@ -1109,11 +1111,13 @@ bearer itself, so `authHeader` stays unset.
 two ids name one model rather than two. Auth matters: without a key
 the same request returns **401**, and the wire tag is `noul` (§6.2).
 
-**P6 is half measured.** `/health` answered 200 in **54 ms**; a real adjudication from the
-llm01-side workspace took **0.40 s and 0.42 s** on two calls, both 200. The 28-130 ms figure in §1 is
-server CPU, not client wait — the difference is the network, and it is an order of magnitude. Still
-missing: the same call from a laptop over the public route, which is the case `TIMEOUT_MS = 1500`
-has ~3.6x headroom for today.
+**P6 is measured on two paths.** `/health` answered 200 in **54 ms**. Real adjudications, all 200:
+**0.40 s and 0.42 s** from the llm01-side workspace, **0.55 s and 0.59 s** from a second host over a
+different route. The 28-130 ms figure in §1 is server CPU, not client wait — the difference is the
+network, and it is an order of magnitude. That puts `TIMEOUT_MS = 1500` at 2.5-2.7x the slower
+median, which is the number §9 bullet 13 now reasons from. Worth noting from the same four calls: the
+probability was bit-identical every time (`0.9075977819470679`), so the classifier is deterministic
+and decision 18's content-hash memo rests on a measurement rather than an assumption.
 
 **P4 is answered from the runner**, not by running it: `tool_result` fires before the final tool
 result message events (`extensions.md`), the runner merges patches field by field, and the message
