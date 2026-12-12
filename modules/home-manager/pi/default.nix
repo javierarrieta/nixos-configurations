@@ -743,6 +743,9 @@ let
   # one list of providers in the system, not two that a switch must keep in step.
   piExtensionNames = [
     "compaction-summarizer.ts"
+    # The detector. It registers nothing unless models.json carries
+    # `providers.typesafe`, so loading it on every host is inert (design doc §6.1).
+    "secret-routing.ts"
     "sops-routing-guard.ts"
   ];
 
