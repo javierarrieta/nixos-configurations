@@ -307,6 +307,10 @@ function harness(agentDir, initialModel, options = {}) {
 		// The per-turn boundary. pi fires `input` for a message the operator typed, before
 		// the turn's tool calls; the detector's per-turn budget counter resets here.
 		input: async () => handlers.input?.({ type: "input", text: "next question" }, ctx),
+		// The other run boundary: pi fires `agent_start` for every low-level agent run,
+		// including the ones an extension command drives, which skip `input` entirely. The
+		// detector resets its per-turn budget here too, so a test can fire it alone.
+		agentStart: async () => handlers.agent_start?.({ type: "agent_start" }, ctx),
 		// Fire `tool_result` the way pi does: after execution, with the result the tool
 		// produced. The guard does not handle this event, so the only handler here is the
 		// detector's -- and a harness call without the detector loaded is a test bug, not a
@@ -1994,6 +1998,23 @@ console.log("\ndetector: the per-turn budget and the concurrency cap (assertion 
 	await h.result("read", textBlock('api_key = "sk-after-the-turn"'));
 	check("the next turn gets a fresh budget", h.classifierCalls().length === 13, `calls=${h.classifierCalls().length}`);
 
+	// A command-driven run fires no `input` at all, so the reset cannot live only there:
+	// without it a `/review`-style run spends a budget the operator already spent, and every
+	// hit-bearing result is withheld with no verdict behind it. The budget has to be spent
+	// FIRST, or this check passes for the trivial reason that there was budget left.
+	await h.input();
+	let spentPatch;
+	for (let i = 0; i < 20; i++) spentPatch = await h.result("read", textBlock(`AGE-SECRET-KEY-...-${i}`));
+	check("the turn's budget can be spent again", Array.isArray(spentPatch?.content), JSON.stringify(spentPatch));
+	const beforeAgentStart = h.classifierCalls().length;
+	await h.agentStart();
+	const afterAgentStart = await h.result("read", textBlock("AGE-SECRET-KEY-...-after-agent-start"));
+	check(
+		"a run that fired no input gets a fresh budget too",
+		h.classifierCalls().length === beforeAgentStart + 1 && afterAgentStart === undefined,
+		`calls=${beforeAgentStart}->${h.classifierCalls().length} patch=${JSON.stringify(afterAgentStart)}`,
+	);
+
 	// MAX_CONCURRENT bounds the burst: pi runs a turn's tool calls in parallel, so six
 	// hit-bearing results must queue rather than all reach the endpoint at once.
 	const burst = detectorHarness(REMOTE);
@@ -2147,6 +2168,54 @@ console.log("\ndetector: a later handler cannot restore what was withheld (asser
 		"and the failure is still announced",
 		unlogged.notes.some((n) => n.level === "error" && /failed before reaching a verdict/.test(n.message)),
 		JSON.stringify(unlogged.notes.map((n) => n.message)),
+	);
+
+	// The local dispatch is the case the ledger decides. A local read taints because the
+	// model already saw it -- but only if the taint can be recorded. When it cannot, the
+	// live fold reports clean (a readable branch, no entry), so passing would leave material
+	// in the context that nothing gates and a later switch to remote would be allowed. That
+	// is why this withholds even though the dispatch is local, the same fail-closed direction
+	// the guard takes when its own append throws.
+	const unrecorded = detectorHarness(LOCAL);
+	// The assistant message is what makes this dispatch local: `dispatchedProvider` reads it,
+	// and without one the gate fails closed on its own and the check would prove nothing.
+	await unrecorded.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	unrecorded.setClassifier(CLASSIFIER, classifiedSecret());
+	unrecorded.ctx.modelRegistry.findOfType = () => {
+		throw new Error("stub: the registry exploded");
+	};
+	unrecorded.failAppend((customType) => customType === "secret-routing.taint");
+	const unrecordedPatch = await unrecorded.result("read", textBlock(SECRET_TEXT));
+	check(
+		"a local dispatch whose taint cannot be recorded is withheld, not passed",
+		Array.isArray(unrecordedPatch?.content) && !JSON.stringify(unrecordedPatch).includes("SUPERSECRETMARKER"),
+		JSON.stringify(unrecordedPatch),
+	);
+	check(
+		"and it says the taint could not be recorded",
+		unrecorded.notes.some((n) => n.level === "error" && /could not be recorded/.test(n.message)),
+		JSON.stringify(unrecorded.notes.map((n) => n.message)),
+	);
+	check(
+		"and nothing was recorded to contradict that",
+		entriesOf(unrecorded, "secret-routing.taint").length === 0,
+		JSON.stringify(unrecorded.appended().map((e) => e.customType)),
+	);
+
+	// The mirror: the same failure on a local dispatch whose taint WAS recorded still lets
+	// the content through, because a local model has already read it and the guard now knows.
+	const recordedLocal = detectorHarness(LOCAL);
+	await recordedLocal.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	recordedLocal.setClassifier(CLASSIFIER, classifiedSecret());
+	recordedLocal.ctx.modelRegistry.findOfType = () => {
+		throw new Error("stub: the registry exploded");
+	};
+	const recordedLocalPatch = await recordedLocal.result("read", textBlock(SECRET_TEXT));
+	check("a local dispatch that records its taint still passes", recordedLocalPatch === undefined, JSON.stringify(recordedLocalPatch));
+	check(
+		"because the ledger holds the taint",
+		entriesOf(recordedLocal, "secret-routing.taint").length === 1,
+		JSON.stringify(recordedLocal.appended().map((e) => e.customType)),
 	);
 
 	// A result that was NOT withheld is not rewritten, which is what keeps the hook from
