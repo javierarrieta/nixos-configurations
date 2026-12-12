@@ -483,6 +483,15 @@ export default function (pi: ExtensionAPI) {
 		return undefined;
 	});
 
+	// And one agent run is one budget. `input` alone is not enough: pi skips it when an
+	// extension command drives the run (pi docs, Input Events), so a `/review`-style run
+	// would inherit the previous turn's spend and then withhold hit-bearing results on a
+	// budget that had already been spent by a turn the operator never ran.
+	pi.on("agent_start", async () => {
+		admittedThisTurn = 0;
+		return undefined;
+	});
+
 	pi.on("tool_result", async (event, ctx: ExtensionContext) => {
 		if (!GATED_TOOLS.has(event.toolName)) return undefined;
 
@@ -577,20 +586,25 @@ export default function (pi: ExtensionAPI) {
 		} catch {
 			// A throw is fail-open unless it is caught here: pi logs an extension error and
 			// continues, so the original bytes would be sent and the result would look
-			// exactly like a clean one. Withhold on remote or unknown, never rethrow.
+			// exactly like a clean one. Withhold on remote or unknown -- and on a local dispatch
+			// too when the taint could not be recorded. Never rethrow.
 			const reason = `the detector failed before reaching a verdict on a ${event.toolName} result`;
 			// Three independent statements, each guarded on its own. The throw that brought us
 			// here can itself be a failing `pi.appendEntry`, so a log that cannot be written must
 			// cost neither the ledger entry nor the notice -- and none of the three may cost the
 			// withhold, which is the part that matters.
+			//
+			// `recorded` decides the local case, and it is why this fails closed there. The ledger
+			// is the only truth: a failed write leaves a readable branch carrying no taint entry,
+			// so the live fold reports clean and a later switch to a remote model would be
+			// allowed. Passing the content then puts material in the context that nothing gates,
+			// which is the one state this file exists to prevent -- so the local read is withheld
+			// instead, the same direction the guard takes when its own `appendEntry` throws.
+			let recorded = true;
 			try {
 				appendTaint(ctx, reason);
 			} catch {
-				// The ledger write failed. This does NOT fail closed: the branch stays readable and
-				// carries no taint entry, so the live fold reports clean and a later switch to a
-				// remote model would be allowed. The withhold below still happens, so nothing leaves
-				// the machine on this result -- but on a LOCAL dispatch the session now holds material
-				// the ledger does not know about, which is what the notice below says out loud.
+				recorded = false;
 			}
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, { tool: event.toolName, windows: 0, verdict: "error" });
@@ -600,22 +614,23 @@ export default function (pi: ExtensionAPI) {
 			try {
 				if (!announcedError) {
 					announcedError = true;
-					ctx.ui.notify(
-						local
+					const notice = !local
+						? `secret-routing: the detector failed before reaching a verdict, so a ${event.toolName} result was withheld ` +
+							"to fail closed -- the content was not sent. Start /new, or switch to a local model if you need to read " +
+							"it; the failure itself may be missing from the ledger. This notice is shown once per session."
+						: recorded
 							? `secret-routing: the detector failed before reaching a verdict on a ${event.toolName} result. It passed ` +
-									"because the dispatch is local, but the taint it should have recorded may be missing, so the guard may " +
-									"treat this session as clean: start /new before switching to a remote model. This notice is shown once " +
-									"per session."
-							: `secret-routing: the detector failed before reaching a verdict, so a ${event.toolName} result was withheld ` +
-									"to fail closed -- the content was not sent. Start /new, or switch to a local model if you need to read " +
-									"it; the failure itself may be missing from the ledger. This notice is shown once per session.",
-						"error",
-					);
+								"because the dispatch is local and the taint is recorded, so the guard knows. This notice is shown once " +
+								"per session."
+							: `secret-routing: the detector failed before reaching a verdict on a ${event.toolName} result, and the taint ` +
+								"could not be recorded, so the result was withheld: a local read the ledger does not hold would leave " +
+								"material in this context that nothing gates. Start /new. This notice is shown once per session.";
+					ctx.ui.notify(notice, "error");
 				}
 			} catch {
 				// A notice that cannot be shown is not a reason to send the bytes either.
 			}
-			if (local) return undefined;
+			if (local && recorded) return undefined;
 			// Register before returning. The re-scan can only re-impose a withhold whose
 			// `toolCallId` it knows, so an unregistered failure-path placeholder is unprotected
 			// against a later `tool_result` handler that restores the original text -- the exact

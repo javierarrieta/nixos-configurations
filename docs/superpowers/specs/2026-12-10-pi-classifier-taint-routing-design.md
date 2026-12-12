@@ -729,21 +729,37 @@ branch-scoped behaviour.
 Commands: `/route-pin local` and `/route-pin off`. Both end by calling the guard's exported
 `refreshStatus(ctx)`, so the pin is in the footer the moment it is set — not on the next tool
 call. There is no `/route-status`: the
-footer already reports the selected model, the dispatched model, the taint and its
+footer already reports the selected model, the taint and its
 trigger, and it gains the pin. **The guard writes that footer, not the router**: there is
 one `STATUS_KEY` and two extensions writing it would race, so `updateStatus` reads the pin
 entry alongside the taint, and the router asks for a refresh rather than writing. A forgotten
 pin would otherwise hold a routed session local with no indicator, which is the kind of
 state the footer exists to make visible.
 
+**Phase 2 must not let the footer guess.** Under the router `ctx.model.provider` is `route`,
+which is not a key in `models.json`, so `isLocalProvider` answers remote and both the footer
+and the resumed-session warning would print "REMOTE model" — and `route is remote` on a
+resume — for a session the router is dispatching locally. A false warning on a state that
+cannot leak is how an operator learns to ignore the one that can. So the router has to make
+its last decision (or the pin, which is already an entry) readable, and the guard has to read
+that instead of `ctx.model` when the selected provider is `route`. Neither surface is right in
+phase 1 only because no virtual model is registered yet; this is the first thing the router's
+own step has to land alongside it.
+
 `reason: "direct"` — a compaction summary or an extension `streamSimple` — goes local
 when tainted, matching what `compaction-summarizer.ts` re-derives for itself.
 
 ### 6.4 `modules/home-manager/pi/extensions/sops-routing-guard.ts` — the patch
 
-**Three** call sites move from `ctx.model?.provider` to `dispatchedProvider(ctx)`:
-`updateStatus`, `session_start`'s resumed-session warning, and `tool_call`.
-`model_select` is not one of them: it asks about the *target*, not about what is in
+**One** call site moves from `ctx.model?.provider` to `dispatchedProvider(ctx)`:
+`tool_call`, which asks what actually ran and so has to read the transcript.
+`updateStatus` and `session_start`'s resumed-session warning keep `ctx.model`, because they
+answer the opposite question — where the **next** request goes. Restoring a session does not
+fire `model_select` (pi docs, Model Events) and the restored model is the last `model_change`
+**or** assistant message, whichever is later, so after `/model remote` and a resume the
+selected provider is remote while the last assistant message is still local: keying those two
+surfaces on the transcript makes them silent in exactly the state they exist for.
+`model_select` is not one of them either: it asks about the *target*, not about what is in
 context, and keeps `event.model`.
 
 **Three readers change from a flag to the derivation** (decision 4). `tool_call`,
@@ -1090,6 +1106,19 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
     withheld result plus a fold on the request path, which trades a hot-path cost and byte
     growth for a case with no implementation. Revisit it if a second extension that touches
     `tool_result` content arrives.
+
+18. **A veto suppresses the taint as well as the adjudication, for the whole result.** The
+    veto set is tested before any hit (`scanText`), and a vetoed result returns before
+    `appendTaint` — so on a **local** dispatch a result carrying an `ENC[...]` blob and a live
+    credential together passes unjudged *and* leaves the session untainted, which means
+    `model_select` has no reason to refuse the next switch to a remote model. That is wider
+    than the per-line trade the set was chosen for. **Accepted** for phase 1, because the fix
+    is not free in the other direction: tainting on a veto would taint every locally-read
+    `ENC[...]` file — `modules/home-manager/pi/AGENTS.md` alone carries an `ENC[` and an
+    `ssh-rsa` header — and those false positives would cost remote switching on ordinary
+    documentation. The scan log records `veto` per gated result, so the sample decides whether
+    the set is narrow enough to keep the trade; a **per-hit** veto (suppress only the hits a
+    veto token overlaps) is the candidate fix if it is not.
 
 ## 10. Verification
 
