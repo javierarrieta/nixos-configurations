@@ -80,7 +80,10 @@ const GATED_TOOLS = new Set(["read", "bash", "grep"]);
 // from the labelled sample (design doc §12 item 2), the window and per-turn caps from
 // phase 1's scan log, and TIMEOUT_MS from probe P6 (§9 bullet 13). All six are
 // provisional.
-const CONFIDENCE = 0.8; // provisional; the probability of `true`
+const CONFIDENCE = 0.8; // provisional; the probability of `true`. Measured 2026-12-12 against
+// the live endpoint (design doc §6.3): three of nine clean fixtures scored 0.934-0.953 and no
+// value in 0.5-0.9 moved a verdict. Treat this as a misses/false-positive-floor trade, not as the
+// fix for the false-positive rate -- the x509 case fires against its own stated criteria.
 
 /**
  * The one `bool` question, written once. The verdict memo hashes this text (decision 18),
@@ -98,8 +101,12 @@ const CLASSIFIER_CRITERIA = {
 		"public keys, logs, or documentation",
 };
 const TIMEOUT_MS = 1500; // one request (maxRetries is 0 -- the two are a pair). Measured
-// round trip 0.40-0.42 s from the workspace and 0.55-0.59 s from a second host, so
-// 2.5-2.7x the slower median; P6's laptop figure decides whether this stays
+// round trip 0.40-0.42 s from the workspace and 0.55-0.59 s from a second host. Remeasured
+// 2026-12-12 from a third position -- a Coder workspace reaching the endpoint at its public
+// address -- p95 495-965 ms and median 403-797 ms across three runs of the same 16 calls. The
+// spread is the point: §2b's p95 <= 1000 ms gate has 35-505 ms of margin depending on when it is
+// measured, and 1500 sits only 535 ms above the worst p95 seen, not the 2.5x the stale comment
+// claimed. P6's laptop figure still decides whether this stays.
 const WINDOW_BYTES = 512; // half-width: the window is +/- this around a hit
 const MAX_WINDOWS = 8; // hits per result, and windows per adjudication
 const MAX_PER_TURN = 12; // adjudications admitted per user message

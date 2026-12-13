@@ -174,6 +174,14 @@ more specificity than 79.6% implies. §3 and §9 bullet 25 both disclaim that fi
 transfer to this call shape, so the honest reading is that this criterion is a bet on
 specificity nobody has measured. Sampling withheld results is what measures it.
 
+**A first measurement of the mechanism, 2026-12-12 (§6.3).** Three of nine clean fixtures scored
+0.934–0.953, and sweeping `CONFIDENCE` from 0.5 to 0.9 changed none of them. The false positives
+were an x509 certificate PEM, a file of credential *names* with no values, and documentation about
+where to paste a key — i.e. the classifier fires on **text about** credentials, not on credential
+**values**. That is the shape the ≤ 5% criterion will fail on, and it is not fixable by a threshold:
+the levers are the criteria text, the prefilter's hit definition, or the window sent. The x509 case
+contradicts `CLASSIFIER_CRITERIA.false`, which names "certificates" as a negative.
+
 **Phase 2 (the router) is a decision, not a schedule.** Its gate is the scan log from a
 host that has actually run phase 1, and it has a cancel branch:
 
@@ -706,11 +714,14 @@ const result = await ctx.modelRegistry.classify(
 // `type`, not merely its presence: an answer object of the wrong shape is as unusable
 // as a missing one. NOTE the tag here is the INBOUND, post-mapping one: the transport
 // maps public `bool` to wire `noul` on the way out, and P1 saw the endpoint answer
-// `{"type":"noul"}` over raw curl while P2 -- a loopback stub, not the endpoint -- is
-// the only evidence that the inbound answer arrives as `bool`. If it arrives as `noul`,
-// every verdict is `unavailable`, the gate never fires, and §7's fail-open row makes
-// that invisible. Probe P1b closes this; no threshold may be reasoned from
-// CONFIDENCE until it runs.
+// `{"type":"noul"}` over raw curl. **P1b ran 2026-12-12 and this is closed:** 16 of 16 live
+// `classify()` calls against the endpoint returned `answers.secret.type === "bool"` with a
+// numeric probability. The mapping lives in pi's transport, not in this handler --
+// `pi-ai/dist/api/system-one-shared.js:101-107` rewrites `bool` to `noul` outbound, and
+// `:49-55` requires `noul` inbound and rebuilds `{type:"bool", probability: answer.noul}`,
+// throwing otherwise. That throw is caught at `:152-156` into `stopReason: "error"`, so the
+// "every verdict is `unavailable` and §7's fail-open row hides it" state cannot arise from
+// the tag at all -- it would take the endpoint inventing a fourth answer type.
 if (result?.stopReason !== "stop" || result.answers?.secret?.type !== "bool") {
   return { outcome: "unavailable" };  // content passes, one notify, logged
 }
@@ -728,6 +739,38 @@ with a 422 that names the three accepted tags (`noul`, `choice`, `score`). Measu
 a security-relevant constant with no value is a behaviour nobody can audit, and "the log
 sets it" is unfalsifiable until the number exists to change. The window size and the hit
 budget are provisional for the same reason.
+
+**Measured 2026-12-12, and the measurement says `CONFIDENCE` is the wrong knob.** A labelled
+sample of 16 synthetic fixtures went through the shipped call shape against the live
+endpoint (`jev-latest`, this design's instructions and criteria). Every answer came back
+`type: "bool"` with a numeric probability. The distribution is bimodal with an overlap that
+no threshold resolves:
+
+| group | probabilities |
+|---|---|
+| 7 real-shaped secrets (GitHub `ghp_`, AWS key pair, OpenSSH PEM, URL with password, bearer token, `.env` pair, JWT kube token) | 0.910 – 0.969 |
+| 6 ordinary-clean fixtures (plain source, ssh public key, sops `ENC[...]` blob, sha256 line, bcrypt hash line, kubeconfig with no credential) | 0.039 – 0.291 |
+| **3 fixtures labelled clean** | **0.934 – 0.953** |
+
+Those three are the finding. They are: an **x509 certificate PEM** (0.953), a file containing
+only credential *names* (`export GITHUB_TOKEN_ENV=GITHUB_TOKEN`, 0.940), and documentation
+telling a reader to substitute `<YOUR_API_KEY>` (0.934). Sweeping the threshold across
+0.5 / 0.6 / 0.7 / 0.8 / 0.9 changes **zero** verdicts — three false positives and zero misses
+at every value. So the false-positive rate in §2b is not a number to tune; it is a *mode* the
+classifier has, and the only levers are the criteria text, the prefilter's hit definition, or
+the window the detector sends.
+
+The x509 case is the one to read twice: `CLASSIFIER_CRITERIA.false` names "certificates"
+explicitly, and the model returned 0.953 against its own stated negative. That is a
+prompt-level contradiction, not a threshold disagreement, and it is the strongest evidence in
+this design that the published whole-file benchmark (§3 bullet 25) does not transfer to this
+call shape.
+
+Honest limits on that sample: n = 9 clean / 7 secret, labelled by the agent that ran it, on
+synthetic fixtures, and each fixture was sent whole. The detector sends a ±512-byte window
+around a prefilter hit, which is different text and can change an answer. This is directional
+evidence about a failure mode, **not** a measured false-positive rate — §2b's ≤ 5% still has
+to come from the withheld sample of real sessions.
 
 **Two defences, because a throw is fail-open.** `maxRetries: 0` bounds attempts and
 `timeoutMs` bounds the wait, so the worst case added per gated result is one request of
@@ -1509,7 +1552,7 @@ Probes the operator runs before the implementation is trusted:
 |---|---|
 | P1 | does the endpoint accept `model: "jev-latest"` when `/health` reports `jevos-v5`? |
 | P2 | does overriding the built-in `typesafe` provider's `baseUrl` in `models.json` keep model `jev-latest` and its `typesafe-system-one` transport? **Note for the record:** the run described below went to a loopback stub at `127.0.0.1:8799`, not the live endpoint — so it proves the transport's request shape and the stub's answer mapping, and `default.nix`'s comment claiming it confirmed the live endpoint is wrong |
-| P1b | does a real `classify()` call against the endpoint return `answers.secret.type === "bool"` with a numeric probability? P1 was raw `curl` and showed `{"type":"noul"}`; P2 was a **loopback stub**, not the endpoint. If the inbound answer arrives tagged `noul`, every verdict is `unavailable`, the gate never fires, and §7's fail-open row hides it. **No `CONFIDENCE` threshold may be reasoned from until this runs** |
+| P1b | does a real `classify()` call against the endpoint return `answers.secret.type === "bool"` with a numeric probability? P1 was raw `curl` and showed `{"type":"noul"}`; P2 was a **loopback stub**, not the endpoint. If the inbound answer arrives tagged `noul`, every verdict is `unavailable`, the gate never fires, and §7's fail-open row hides it. **No `CONFIDENCE` threshold may be reasoned from until this runs** — **ran 2026-12-12, passes**; see the results below |
 | P3 | under `route/auto`, is `ctx.model` the virtual model, and does **`dispatchedProvider(ctx)`** — the later of the last `model_change` and the last assistant message — name the physical one? The last assistant message alone is not the contract (decision 5), so the probe must exercise a switch-then-tool-call sequence, not only a clean session |
 | P4 | does a `tool_result` replacement reliably keep the original content out of the next request, including where the original still lives in the session store? |
 | P5 | does `model_select` stay silent across router dispatch? **And:** does the classifier answer the §6.2 call shape — truncated byte windows plus this design's criteria text — with a usable probability? The published 79.6% and 48.3% are whole-file benchmarks with a different prompt (§3, bullet 25); this is the only measurement of the shape actually sent |
@@ -1533,9 +1576,46 @@ bearer itself, so `authHeader` stays unset.
 two ids name one model rather than two. Auth matters: without a key
 the same request returns **401**, and the wire tag is `noul` (§6.2).
 
+**P1b passes, 2026-12-12**, and it was run through pi's own transport rather than a hand-rolled
+`curl`, which is the only way to test the question asked: `classify()` was imported from the pinned
+`pi-ai` package and called with the shipped call shape. Sixteen calls, every one
+`stopReason: "stop"`, `answers.secret.type === "bool"`, `probability` a finite number, `model`
+echoed as `jev-latest`. The `noul` P1 saw is the wire tag and nothing else —
+`system-one-shared.js:101-107` maps `bool` → `noul` outbound and `:49-55` maps back inbound,
+throwing on anything that is not `noul`, and `:152-156` converts that throw to
+`stopReason: "error"`. Two operational notes from getting there, both of which would otherwise cost
+the next reader an hour: the transport **prices usage from the catalog**, so a synthetic model
+object without `cost` fails with `Cannot read properties of undefined (reading 'tiers')` and
+reports it as `stopReason: "error"` — the fail-open shape, caused by the probe and not the
+endpoint; and the key goes in `options.apiKey`, since a bare `authorization` header produces
+`No API key for provider: typesafe` before any request is made. The endpoint is classifier-only:
+`/v1/chat/completions` is **404**, `/v1/systemone` is the only POST path, so a "jev host" is
+nothing more than a host with `providers.typesafe` in `models.json`. **The probe is committed as
+`scripts/p1b-classifier-probe.mjs`** — it locates pi's transport in the store rather than
+hardcoding a hash, takes the key from `JEV_API_KEY` and never from a literal, and re-runs the
+threshold sweep in one command. Its **clean** fixtures are in the file and reproduce the three
+false positives exactly (0.95 / 0.94 / 0.93); its **secret-shaped** fixtures are supplied at run
+time with `--secrets-file`, because a literal `ghp_…` or `sk_live_…` is what this repo's own
+pre-commit guard exists to refuse and it refuses them correctly even when the bytes are fake — the
+seven shapes are described in the file's header instead. That is a constraint worth knowing: a
+secret-detector test suite cannot keep secret-shaped literals in the tree it guards.
+
 **P6 is measured on two paths.** `/health` answered 200 in **54 ms**. Real adjudications, all 200:
 **0.40 s and 0.42 s** from the llm01-side workspace (LAN/mesh), **0.55 s and 0.59 s** from a second
-host over a different route. No laptop-over-public-internet figure exists yet, and §9 bullet 7 says
+host over a different route. **Remeasured 2026-12-12 from a third position, and it is the slowest
+yet: **p95 495–965 ms, median 403–797 ms across three runs of the same 16-adjudication set**
+from a Coder workspace whose
+route to the home LAN is the mesh (`192.168.0.29 via 10.62.0.1`) and which reached the classifier
+at its public address (`jev.titan.arrieta.eu` → `37.187.159.156`). That is the public-internet class
+P6 asked to be named separately. **The spread is the finding, not the number:** the same script,
+same host, same endpoint returned a p95 of 965 ms and a p95 of 495 ms, so §2b's **p95 ≤ 1000 ms**
+gate has anywhere from **35 ms to 505 ms** of margin depending on when it is measured, and a
+single-sample claim of "965 ms" overstates the precision available. What can be said is that the
+gate is not comfortably clear of the observed range, and that `TIMEOUT_MS = 1500` sits only 535 ms
+above the worst p95 seen. The 0.40–0.42 s figure above is roughly half this one, so the two are
+different network
+positions and neither supersedes the other; the constant must be set from the slowest class, not the
+nearest one. No laptop-over-public-internet figure exists yet, and §9 bullet 7 says
 that is a real route for two hosts. The 28-130 ms figure in §1 is server CPU, not client wait — the
 difference is the network, and it is an order of magnitude. That puts `TIMEOUT_MS = 1500` at
 roughly 2.6x the slower of the two samples — **n = 2 per path**, which is not the support a
@@ -1806,7 +1886,12 @@ Open questions:
    classifier exists. What remains is the threshold: phase 2's labelled sample — real
    tool results, half containing live-shaped secrets — sets `CONFIDENCE`, and phase 1's
    scan log sets the window and per-turn budgets from measured hit and false-positive
-   rates.
+   rates. **Added 2026-12-12, after P1b: the operator should decide this knowing a
+   threshold may not be the lever at all.** On a first labelled sample (§6.3), three of
+   nine clean fixtures scored 0.934–0.953 and no value in 0.5–0.9 moved a single verdict.
+   If real sessions reproduce that mode, the decision is a criteria-text or prefilter
+   change, and `CONFIDENCE` becomes a knob that trades misses against a false-positive
+   floor it cannot lower.
 3. **Does the withheld-result placeholder need its own status-line entry?** The guard
    already owns `STATUS_KEY`; a second key is easy but the footer is not empty.
 4. **Complexity tiering.** Deferred by design. The ledger and candidate set are the
