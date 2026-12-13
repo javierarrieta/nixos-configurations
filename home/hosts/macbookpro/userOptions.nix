@@ -18,6 +18,31 @@
     # between MacBooks:  security add-generic-password -a javier -s llm-titan -U -w
     publicApiKey = "!security find-generic-password -a javier -s llm-titan -w";
 
+    # The classifier endpoint -- and, more than that, this laptop's switch for the whole
+    # secret-routing detector. `secret-routing.ts` is loaded on every host but registers
+    # nothing until models.json carries `providers.typesafe`, and that key appears only when
+    # a host sets `pi.classifier.apiKey` (modules/home-manager/pi/default.nix:366). Declared
+    # here rather than in models.json for the reason `publicApiKey` above already gives:
+    # models.json is a read-only symlink into the store.
+    #
+    # Requires the keychain entry on THIS machine, exactly like `llm-titan` -- Nix does not
+    # create it and it does not travel between MacBooks:
+    #   security add-generic-password -a javier -s jev-classifier -U -w
+    #
+    # What this turns on: every read/bash/grep result is adjudicated before it can reach a
+    # remote model, and one the classifier calls secret-bearing is withheld -- placeholder
+    # text in place of the content, with the decision logged. Measured 2026-12-12 (design
+    # doc §6.3), the classifier scores text *about* credentials at 0.93-0.95, above
+    # CONFIDENCE = 0.8: a README saying "replace <YOUR_API_KEY> here" and a certificate PEM
+    # both read as secrets, and no threshold in 0.5-0.9 changes that. Expect false withholds
+    # on benign content until the criteria text is retuned; the escape is `/route-pin`.
+    #
+    # Chosen over coder-workspace-titan deliberately: that is the daily driver, and a false
+    # withhold there costs an agent a confused turn mid-task. The cost here is that the §2b
+    # sample only grows when this laptop actually runs pi, so the gate takes longer to
+    # become measurable than it would on the busy host.
+    classifier.apiKey = "!security find-generic-password -a javier -s jev-classifier -w";
+
     # This laptop runs omlx locally (127.0.0.1:8000, OpenAI-compatible).
     #
     # Declared here rather than in ~/.pi/agent/models.json because that file is a
