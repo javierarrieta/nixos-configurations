@@ -447,42 +447,46 @@ settings.enabledModels  --resolved at session start-->  ctx.scopedModels  --> ro
 Two shippable halves, in this order, because the second changes what the first is
 worth:
 
-**Status on this branch, as of 2026-12-12: phase 1 has landed, one part of it not to
-spec.** `secret-routing.ts` exists (671 lines); the guard carries the two-armed derivation,
+**Status on this branch, as of 2026-12-12: phase 1 has landed to spec.** `secret-routing.ts`
+exists (671 lines); the guard carries the two-armed derivation,
 `dispatchedProvider`, the pin entry and the pin footer; the `.sh` exports three extension
 paths; and the harness seams §11 lists exist, except a fake `ctx.scopedModels`. Phase 2 has
 not: no virtual model is registered and `route/auto` is not in `enabledModels`. Each §6
 subsection says what is landed and what is pending.
 
-**Landed, but not to the rule this document specifies.** Round 5 verified each of these
-against the tree; the specification is correct and the implementation is behind it, and
-until it lands the assertions named below cannot pass. They are phase-1 follow-ups, not
-phase-2 work:
+**Landed, but not to the rule this document specifies.** Nothing outstanding as of
+2026-12-12. Round 5 found four places where the specification was right and the implementation
+was behind it; each was an edit to a shipped file plus the assertion that already described it,
+and all four closed the same day:
 
 | specified | shipped | assertions red until it lands |
 |---|---|---|
-| a vetoed result still logs its suppressed hits (§6.2, §9 bullet 18) | `:191` returns `hits: []` on a veto, so the scan entry records zero | 32 |
+| — | nothing outstanding | — |
 
 **Closed 2026-12-12:**
 
 - `dispatchedProvider` is now the later of the last `model_change` and the last assistant
-message (decision 5), including at the `tool_call` gate, and assertions
-8, 25 and 26 are green — four of the six checks added for it fail against the previous body.
-A `model_change` naming the router's own provider resolves to unknown rather than falling
+  message (decision 5), including at the `tool_call` gate, and assertions 8, 25 and 26 are
+  green — four of the six checks added for it fail against the previous body.
+  A `model_change` naming the router's own provider resolves to unknown rather than falling
 back to the older answer, because the router selects no physical model and the older answer
 could call the session local while the router may dispatch remote.
 - the one-time heal is an **ordering** test, with both bounds (§3, §6.4). Assertion 23 is
-green; the check that discriminates is "a clear that predates the shape match still heals",
-which the presence test fails.
+  green; the check that discriminates is "a clear that predates the shape match still heals",
+  which the presence test fails.
 - the verdict memo key carries the served classifier, the prompt text and `CONFIDENCE`
   (decision 18). Assertion 31 is green. One residual the mechanism cannot close, stated here
   rather than left for a reviewer to find: the memo is consulted **before** the call, so a
   mid-session alias repoint is caught on the first adjudication that is not a cache hit, not at
   the moment of the swap. The per-session clear at `session_start` bounds the window to one
   session, and a repoint delivered by `nixos-rebuild switch` restarts pi and clears it outright.
+- a vetoed result logs the hits it suppressed (§6.2, §9 bullet 18). Assertion 32 is green: the
+  scan entry carries `suppressed` (count) and `suppressedSignals` (names), collected before the
+  veto branches return, so the disclosure the veto set authorises is measurable. A veto still
+  costs no classifier call — the extra work is prefilter-only, in-process.
 
-1. **Detector — LANDED, with the one gap above.** §6.2 plus the derivation and reader
-   changes it needs. Its live predicate is `dispatchedProvider(ctx)`, which landed with
+1. **Detector — LANDED, to spec.** §6.2 plus the derivation and reader changes it needs.
+   Its live predicate is `dispatchedProvider(ctx)`, which landed with
    phase 1 rather than phase 2 because the guard's own readers needed it regardless of the
    router. The placeholder's `/route-pin` sentence is
    phase-2 text and phase 1 ships without it. **Phase 1 does not
@@ -1646,7 +1650,9 @@ Assertions:
     and the key, so rewording the question or retuning `CONFIDENCE` invalidates the cache
     instead of silently outliving it. See §5a for the one window this does not close
 32. the scan entry records suppressed hits on a vetoed result (count and signal names), so
-    §9 bullet 18's trade is measurable (§6.2)
+    §9 bullet 18's trade is measurable (§6.2). **Done 2026-12-12** — `suppressed` and
+    `suppressedSignals` on every scan entry, non-empty on a veto, and a veto still spends no
+    adjudication
 33. a session whose resolved scope names a remote provider absent from `piZdrRemoteModels`
     produces exactly one `session_start` notify naming that provider, changes no routing, and
     produces no notify when every remote in scope is on the list (G6's warning, §6.4)
@@ -1664,7 +1670,7 @@ Assertions:
 | `modules/home-manager/pi/default.nix` | `pi.classifier.baseUrl` and `pi.classifier.apiKey`; the `typesafe` override inside `lib.optionalAttrs`; `route/auto` in `enabledModels` under the same condition; the `enabledModels` filter; `piExtensionNames` |
 | `modules/home-manager/pi/extensions/local-models.ts` | **new file, not yet created**: `localChatModels(ctx)` and `probeCredentials(models)`, extracted from the candidate logic duplicated in `compaction-summarizer.ts`. Imported by the router and the summarizer; **not** by the guard, and not added to `piExtensionNames` — it is a library, not a registered extension |
 | `scripts/scan-log-report` (name to be chosen) | **new deliverable**: the reader that computes §2b's five criteria over session JSONL. Without an owner and a script, a rate-based gate is a rate nobody computes |
-| `modules/home-manager/pi/extensions/secret-routing.ts` | **landed (671 lines)** — detector. The router half is pending: `registerVirtualModel`, `route()`, `/route-pin`. **Not to spec, per §5a:** a vetoed result logs zero suppressed hits; the adjudicate entry lacks `adjudicateMs`, `queueMs`, `withheld`, the provider and `cause`. The verdict memo now keys on `hash(windows ‖ served model ‖ prompt ‖ CONFIDENCE)` |
+| `modules/home-manager/pi/extensions/secret-routing.ts` | **landed (671 lines)** — detector, to spec. The router half is pending: `registerVirtualModel`, `route()`, `/route-pin`. The verdict memo keys on `hash(windows ‖ served model ‖ prompt ‖ CONFIDENCE)`, and a vetoed result logs its suppressed hits. **Still outstanding, and it is a §6.2 logging gap rather than a §5a one:** the adjudicate entry lacks `adjudicateMs`, `queueMs`, `withheld`, the provider and `cause` |
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts` | `dispatchedProvider`; the two-armed derivation — `taintFromTranscript` (conservative, ignores clears) plus `sessionTaint` (branch fold over the three routing customTypes only, no shape replay, reset-aware, memoised incrementally on the `{leaf, index, lastId}` key canonicalised in §3, returns `{ tainted, trigger?, from? }`); one-time heal at `session_start` **by ordering — the last routing entry of either kind predating the shape match, and only when the conservative trigger came from a shape replay** (landed 2026-12-12); three live readers changed to `sessionTaint`; the G6 scope-vs-`piZdrRemoteModels` notify at `session_start` (assertion 33); **`sessionTaintedWithSecrets`, `taintReason` and `taintedFromModel` deleted**, with the taint entry carrying `{ reason, from }`; the clear appends a `secret-routing.clear` entry **and its confirm text, its two notifies and the module header comment are updated** (they currently say the clear cannot survive a restart); `model_select`'s routable target and `previousModel ?? from` revert; `updateStatus` renders the pin as well as the taint; chat-filtered, route-aware `localHint()`. `secretReasonForToolCall` is unchanged, `replay: boolean` and all |
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts`, `readLocalProviders` | **not changed, and the coupling is deliberate**: it is the function that makes `typesafe` "local" (§9 bullet 11). Listed so the next reader finds it |
 | `modules/home-manager/pi/extensions/compaction-summarizer.ts` | **not modified, and that is load-bearing**: it keeps calling `taintFromTranscript`, whose conservative arm ignores `secret-routing.clear`, so a clear cannot un-gate remote compaction. Its `providerIsLocal(ctx.model?.provider)` site is left alone because it asks which provider serves the summarisation call, not which provider the router would select — which under `route/auto` means the summarizer always reads `"route"` as remote. That is recorded in §9 bullet 12, not fixed here. Note also that `localSummarizers()` filters by declared-local provider only, so `typesafe/jev-latest` becomes a summarizer candidate that is **not filtered by model type** (`localSummarizers()` filters on provider membership only). Whether it sorts last on `contextWindow` is **unmeasured**: if it does not, a clean-session compaction sends a transcript digest to the classifier endpoint, which contradicts §9 bullet 7's "holds no chat context". Filter by model type in the phase-2 step or measure it. On a host whose only declared provider is `typesafe` it would be the only candidate, so compaction tries a classifier, fails, and cancels — still the safe direction, since a tainted session's candidate list never contains a remote |
@@ -1808,8 +1814,9 @@ Open questions:
 6. **Widening the gated set.** `codemode`, MCP, web fetch and subagent results carry
    arbitrary text today (§9 bullet 9). Blocked on phase 1's numbers, because widening
    before the threshold is measured makes the measurement uninterpretable.
-7. **Phase-1 code that is specified and not implemented.** One item, listed with the
-   assertion that keeps it red in §5a: the suppressed-hit log on a veto. It is not prose; it is
-   an edit to a shipped file plus the assertion that already describes it. The other three —
-   `dispatchedProvider`'s `model_change` term, the heal's ordering test, and the
-   classifier-carrying memo key — closed on 2026-12-12.
+7. **Phase-1 code that is specified and not implemented.** None. All four items closed on
+   2026-12-12: `dispatchedProvider`'s `model_change` term, the heal's ordering test, the
+   classifier-carrying memo key, and the suppressed-hit log on a veto. What remains phase-1
+   adjacent is §6.2's **logging** fields on the adjudicate entry (`adjudicateMs`, `queueMs`,
+   `withheld`, provider, `cause`) and the `scripts/scan-log-report` reader — without the reader,
+   §2b's rate gates are rates nobody computes.

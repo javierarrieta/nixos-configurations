@@ -158,7 +158,7 @@ const ENTROPY_THRESHOLD = 4.0;
 
 /** One match inside a result: where it starts, how long it is, which signal fired. */
 type Hit = { index: number; length: number; signal: string };
-type ScanResult = { hit?: string; veto?: string; hits: Hit[] };
+type ScanResult = { hit?: string; veto?: string; hits: Hit[]; suppressed?: Hit[] };
 
 /**
  * What one adjudication concluded.
@@ -205,10 +205,21 @@ function entropy(value: string): number {
  */
 function scanText(text: string): ScanResult {
 	if (text.length === 0) return { hits: [] };
+	// Hits are collected **before** the veto branches, because a veto has to report what it
+	// suppressed (§6.2, assertion 32). A veto that logs zero is a line saying "no evidence of a
+	// problem" at every true rate, which makes the accepted trade unmeasurable -- and a veto is
+	// not rare here: every sops file read is one. This is prefilter work, in-process, on bytes
+	// already in memory; it costs no classifier call, which is the thing the veto exists to skip.
+	const hits = collectHits(text);
 	for (const { re, signal } of VETO_SIGNALS) {
-		if (re.test(text)) return { veto: signal, hits: [] };
+		if (re.test(text)) return { veto: signal, hits: [], suppressed: hits };
 	}
-	if (CERTIFICATE.test(text) && !PRIVATE_KEY.test(text)) return { veto: "certificate", hits: [] };
+	if (CERTIFICATE.test(text) && !PRIVATE_KEY.test(text)) return { veto: "certificate", hits: [], suppressed: hits };
+	return { hit: hits[0]?.signal, hits };
+}
+
+/** Every prefilter signal in the text, in offset order. Split out so a veto can count them. */
+function collectHits(text: string): Hit[] {
 	const hits: Hit[] = [];
 	for (const { re, signal } of HIT_SIGNALS) {
 		// A fresh global copy per pass: `matchAll` inherits `lastIndex` from the regex it
@@ -224,7 +235,7 @@ function scanText(text: string): ScanResult {
 		}
 	}
 	hits.sort((a, b) => a.index - b.index);
-	return { hit: hits[0]?.signal, hits };
+	return hits;
 }
 
 /**
@@ -584,6 +595,10 @@ export default function (pi: ExtensionAPI) {
 					hit: scan.hit ?? null,
 					hits: scan.hits.length,
 					veto: scan.veto ?? null,
+					// Count and signal names only -- never the content, and never an adjudication.
+					// On a veto this is the evidence the veto threw away.
+					suppressed: scan.suppressed?.length ?? 0,
+					suppressedSignals: scan.suppressed ? [...new Set(scan.suppressed.map((hit) => hit.signal))].sort() : [],
 				});
 			} catch {
 				// A log that cannot be written is not a reason to withhold: the scan log is
