@@ -151,6 +151,14 @@ function harness(agentDir, initialModel, options = {}) {
 	// the read side, which is a different failure.
 	let failAppend;
 	let classifierModel;
+	// pi's `ctx.scopedModels`: `readonly ScopedModel[]`, where a `ScopedModel` is
+	// `{ model, thinkingLevel? }` -- the model is nested, not flattened, and `thinkingLevel` is
+	// present only when the `enabledModels` pattern pinned one (e.g. `anthropic/*:high`). It is
+	// resolved at session start from `--models` and `enabledModels`, and **empty means nothing was
+	// scoped, i.e. every available model is usable** -- not "nothing is allowed". A router that
+	// reads empty as an empty allowlist would block every dispatch on an unscoped host, and that
+	// is exactly the mistake a fake which only ever held a populated list would hide.
+	let scopedModels = [];
 	let classifyResult = () => ({ api: "typesafe-system-one", answers: {}, stopReason: "stop" });
 	const classifierCalls = [];
 	const findOfTypeCalls = [];
@@ -175,6 +183,12 @@ function harness(agentDir, initialModel, options = {}) {
 		// `classify()` so Esc cancels an in-flight adjudication.
 		signal: new AbortController().signal,
 		hasUI: true,
+		// Frozen on read, because pi's is `readonly` and a router that sorted or pushed to it in
+		// place would be mutating session state that pi owns. ESM is strict mode, so the attempt
+		// throws here instead of silently corrupting the scope for the rest of the session.
+		get scopedModels() {
+			return Object.freeze(scopedModels.map((entry) => Object.freeze({ ...entry })));
+		},
 		sessionManager: {
 			buildContextEntries: () => projected ?? transcript,
 			getEntries: () => {
@@ -294,6 +308,14 @@ function harness(agentDir, initialModel, options = {}) {
 		},
 		setCatalog: (models) => {
 			catalog = models;
+		},
+		// Model the session scope. Accepts bare models (wrapped as pi wraps them) or explicit
+		// `{ model, thinkingLevel }` items when a test cares about a pinned thinking level.
+		// Pass `[]` to model a host with no scoping configured -- every model usable.
+		setScopedModels: (entries) => {
+			scopedModels = (entries ?? []).map((entry) =>
+				entry && typeof entry === "object" && "model" in entry ? { ...entry } : { model: entry },
+			);
 		},
 		// Model a branch that is not the whole transcript: pass the entries
 		// `getBranch()` should return, and optionally the leaf id.
@@ -2623,6 +2645,61 @@ console.log("\nboth extensions load together (the cross-import resolves under pi
 		loaded.errors.length > 0 && loaded.errors.some((e) => /sops-routing-guard/.test(String(e.error))),
 		JSON.stringify(loaded.errors.map((e) => e.error)),
 	);
+}
+
+console.log("\nharness seam: ctx.scopedModels is faithful to pi's shape");
+{
+	// The last seam §11 listed as missing. Nothing shipped reads it yet -- the router that will is
+	// phase 2 -- so what this pins is the **shape**, before an implementation invents one: a
+	// `readonly ScopedModel[]` of `{ model, thinkingLevel? }`, empty when nothing was scoped.
+	// Assertions 6, 24 and 28 will be written against this, and a fake that flattened the entry or
+	// read empty as "nothing allowed" would let all three pass against a router that fails on a
+	// real host.
+	const h = detectorHarness(REMOTE);
+	await h.start("startup");
+
+	check("it is an array", Array.isArray(h.ctx.scopedModels), typeof h.ctx.scopedModels);
+	check(
+		"and empty by default, which in pi means unscoped, not forbidden",
+		h.ctx.scopedModels?.length === 0,
+		JSON.stringify(h.ctx.scopedModels),
+	);
+
+	h.setScopedModels?.([LOCAL, { model: REMOTE, thinkingLevel: "high" }]);
+	const scoped = h.ctx.scopedModels;
+	check(
+		"entries are `{ model, thinkingLevel? }`, not flattened models",
+		scoped?.length === 2 && scoped[0].model?.provider === LOCAL.provider && scoped[0].model?.id === LOCAL.id,
+		JSON.stringify(scoped?.map((s) => Object.keys(s))),
+	);
+	check(
+		"thinkingLevel is carried only when the pattern pinned one",
+		scoped?.[0]?.thinkingLevel === undefined && scoped?.[1]?.thinkingLevel === "high",
+		JSON.stringify(scoped?.map((s) => s.thinkingLevel)),
+	);
+
+	// pi's type is `readonly`. A router that sorted the scope in place -- the obvious way to order
+	// candidates -- must fail here rather than reorder the session's scope for every later reader.
+	let mutated = false;
+	try {
+		scoped.push({ model: LOCAL });
+		mutated = true;
+	} catch {
+		/* expected */
+	}
+	check("the list is read-only, so an in-place sort fails loudly", !mutated);
+
+	let wrote = false;
+	try {
+		scoped[0].model = REMOTE;
+		wrote = true;
+	} catch {
+		/* expected */
+	}
+	check("and so is the entry", !wrote);
+
+	h.setScopedModels?.([]);
+	check("an unscoped host reads as unscoped again, not as a stale scope", h.ctx.scopedModels?.length === 0);
 }
 
 console.log("\nscan-log-report: the reader computes §2b over what the detector wrote");
