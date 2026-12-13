@@ -189,9 +189,17 @@ would pass even if the two disagreed.
 
 Run on a live host; each result goes back into spec §10 as an artefact, not a claim.
 
+**P1b ran 2026-12-12 and passes** — it needed a key, not a host: the endpoint is reachable from a
+Coder workspace and the key decrypts from `k8s-titan`'s `jev-secrets.yaml`. Run through pi's own
+`classify()` rather than `curl`, 16/16 returned `type: "bool"` with a numeric probability; the
+`noul` tag is wire-only and pi maps both ways. Two findings came out of it that matter more than
+the probe itself — the clean/secret distributions overlap in a way no `CONFIDENCE` fixes, and the
+p95 from a public-internet position ranged 495–965 ms against a 1000 ms gate. Both are recorded in
+spec §6.3, §2b and §10.
+
 | probe | question |
 |---|---|
-| **P1b** | does a real `classify()` against the endpoint return `answers.secret.type === "bool"`? P1 was raw `curl` and showed `{"type":"noul"}`; P2 was a loopback stub. If the inbound answer arrives tagged `noul`, every verdict is `unavailable`, the gate never fires, and §7's fail-open row hides it. **No `CONFIDENCE` threshold may be reasoned from until this runs.** |
+| **P1b** | **done 2026-12-12.** Does a real `classify()` against the endpoint return `answers.secret.type === "bool"`? It does — see §10 results. The `noul` P1 saw over raw `curl` is the wire tag; `system-one-shared.js:101-107` maps out, `:49-55` maps in |
 | P3 | under `route/auto`, does `dispatchedProvider(ctx)` name the physical model across a switch-then-tool-call sequence? |
 | P5 | does `model_select` stay silent across router dispatch, and does the classifier answer the §6.2 call shape with a usable probability? |
 | P7 | does the endpoint log no request bodies? Produce the artefact (config or log inspection), not an assertion of faith. |
