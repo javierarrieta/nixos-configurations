@@ -913,13 +913,17 @@ window count **plus the four fields §2b's gate is computed from**: `adjudicateM
 `queueMs` (the wall time of the `classify()` call and the wait for a concurrency slot —
 prefilter `ms` is sub-millisecond and would pass the latency gate vacuously), `withheld: true`
 with the dispatched provider (nothing else records that a result actually changed the
-transcript; the false-positive rate is computed over `verdict: "secret"`, not over this, because
-the field is absent on a local dispatch whenever the taint was recorded — and the fail-closed
-catch logs it for a local read it withholds instead), and `cause: "timeout" | "error" |
+transcript: `withheld` marks a result whose bytes were kept from the model — set when a non-local
+dispatch withholds the result, and on the fail-closed catch when that withholds a local read whose
+taint could not be recorded, so it is absent on a local dispatch whose taint was recorded, which
+is the case on the one host that opts in today — and the false-positive rate is computed over
+`verdict: "secret"`, not over this field), and `cause: "timeout" | "error" |
 "no-model" | "shape"` on every `unavailable`, so a timeout is separable from an auth error,
 an unresolvable model and a wrong-shaped answer. **The failure path appends one entry per
 gated result**: a throw that writes nothing would leave the denominator and the numerator in
-different logs. **On a vetoed result the suppressed hit list is
+different logs. That entry carries `taintEntryWritten: false` when the taint entry could not be
+recorded, so a reader can tell "the ledger does not know" from "the withhold did not happen".
+**On a vetoed result the suppressed hit list is
 still recorded** (count and signal names; no adjudication, no taint), because §9 bullet
 18's accepted trade cannot be measured from a log that discards it: a veto returns before
 hit evaluation, so without this field the log reads "no evidence of a problem" at every

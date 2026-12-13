@@ -3043,6 +3043,28 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 		JSON.stringify(taintFailedEntries.map((e) => e.data)),
 	);
 
+	// The mirror case. On a local dispatch the verdict entry never claims the withhold -- nothing was
+	// withheld when it was written -- so when the taint append then fails, the catch is the only
+	// place the withhold can be recorded. Keying the field on "an entry exists" lost exactly this
+	// case: the bytes were withheld and the log said `withheld: 0`.
+	const taintFailedLocalH = detectorHarness(LOCAL);
+	await taintFailedLocalH.start("startup", [{ message: { role: "assistant", content: [], provider: LOCAL.provider, model: LOCAL.id } }]);
+	taintFailedLocalH.setClassifier(CLASSIFIER, classifiedSecret());
+	taintFailedLocalH.failAppend((customType) => customType === "secret-routing.taint");
+	await taintFailedLocalH.result("read", textBlock(SECRET_TEXT));
+	const taintFailedLocalSession = serialize(taintFailedLocalH, "taint-failed-local.jsonl");
+	const taintFailedLocalEntries = taintFailedLocalSession.entries.filter((e) => e.kind === "secret-routing.adjudicate");
+	const taintFailedLocalCatch = taintFailedLocalEntries.filter((e) => e.data.verdict === "unavailable" && e.data.taintEntryWritten === false);
+	check(
+		"a local read withheld because its taint could not be recorded is one withhold, on the catch entry",
+		taintFailedLocalEntries.length === 2 &&
+			taintFailedLocalEntries.filter((e) => e.data.withheld === true).length === 1 &&
+			taintFailedLocalCatch.length === 1 &&
+			taintFailedLocalCatch[0].data.withheld === true &&
+			summarise([taintFailedLocalSession]).criteria.falsePositiveRate.withheld === 1,
+		JSON.stringify({ entries: taintFailedLocalEntries.map((e) => e.data), fp: summarise([taintFailedLocalSession]).criteria.falsePositiveRate }),
+	);
+
 	// --- the gate itself -----------------------------------------------------------------
 	// The renamed field once made `--gate` throw a TypeError on every run, and nothing covered it
 	// because the path only fires when someone reaches for the gate. A single session is below

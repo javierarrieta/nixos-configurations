@@ -623,10 +623,11 @@ export default function (pi: ExtensionAPI) {
 		// Hoisted out of the `try` so the catch can report how far the scan got. A `const` inside
 		// the block is not in scope in the handler that has to log the failure.
 		let hitsSeen = 0;
-		// Set once the verdict's own entry is on record. The catch below writes a second entry for the
-		// same result when a later step throws, and that entry must not claim a withhold the first one
-		// already claimed: `withheld` counts results, not log lines.
-		let adjudicateEntryWritten = false;
+		// Set once an entry has claimed this result's withhold. The catch below writes a second entry
+		// for the same result when a later step throws, and that entry must not claim a withhold the
+		// first one already claimed: `withheld` counts results, not log lines. An entry is not enough
+		// -- a local verdict entry never claims the withhold the catch may still have to perform.
+		let withholdRecorded = false;
 		try {
 			const text = textOf(event.content);
 			const started = performance.now();
@@ -664,10 +665,13 @@ export default function (pi: ExtensionAPI) {
 			// changed the transcript ends up in a different log from the decision that changed it.
 			// (The fail-closed catch below is the one other place, and it logs `withheld` too.)
 			// §2b's false-positive rate is computed over `verdict: "secret"`, not over this field --
-			// `withheld` is absent on a local dispatch whenever the taint was recorded, which is the case
-			// on the one host that opts in today, and the catch logs it for the local read it withholds
-			// instead -- and it is not a subset of that population either: a budget decision carries a
-			// different verdict string and spends no classifier call.
+			// `withheld` marks a result whose bytes were kept from the model. It is set when a non-local
+			// dispatch withholds the result, and on the catch when that withholds a local read whose
+			// taint could not be recorded -- so on a local dispatch whose taint was recorded it is absent,
+			// which is the case on the one host that opts in today. §2b's false-positive rate is computed
+			// over `verdict: "secret"`, not over this field, and the field is not a subset of that
+			// population either: a budget decision carries a different verdict string and spends no
+			// classifier call.
 			const willWithhold = verdict.outcome === "secret" && !local;
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, {
@@ -691,7 +695,7 @@ export default function (pi: ExtensionAPI) {
 					...(verdict.adjudicateMs !== undefined ? { adjudicateMs: verdict.adjudicateMs } : {}),
 					...(verdict.queueMs !== undefined ? { queueMs: verdict.queueMs } : {}),
 				});
-				adjudicateEntryWritten = true;
+				withholdRecorded = willWithhold;
 			} catch {
 				// Same rule as the scan entry: logging is best effort.
 			}
@@ -769,11 +773,12 @@ export default function (pi: ExtensionAPI) {
 					why: "detector threw before a verdict",
 					...(hitsSeen > 0 ? { hits: hitsSeen } : {}),
 					// The withhold this path is about to perform, recorded on the entry that documents it --
-					// unless the verdict's own entry is already on record with it. `!local || !recorded` is
-					// exactly the condition the return below withholds on; a second entry claiming the same
-					// withhold would make `withheld` an entry count instead of a result count, and the entry
-					// written before the throw already changed the transcript for this result.
-					...(!adjudicateEntryWritten && (!local || !recorded) ? { withheld: true } : {}),
+					// unless an earlier entry already claimed it. `!local || !recorded` is exactly the
+					// condition the return below withholds on; `withholdRecorded` says whether the verdict
+					// entry above already carried the field, which a local dispatch never does. Claiming it
+					// twice would make `withheld` an entry count; not claiming it here when nothing else did
+					// would leave a withheld read counted as zero.
+					...(!withholdRecorded && (!local || !recorded) ? { withheld: true } : {}),
 					...(recorded ? {} : { taintEntryWritten: false }),
 				});
 			} catch {
