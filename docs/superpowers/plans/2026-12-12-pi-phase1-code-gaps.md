@@ -1,0 +1,158 @@
+# Phase-1 code gaps — implementation plan
+
+Spec: `docs/superpowers/specs/2026-12-10-pi-classifier-taint-routing-design.md`.
+§5a of that spec is the ledger; this plan is the work that closes it.
+
+Origin: the round-5 Goldfish review (2026-12-12) found that four of round 4's fixes were
+written into the design as **landed** when they were prose-only. The design now says
+"specified, not implemented" in each place. This plan is the implementation half.
+
+Nothing here is phase-2 (router) work. Phase 2 is gated on §2b's measured criteria and is
+not scheduled by this document.
+
+## Ground rules
+
+- Work in a fresh worktree off `origin/main`, not in the primary checkout.
+- Tests: `scripts/pi-secret-guard-tests.mjs`, run through `scripts/pi-secret-guard-tests.sh`.
+  No assertion may touch the network; `modelRegistry.classify` is the stub point (`:199`).
+- Each task is one commit, with the assertion it turns green named in the message.
+- Do not push without explicit operator confirmation (repo AGENTS.md).
+
+## Task 1 — `dispatchedProvider` must consider `model_change`
+
+**Blocker R5-B1.** `modules/home-manager/pi/extensions/sops-routing-guard.ts:686-703`.
+
+Today the helper walks the branch and returns the provider of the **last assistant
+message**. The spec (decision 5) says the dispatched model is the **later** of the last
+`model_change` entry and the last assistant message. `model_change` appears at `:824` and
+`:883` in comments and in no code.
+
+Why it matters: an operator who switches to a remote model on a clean session and then
+issues a gated read is judged against the stale assistant message, so the read is admitted
+as if still local. That is the bypass the helper exists to close.
+
+Fix:
+
+- Walk the branch once; track the last `assistant` message and the last `model_change`
+  entry by their position on the branch, and return the provider implied by whichever is
+  later. A `model_change` whose target is the virtual model is not a physical provider —
+  keep the existing routable-provider handling.
+- Keep the existing memo behaviour; the memo key must invalidate on a new `model_change`
+  too, or the fix is cached away.
+
+Tests (already written as assertions 8, 25, 26 in spec §10):
+
+- switch to remote on a clean session, then a gated read → refused.
+- the same rule asserted at the `tool_call` gate, not only at the helper.
+- a `model_change` that follows the last assistant message wins; an older one does not.
+
+## Task 2 — the one-time heal is an ordering test
+
+**Blocker R5-B2.** `sops-routing-guard.ts:866`, with `hasRoutingEntry` at `:784`.
+
+Today: `if (!hasRoutingEntry(ctx))` — a presence test. Spec §3 and §6.4 require: the
+conservative arm is tainted **and** the last routing entry of either kind on the branch is
+**older than** the shape match.
+
+Why the presence test is wrong, not merely weaker: a pre-change transcript that has been
+cleared once carries a `clear` entry forever, so "no routing entry of either kind" is false
+for exactly the resumed sessions the heal exists for. Those sessions gate on nothing.
+
+Two further limits the shipped code ignores:
+
+- the heal applies **only** when the conservative arm's trigger came from a shape replay.
+  When it came from a recorded routing entry there is nothing to heal, and treating it as a
+  shape match appends a duplicate taint on every resume.
+- a `clear` that postdates the shape match must leave the session cleared.
+
+Tests (assertion 23): resumed pre-change branch with a shape match and no routing entry →
+exactly one `secret-routing.taint`; second resume → none; branch whose only routing entry
+is a `clear` **predating** the match → exactly one; `clear` **postdating** it → none; taint
+from a recorded entry → none.
+
+## Task 3 — the verdict memo key must carry the classifier, prompt and threshold
+
+**Blocker R5-B3 (memo half).** `modules/home-manager/pi/extensions/secret-routing.ts:289`.
+
+Today the memo keys on the payload hash alone. Spec decision 18 requires
+`hash(windows ‖ served model ‖ prompt text ‖ CONFIDENCE)`.
+
+"Served model" is the model name echoed in the classify **result**, not the alias passed to
+`findOfType` — `jev-latest` is an alias, so a swap behind it leaves an alias-based key
+unchanged, which is the swap the key exists to detect. Fall back to the alias only when the
+result echoes nothing.
+
+Test (assertion 31): a stub whose echoed model differs from the requested alias must not
+reuse a cached verdict.
+
+## Task 4 — a vetoed result must still log its suppressed hits
+
+**Blocker R5-B3 (log half).** `secret-routing.ts:191` returns `hits: []` on a veto, so the
+scan entry records zero.
+
+Spec §6.2 and §9 bullet 18: a veto returns before hit evaluation, so without the suppressed
+list the log reads "no evidence of a problem" at every true rate and the accepted trade is
+unmeasurable. Record **count and signal names only** — no content, no adjudication, no
+taint.
+
+Test (assertion 32).
+
+## Task 5 — the four §2b gate fields, and the reader that consumes them
+
+§2b's acceptance criteria are currently uncomputable: nothing logs what they are computed
+from. Add to the adjudication entry:
+
+- `adjudicateMs` — wall time of the `classify()` call.
+- `queueMs` — wait for a `MAX_CONCURRENT` slot. (Prefilter `ms` is sub-millisecond; it
+  passes the latency gate vacuously.)
+- `withheld: true` plus the dispatched provider — the numerator of the false-positive rate.
+- `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`.
+
+The failure path appends one entry per gated result; a throw that writes nothing puts the
+denominator and the numerator in different logs.
+
+Then a reader script (`scripts/scan-log-report`, name to be chosen) that computes §2b's five
+criteria over session JSONL. Without an owner and a script, a rate-based gate is a rate
+nobody computes.
+
+## Task 6 — evidence the design ships without
+
+Run on a live host; each result goes back into spec §10 as an artefact, not a claim.
+
+| probe | question |
+|---|---|
+| **P1b** | does a real `classify()` against the endpoint return `answers.secret.type === "bool"`? P1 was raw `curl` and showed `{"type":"noul"}`; P2 was a loopback stub. If the inbound answer arrives tagged `noul`, every verdict is `unavailable`, the gate never fires, and §7's fail-open row hides it. **No `CONFIDENCE` threshold may be reasoned from until this runs.** |
+| P3 | under `route/auto`, does `dispatchedProvider(ctx)` name the physical model across a switch-then-tool-call sequence? |
+| P5 | does `model_select` stay silent across router dispatch, and does the classifier answer the §6.2 call shape with a usable probability? |
+| P7 | does the endpoint log no request bodies? Produce the artefact (config or log inspection), not an assertion of faith. |
+| P8 | is the classifier bit-identical across ≥ 50 varied inputs, including one across a model swap behind the alias? |
+
+## Task 7 — design decisions this plan cannot make
+
+Carried in spec §9 and §12; each needs an operator call, not an implementation:
+
+1. **Rollback is a taint-losing event.** A comin health-gate rollback reverts extension code;
+   decision 4 made the ledger the truth and deleted the module flag, so a session whose only
+   carrier is a `secret-routing.taint` entry reads **clean** under a rolled-back guard. The
+   heal is one-directional. Proposed close: a rolled-back guard treats a `secret-routing.taint`
+   it did not write as a taint. Needs a decision on entry forward-compatibility.
+2. **Kill path.** The only off switch is `pi.classifier.apiKey = ""` — a commit plus a
+   comin build-and-switch per host, where comin can be stuck or suspended (issue #159).
+   Spec §9 bullet 28 proposes a session-level circuit breaker after N consecutive
+   `unavailable` results.
+3. **MacBooks.** On `macbookpro`/`macbookair` the only "local" provider is
+   `llm01-halogen-public` — a public WAN route. `/route-pin local` there sends
+   secret-bearing context over the public internet in TLS. Accepted in spec §9 bullet 27;
+   whether the footer should name the route class it will use when tainted is open.
+4. **`local-models.ts`** is a new file the spec's §11 now carries a row for
+   (`localChatModels(ctx)` + `probeCredentials(models)`), extracted from
+   `compaction-summarizer.ts`. Phase-2 work; do not start it before the router.
+5. **Harness**: add a fake `ctx.scopedModels` — the only remaining seam gap; assertions 6,
+   24 and 28 depend on it.
+
+## Explicitly not in this plan
+
+- The router (`registerVirtualModel`, `route()`, `/route-pin`) and `route/auto` in
+  `enabledModels`. Phase 2, gated on §2b.
+- Widening the gated set beyond tool results.
+- In-process adjudication.
