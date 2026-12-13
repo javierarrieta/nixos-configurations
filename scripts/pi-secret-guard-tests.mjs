@@ -1645,8 +1645,11 @@ const classifiedSecret = (probability = 0.97) => ({
 	answers: { secret: { type: "bool", probability } },
 	stopReason: "stop",
 });
-const classifiedClean = (probability = 0.02) => ({
+const classifiedClean = (probability = 0.02, served) => ({
 	api: "typesafe-system-one",
+	// The served model, echoed only when the caller asks for it. A provider is not required
+	// to echo it, and the extension's fallback for that case is what the default models.
+	...(served ? { provider: "typesafe", model: served } : {}),
 	answers: { secret: { type: "bool", probability } },
 	stopReason: "stop",
 });
@@ -2164,6 +2167,39 @@ console.log("\ndetector: the verdict memo is bounded");
 	await h.input();
 	await h.result("read", textBlock(SECRET_TEXT));
 	check("an evicted verdict is adjudicated again", h.classifierCalls().length === before + 1, `${before} -> ${h.classifierCalls().length}`);
+}
+
+console.log("\ndetector: the memo key carries the classifier that answered (assertion 31)");
+{
+	// `jev-latest` is an alias -- P1 measured it and `jevos-v5` naming one model -- and the
+	// design expects it to be repointed at a successor. A key of payload alone is unchanged by
+	// that swap, so a stale 'not secret' would be served from the memo with no request and no
+	// log line: the one failure mode the memo creates.
+	const h = detectorHarness(REMOTE);
+	await h.start("startup");
+	h.setClassifier(CLASSIFIER, () => classifiedClean(0.02, "jev-latest"));
+	await h.result("read", textBlock(SECRET_TEXT));
+	await h.result("read", textBlock(SECRET_TEXT));
+	check(
+		"a stable served model still memoises",
+		h.classifierCalls().length === 1 && lastAdjudication(h).data.cached === true,
+		`calls=${h.classifierCalls().length}`,
+	);
+
+	// The alias now names another model. The next adjudication learns that, and everything
+	// cached under the old name must go with it.
+	h.setClassifier(CLASSIFIER, () => classifiedClean(0.02, "jevos-v2"));
+	await h.input();
+	await h.result("read", textBlock(["ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ", "marker: SUPERSECRETMARKER-SWAPPED"].join("\n")));
+	check("the swap is adjudicated, not skipped", h.classifierCalls().length === 2, `calls=${h.classifierCalls().length}`);
+	await h.input();
+	await h.result("read", textBlock(SECRET_TEXT));
+	check(
+		"and bytes cached under the old name are adjudicated again",
+		h.classifierCalls().length === 3,
+		`calls=${h.classifierCalls().length}`,
+	);
+	check("the re-adjudication is not logged as a cache hit", lastAdjudication(h).data.cached !== true, JSON.stringify(lastAdjudication(h).data));
 }
 
 console.log("\ndetector: a later handler cannot restore what was withheld (assertion 15)");
