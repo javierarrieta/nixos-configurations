@@ -161,6 +161,23 @@ type Hit = { index: number; length: number; signal: string };
 type ScanResult = { hit?: string; veto?: string; hits: Hit[]; suppressed?: Hit[] };
 
 /**
+ * Why a `classify()` result is not a verdict. The result carries no dedicated field for this,
+ * so the split is inferred: `aborted` is attributed to the one deadline this call sets
+ * (`timeoutMs`), because an operator interrupt is indistinguishable from it here, and an
+ * `error` counts as a timeout only when its message says so. Probe P6 is what would replace
+ * the inference with a measurement; until then a laptop on a hotel wifi and a dead endpoint are
+ * separated by a string match, and that is recorded rather than hidden.
+ */
+function classifyCause(result: { stopReason?: string; errorMessage?: string } | undefined): "timeout" | "error" | "shape" {
+	if (result?.stopReason === "aborted") return "timeout";
+	if (result?.stopReason === "error") {
+		return /timed? out|timeout|deadline|etimedout/i.test(result.errorMessage ?? "") ? "timeout" : "error";
+	}
+	// `stop` with an answer that is not the `bool` asked for, or no answer at all.
+	return "shape";
+}
+
+/**
  * What one adjudication concluded.
  *
  * `outcome` is the only field the handler branches on; the rest is what the
@@ -178,6 +195,15 @@ type Verdict = {
 	budget?: "hits" | "turn";
 	cached?: boolean;
 	why?: string;
+	/**
+	 * Why an `unavailable` is unavailable (§2b). A timeout, a 5xx, an unresolvable model and a
+	 * wrong-shaped answer all used to collapse into one `unavailable`, and the timeout gate is
+	 * a rate over timeouts specifically.
+	 */
+	cause?: "timeout" | "error" | "no-model" | "shape";
+	/** Wall time of the `classify()` call, and the wait for a `MAX_CONCURRENT` slot (§2b). */
+	adjudicateMs?: number;
+	queueMs?: number;
 };
 
 /** Shannon entropy of a string, in bits per character. */
@@ -462,11 +488,23 @@ export default function (pi: ExtensionAPI) {
 		// result -- the runtime asserts and its error path dereferences `model.api`.
 		const classifier = ctx.modelRegistry.findOfType("classifier", CLASSIFIER_PROVIDER, CLASSIFIER_MODEL);
 		if (!classifier) {
-			return { outcome: "unavailable", verdict: "unavailable", windows: windows.length, why: "no classifier model" };
+			return {
+				outcome: "unavailable",
+				verdict: "unavailable",
+				windows: windows.length,
+				why: "no classifier model",
+				cause: "no-model",
+			};
 		}
 
 		admittedThisTurn++;
+		// Two clocks, because §2b's latency gate is p95 over adjudicated results and the queue
+		// wait is half of it: with MAX_CONCURRENT at 4, a burst of hits spends real time waiting
+		// for a slot that the `classify()` duration alone would not show.
+		const queued = performance.now();
 		await acquire();
+		const queueMs = Math.round(performance.now() - queued);
+		const startedAt = performance.now();
 		try {
 			const result = await ctx.modelRegistry.classify(
 				classifier,
@@ -475,15 +513,8 @@ export default function (pi: ExtensionAPI) {
 					questions: {
 						secret: {
 							type: "bool",
-							instructions:
-								"`text` contains a credential, private key, token or password value that " +
-								"would grant access if it were sent to a third party.",
-							criteria: {
-								true: "such a value appears",
-								false:
-									"ordinary source, config, hashes, sops ciphertext, certificates and " +
-									"public keys, logs, or documentation",
-							},
+							instructions: CLASSIFIER_INSTRUCTIONS,
+							criteria: CLASSIFIER_CRITERIA,
 						},
 					},
 				},
@@ -502,6 +533,9 @@ export default function (pi: ExtensionAPI) {
 					verdict: "unavailable",
 					windows: windows.length,
 					why: result?.stopReason ?? "no answer",
+					cause: classifyCause(result),
+					adjudicateMs: Math.round(performance.now() - startedAt),
+					queueMs,
 				};
 			}
 			const secret = answer.probability >= CONFIDENCE;
@@ -526,6 +560,8 @@ export default function (pi: ExtensionAPI) {
 				verdict: secret ? "secret" : "clean",
 				windows: windows.length,
 				probability: answer.probability,
+				adjudicateMs: Math.round(performance.now() - startedAt),
+				queueMs,
 			};
 		} finally {
 			release();
@@ -577,11 +613,15 @@ export default function (pi: ExtensionAPI) {
 		const dispatched = dispatchedProvider(ctx);
 		const local = providerIsLocal(dispatched?.provider);
 
+		// Hoisted out of the `try` so the catch can report how far the scan got. A `const` inside
+		// the block is not in scope in the handler that has to log the failure.
+		let hitsSeen = 0;
 		try {
 			const text = textOf(event.content);
 			const started = performance.now();
 			const scan = scanText(text);
 			const ms = Math.round((performance.now() - started) * 1000) / 1000;
+			hitsSeen = scan.hits.length;
 
 			// One entry per gated result, hit or not: "no hit" is the only way a later leak
 			// can be attributed to the prefilter rather than to the classifier. No renderer
@@ -608,15 +648,27 @@ export default function (pi: ExtensionAPI) {
 			if (scan.veto !== undefined || scan.hits.length === 0) return undefined;
 
 			const verdict = await adjudicate(ctx, text, scan.hits);
+			// The withhold is decided here, before the entry is written, because §2b's
+			// false-positive rate is a rate over withheld results and the entry is the only place
+			// it is recorded. Writing the entry first and the outcome later is how the numerator
+			// ends up in a different log from the denominator.
+			const willWithhold = verdict.outcome === "secret" && !local;
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, {
 					tool: event.toolName,
 					windows: verdict.windows,
 					verdict: verdict.verdict,
 					probability: verdict.probability ?? null,
+					// The provider this result would have gone to. On every entry, not only a
+					// withheld one: the false-positive sample has to be reviewable per destination.
+					provider: dispatched?.provider ?? null,
+					...(willWithhold ? { withheld: true } : {}),
 					...(verdict.hits !== undefined ? { hits: verdict.hits } : {}),
 					...(verdict.cached ? { cached: true } : {}),
 					...(verdict.why ? { why: verdict.why } : {}),
+					...(verdict.cause ? { cause: verdict.cause } : {}),
+					...(verdict.adjudicateMs !== undefined ? { adjudicateMs: verdict.adjudicateMs } : {}),
+					...(verdict.queueMs !== undefined ? { queueMs: verdict.queueMs } : {}),
 				});
 			} catch {
 				// Same rule as the scan entry: logging is best effort.
@@ -681,10 +733,24 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				recorded = false;
 			}
+			// The throw path writes an adjudication entry too. Without it the results that never
+			// reached a verdict are absent from the same log their denominator lives in, and every
+			// rate in §2b is computed over a population with the failures quietly removed.
 			try {
-				pi.appendEntry(ADJUDICATE_ENTRY, { tool: event.toolName, windows: 0, verdict: "error" });
+				pi.appendEntry(ADJUDICATE_ENTRY, {
+					tool: event.toolName,
+					windows: 0,
+					verdict: "unavailable",
+					probability: null,
+					provider: dispatched?.provider ?? null,
+					cause: "error",
+					why: "detector threw before a verdict",
+					...(hitsSeen > 0 ? { hits: hitsSeen } : {}),
+					...(recorded ? {} : { taintEntryWritten: false }),
+				});
 			} catch {
-				// The measurement is lost, nothing else.
+				// As everywhere else here: an unwritable log costs neither the ledger entry nor the
+				// withhold.
 			}
 			try {
 				if (!announcedError) {

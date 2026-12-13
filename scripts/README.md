@@ -62,3 +62,28 @@ object per round for parsing.
 - **Per-token latency std**: low variance = steady streaming; spikes mark KV-cache
   misses or re-prefills (common in miss mode).
 - **Effective TPS**: tokens/sec after TTFT; drops as context grows without cache.
+
+---
+
+# scan-log-report
+
+Script: `scan-log-report.mjs` (no dependencies; reads local files only, never the network)
+
+Computes the phase-1 acceptance gate of the pi classifier/taint-routing design over pi session
+JSONL. The detector appends `secret-routing.scan` and `secret-routing.adjudicate` custom entries
+to every session; this reads them and prints the five criteria with their thresholds.
+
+```sh
+./scan-log-report.mjs                      # defaults to $HOME/.pi/agent/sessions
+./scan-log-report.mjs --gate path/to/dir   # exit 1 if a criterion is over threshold
+./scan-log-report.mjs --json               # machine-readable
+./scan-log-report.mjs --labels labels.json # feed back the false-positive verdicts
+```
+
+`labels.json` is a JSON object mapping an adjudicate entry id to `"fp"` or `"tp"`. The
+withholding false-positive rate is a human judgement about a withheld result, so an unlabelled
+sample is reported as **unmeasured, never as zero**. Run without `--labels` first: it prints the
+withheld sample to review, with the ids to key the labels by.
+
+Design doc: `docs/superpowers/specs/2026-12-10-pi-classifier-taint-routing-design.md`, §2b.
+Its writer↔reader contract is under test in `pi-secret-guard-tests.mjs`.

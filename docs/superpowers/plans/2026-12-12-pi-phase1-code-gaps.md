@@ -136,7 +136,7 @@ and the extra work is prefilter-only, in-process, on bytes already in memory.
 Three checks added; **two fail against the old body** (stashed: 302 passed, 2 failed). With the
 fix: 304 passed, 0 failed.
 
-## Task 5 — the four §2b gate fields, and the reader that consumes them
+## Task 5 — the four §2b gate fields, and the reader that consumes them — **DONE 2026-12-12**
 
 §2b's acceptance criteria are currently uncomputable: nothing logs what they are computed
 from. Add to the adjudication entry:
@@ -153,6 +153,37 @@ denominator and the numerator in different logs.
 Then a reader script (`scripts/scan-log-report`, name to be chosen) that computes §2b's five
 criteria over session JSONL. Without an owner and a script, a rate-based gate is a rate
 nobody computes.
+
+**Landed as `scripts/scan-log-report.mjs`.**
+
+What shipped:
+
+- `adjudicateMs` and `queueMs` on every adjudication that made a call. A cached verdict carries
+  neither, because it made no call and waited for no slot.
+- `withheld: true` plus `provider` on the adjudicate entry. The withhold is now decided **before**
+  the entry is written — writing the entry first and the outcome later is how the numerator ends
+  up in a different log from the denominator. `provider` is on every entry, not only a withheld
+  one, so the false-positive sample is reviewable per destination.
+- `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`.
+- the **throw path writes an adjudicate entry too** (`cause: "error"`, `why: "detector threw
+  before a verdict"`). Before this, the results that never reached a verdict were absent from the
+  same log their denominator lives in, and every rate was computed over a population with the
+  failures quietly removed.
+
+**One inference, recorded where it can be found.** `ClassifierResult` has no field distinguishing
+a timeout from another error, so `cause` is derived: `aborted` is attributed to the one deadline
+this call sets (`timeoutMs`), and an `error` counts as a timeout only when its message says so.
+Probe P6 would replace the inference with a measurement; until then a laptop on a hotel wifi and
+a dead endpoint are separated by a string match.
+
+The reader computes all five criteria, prints the withheld sample for labelling, and takes
+verdicts back through `--labels`. An unlabelled sample is **unmeasured, never zero**. `--gate`
+makes the exit status mean the verdict.
+
+Nine checks added; **eight fail against the previous body** (stashed: 305 passed, 8 failed).
+Suite with the fix: 322 passed, 0 failed. The reader's test feeds it entries a live harness
+appended, not a hand-written fixture — the point is the writer↔reader contract, and a fixture
+would pass even if the two disagreed.
 
 ## Task 6 — evidence the design ships without
 

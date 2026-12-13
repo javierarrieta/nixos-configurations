@@ -147,6 +147,14 @@ nothing records that a result was withheld — so **the log fields in the last c
 of this design**, not an implementation detail, and the gate is unfalsifiable until they
 ship.
 
+**They ship as of 2026-12-12**, together with the reader that computes them:
+`scripts/scan-log-report.mjs` reads the session JSONL (default `~/.pi/agent/sessions`), prints
+all five criteria with their thresholds, and takes the false-positive verdicts back through
+`--labels`, because that one is a human judgement about a withheld result and no log can supply
+it. An unlabelled sample is reported as **unmeasured, never as zero** — reading an unreviewed
+sample as a pass would be the most expensive error the gate could make. `--gate` makes the exit
+status mean the verdict, so the gate can be run rather than remembered.
+
 **Phase 1 is accepted when, over at least 20 sessions on the hosts that opt in:**
 
 | Criterion | Threshold | Measured from (new fields marked **+**) |
@@ -154,7 +162,7 @@ ship.
 | Withholding false-positive rate | a labelled weekly sample of ≥ 20 withheld results is reviewed; **≤ 5% false positives** | **+** `withheld: true` and the dispatched provider on the adjudicate entry, plus the sampled verdicts. A clear-follows-withhold ratio is **not** this measure: one clear covers every prior withhold, and the design's recommended response — the pin — writes no clear, so an operator doing the right thing would score zero |
 | Timeout rate | ≤ 1% of hit-bearing results end in a timeout | **+** `cause: "timeout"` on the adjudicate entry, over results with ≥ 1 hit. Today a timeout, a 5xx, an unresolvable model and a wrong-shaped answer all collapse into `unavailable`, and the throw path logs nothing |
 | Added latency | p95 of adjudicated results ≤ 1.0 s | **+** `adjudicateMs` + `queueMs` on the adjudicate entry. Prefilter `ms` is sub-millisecond and would pass this gate vacuously while the WAN round trip and the `MAX_CONCURRENT` queue wait go unrecorded |
-| Veto rate | ≤ 2% of gated results vetoed, with the suppressed hit count logged on each | `veto`, **+** suppressed `hits` (not implemented — §5a) |
+| Veto rate | ≤ 2% of gated results vetoed, with the suppressed hit count logged on each | `veto`, **+** suppressed `hits` and `suppressedSignals` |
 | Per-tool hit rate | recorded per tool and reported before `CONFIDENCE` is changed | `tool`, `hit` |
 
 **The first row is expected to fail, and that is worth stating before phase 1 runs.** §1 and
@@ -1372,7 +1380,9 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
     aggregate to one line per turn), and the derivation never counts them. Retrieval is the
     session file: the entries are `custom` records with `customType`
     `secret-routing.scan` / `secret-routing.adjudicate`, readable with `jq` over the session
-    JSONL. A hard cap, or a sidecar file, is a phase-2 decision taken once the numbers exist —
+    JSONL — and read in practice by `scripts/scan-log-report.mjs`, which computes §2b's five
+    criteria over them. A hard cap, or a sidecar file, is a phase-2 decision taken once the
+    numbers exist —
     and it must be taken before the router ships, because phase 2 adds no logging but inherits
     every entry.
 17. **The re-scan's memory of what it withheld is module state, so a `/reload` starts without
@@ -1669,8 +1679,8 @@ Assertions:
 |---|---|
 | `modules/home-manager/pi/default.nix` | `pi.classifier.baseUrl` and `pi.classifier.apiKey`; the `typesafe` override inside `lib.optionalAttrs`; `route/auto` in `enabledModels` under the same condition; the `enabledModels` filter; `piExtensionNames` |
 | `modules/home-manager/pi/extensions/local-models.ts` | **new file, not yet created**: `localChatModels(ctx)` and `probeCredentials(models)`, extracted from the candidate logic duplicated in `compaction-summarizer.ts`. Imported by the router and the summarizer; **not** by the guard, and not added to `piExtensionNames` — it is a library, not a registered extension |
-| `scripts/scan-log-report` (name to be chosen) | **new deliverable**: the reader that computes §2b's five criteria over session JSONL. Without an owner and a script, a rate-based gate is a rate nobody computes |
-| `modules/home-manager/pi/extensions/secret-routing.ts` | **landed (671 lines)** — detector, to spec. The router half is pending: `registerVirtualModel`, `route()`, `/route-pin`. The verdict memo keys on `hash(windows ‖ served model ‖ prompt ‖ CONFIDENCE)`, and a vetoed result logs its suppressed hits. **Still outstanding, and it is a §6.2 logging gap rather than a §5a one:** the adjudicate entry lacks `adjudicateMs`, `queueMs`, `withheld`, the provider and `cause` |
+| `scripts/scan-log-report.mjs` | **landed 2026-12-12**: the reader that computes §2b's five criteria over session JSONL. Without an owner and a script, a rate-based gate is a rate nobody computes. Its contract with the detector is under test — the test feeds it entries a live harness appended, rather than a fixture that would pass even if the two disagreed |
+| `modules/home-manager/pi/extensions/secret-routing.ts` | **landed (671 lines)** — detector, to spec. The router half is pending: `registerVirtualModel`, `route()`, `/route-pin`. The verdict memo keys on `hash(windows ‖ served model ‖ prompt ‖ CONFIDENCE)`, a vetoed result logs its suppressed hits, and the adjudicate entry carries §2b's fields: `adjudicateMs`, `queueMs`, `withheld`, the dispatched provider, and `cause` on every `unavailable` |
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts` | `dispatchedProvider`; the two-armed derivation — `taintFromTranscript` (conservative, ignores clears) plus `sessionTaint` (branch fold over the three routing customTypes only, no shape replay, reset-aware, memoised incrementally on the `{leaf, index, lastId}` key canonicalised in §3, returns `{ tainted, trigger?, from? }`); one-time heal at `session_start` **by ordering — the last routing entry of either kind predating the shape match, and only when the conservative trigger came from a shape replay** (landed 2026-12-12); three live readers changed to `sessionTaint`; the G6 scope-vs-`piZdrRemoteModels` notify at `session_start` (assertion 33); **`sessionTaintedWithSecrets`, `taintReason` and `taintedFromModel` deleted**, with the taint entry carrying `{ reason, from }`; the clear appends a `secret-routing.clear` entry **and its confirm text, its two notifies and the module header comment are updated** (they currently say the clear cannot survive a restart); `model_select`'s routable target and `previousModel ?? from` revert; `updateStatus` renders the pin as well as the taint; chat-filtered, route-aware `localHint()`. `secretReasonForToolCall` is unchanged, `replay: boolean` and all |
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts`, `readLocalProviders` | **not changed, and the coupling is deliberate**: it is the function that makes `typesafe` "local" (§9 bullet 11). Listed so the next reader finds it |
 | `modules/home-manager/pi/extensions/compaction-summarizer.ts` | **not modified, and that is load-bearing**: it keeps calling `taintFromTranscript`, whose conservative arm ignores `secret-routing.clear`, so a clear cannot un-gate remote compaction. Its `providerIsLocal(ctx.model?.provider)` site is left alone because it asks which provider serves the summarisation call, not which provider the router would select — which under `route/auto` means the summarizer always reads `"route"` as remote. That is recorded in §9 bullet 12, not fixed here. Note also that `localSummarizers()` filters by declared-local provider only, so `typesafe/jev-latest` becomes a summarizer candidate that is **not filtered by model type** (`localSummarizers()` filters on provider membership only). Whether it sorts last on `contextWindow` is **unmeasured**: if it does not, a clean-session compaction sends a transcript digest to the classifier endpoint, which contradicts §9 bullet 7's "holds no chat context". Filter by model type in the phase-2 step or measure it. On a host whose only declared provider is `typesafe` it would be the only candidate, so compaction tries a classifier, fails, and cancels — still the safe direction, since a tainted session's candidate list never contains a remote |
@@ -1816,7 +1826,7 @@ Open questions:
    before the threshold is measured makes the measurement uninterpretable.
 7. **Phase-1 code that is specified and not implemented.** None. All four items closed on
    2026-12-12: `dispatchedProvider`'s `model_change` term, the heal's ordering test, the
-   classifier-carrying memo key, and the suppressed-hit log on a veto. What remains phase-1
-   adjacent is §6.2's **logging** fields on the adjudicate entry (`adjudicateMs`, `queueMs`,
-   `withheld`, provider, `cause`) and the `scripts/scan-log-report` reader — without the reader,
-   §2b's rate gates are rates nobody computes.
+   classifier-carrying memo key, and the suppressed-hit log on a veto. §6.2's other logging
+   fields — `adjudicateMs`, `queueMs`, `withheld`, the dispatched provider, and `cause` on every
+   `unavailable` — and the `scripts/scan-log-report.mjs` reader that consumes them landed the
+   same day, so §2b's gate is now computable end to end.
