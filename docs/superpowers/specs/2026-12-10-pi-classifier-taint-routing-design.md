@@ -447,7 +447,7 @@ settings.enabledModels  --resolved at session start-->  ctx.scopedModels  --> ro
 Two shippable halves, in this order, because the second changes what the first is
 worth:
 
-**Status on this branch, as of 2026-12-12: phase 1 has landed, four parts of it not to
+**Status on this branch, as of 2026-12-12: phase 1 has landed, three parts of it not to
 spec.** `secret-routing.ts` exists (671 lines); the guard carries the two-armed derivation,
 `dispatchedProvider`, the pin entry and the pin footer; the `.sh` exports three extension
 paths; and the harness seams §11 lists exist, except a fake `ctx.scopedModels`. Phase 2 has
@@ -461,19 +461,21 @@ phase-2 work:
 
 | specified | shipped | assertions red until it lands |
 |---|---|---|
-| `dispatchedProvider` = later of last `model_change` and last assistant message (decision 5) | `sops-routing-guard.ts:686-703` reads the last assistant message only; `model_change` appears in two comments and in no code | 8, 25, 26 |
 | the one-time heal is an **ordering** test (§3, §6.4) | `:866` is `if (!hasRoutingEntry(ctx))` — the presence test this document rejects | 23 |
 | the verdict memo key carries the classifier, the prompt and `CONFIDENCE` (decision 18) | `secret-routing.ts:289` keys on the payload hash alone | 31 |
 | a vetoed result still logs its suppressed hits (§6.2, §9 bullet 18) | `:191` returns `hits: []` on a veto, so the scan entry records zero | 32 |
 
-An implementer who reads §5a and stops there will not touch `dispatchedProvider`'s body at
-all, which is why this table is here rather than a footnote.
+**Closed 2026-12-12:** `dispatchedProvider` is now the later of the last `model_change` and
+the last assistant message (decision 5), including at the `tool_call` gate, and assertions
+8, 25 and 26 are green — four of the six checks added for it fail against the previous body.
+A `model_change` naming the router's own provider resolves to unknown rather than falling
+back to the older answer, because the router selects no physical model and the older answer
+could call the session local while the router may dispatch remote.
 
-1. **Detector — LANDED, with the four gaps above.** §6.2 plus the derivation and reader
+1. **Detector — LANDED, with the three gaps above.** §6.2 plus the derivation and reader
    changes it needs. Its live predicate is `dispatchedProvider(ctx)`, which landed with
    phase 1 rather than phase 2 because the guard's own readers needed it regardless of the
-   router — and which ships the assistant-message half only, so the bypass decision 5
-   exists to close is still open in the code. The placeholder's `/route-pin` sentence is
+   router. The placeholder's `/route-pin` sentence is
    phase-2 text and phase 1 ships without it. **Phase 1 does not
    put `route/auto` in `enabledModels`** — with no router registered that pattern matches
    nothing, which is the startup warning decision 14 spends a paragraph avoiding for
@@ -1607,10 +1609,10 @@ Assertions:
 24. `/route-pin local` sends a **clean** session to a local candidate for a `reason: "user"`
     request, and `/route-pin off` returns it to the scope's first remote — the pin is not
     only exercised in the tainted case
-25. `dispatchedProvider` is the later of `model_change` and the last assistant message at
+25. **done 2026-12-12.** `dispatchedProvider` is the later of `model_change` and the last assistant message at
     the `tool_call` gate specifically: switch to remote on a clean session, then issue a
     gated read, and it is refused. This is the assertion that closes round 4's B1
-26. a `model_select` on a clean session followed by a gated read does not admit the read on
+26. **done 2026-12-12.** a `model_select` on a clean session followed by a gated read does not admit the read on
     the strength of a stale assistant message (the same rule, asserted at the gate rather
     than at the helper)
 27. `pi.extraProviders.typesafe` with no key: the detector registers on presence, every hit
@@ -1789,10 +1791,8 @@ Open questions:
 6. **Widening the gated set.** `codemode`, MCP, web fetch and subagent results carry
    arbitrary text today (§9 bullet 9). Blocked on phase 1's numbers, because widening
    before the threshold is measured makes the measurement uninterpretable.
-7. **Phase-1 code that is specified and not implemented.** Four items, listed with the
-   assertion each one keeps red in §5a: the `model_change` term in `dispatchedProvider`, the
-   ordering test in the one-time heal, the classifier-carrying verdict memo key, and the
-   suppressed-hit log on a veto. None is prose; each is an edit to a shipped file plus the
-   assertion that already describes it. They are the first work after this spec, ahead of any
-   phase-2 step, because until they land the document's safety claims about switching and
-   about memo staleness are descriptions of an intention.
+7. **Phase-1 code that is specified and not implemented.** Three items, listed with the
+   assertion each one keeps red in §5a: the ordering test in the one-time heal, the
+   classifier-carrying verdict memo key, and the suppressed-hit log on a veto. None is prose;
+   each is an edit to a shipped file plus the assertion that already describes it. The fourth
+   item — `dispatchedProvider`'s `model_change` term — closed on 2026-12-12.
