@@ -35,7 +35,11 @@
     # doc §6.3), the classifier scores text *about* credentials at 0.93-0.95, above
     # CONFIDENCE = 0.8: a README saying "replace <YOUR_API_KEY> here" and a certificate PEM
     # both read as secrets, and no threshold in 0.5-0.9 changes that. Expect false withholds
-    # on benign content until the criteria text is retuned; the escape is `/route-pin`.
+    # on benign content until the criteria text is retuned. The remedies are the two the
+    # withheld placeholder itself names: `/model` to a local provider and re-read, or
+    # `/secret-guard-clear` once a false positive is confirmed. There is deliberately no
+    # `/route-pin` here -- that command does not exist in phase 1 (design doc §5a), and
+    # naming it as the escape was an error rather than a hint.
     #
     # Chosen over coder-workspace-titan deliberately: that is the daily driver, and a false
     # withhold there costs an agent a confused turn mid-task. The cost here is that the §2b

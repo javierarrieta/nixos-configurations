@@ -465,7 +465,15 @@ worth:
 
 **Status on this branch, as of 2026-12-12: phase 1 has landed to spec.** `secret-routing.ts`
 exists (671 lines); the guard carries the two-armed derivation,
-`dispatchedProvider`, the pin entry and the pin footer; the `.sh` exports three extension
+`dispatchedProvider`, the pin entry type, its reader and the footer that renders it — but
+**nothing creates a pin in phase 1.** No code path appends `secret-routing.pin`, so the reader
+(`sops-routing-guard.ts:829`) and the footer are inert until the command that writes one
+ships. The distinction is not pedantry: `sops-routing-guard.ts:1028` already tells the
+operator to "Run `/route-pin local`, then re-read it". That sentence is gated on
+`ctx.model?.provider === ROUTER_PROVIDER` and so is unreachable while no router is
+registered — but **phase 2 must ship `/route-pin` alongside the router**, or the first
+withhold under `route/auto` points the operator at a command pi will not recognise. The only
+command registered today is `/secret-guard-clear`. The `.sh` exports three extension
 paths; and every harness seam §11 lists exists, including the fake `ctx.scopedModels` that was
 the last one missing. Phase 2 has
 not: no virtual model is registered and `route/auto` is not in `enabledModels`. Each §6
