@@ -2480,6 +2480,12 @@ console.log("\ndetector: a later handler cannot restore what was withheld (asser
 		entriesOf(unrecorded, "secret-routing.taint").length === 0,
 		JSON.stringify(unrecorded.appended().map((e) => e.customType)),
 	);
+	check(
+		"and the entry for that withheld local read says it was withheld",
+		entriesOf(unrecorded, "secret-routing.adjudicate").length === 1 &&
+			entriesOf(unrecorded, "secret-routing.adjudicate")[0].data.withheld === true,
+		JSON.stringify(entriesOf(unrecorded, "secret-routing.adjudicate").map((e) => e.data)),
+	);
 
 	// The mirror: the same failure on a local dispatch whose taint WAS recorded still lets
 	// the content through, because a local model has already read it and the guard now knows.
@@ -2970,16 +2976,18 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 		JSON.stringify(cleanScans.criteria.vetoSuppression),
 	);
 
-	// The sample is what an operator labels from, and the documented order is newest first.
+	// The sample is what an operator labels from, and the documented order is newest first. The
+	// limit is below the entry count on purpose: a truncation that kept the oldest n returned the
+	// same order over three entries and passed.
 	const sampleOrder = secretSample(
 		[
 			{ id: "old", verdict: "secret", timestamp: "2026-12-13T09:00:00.000Z" },
 			{ id: "new", verdict: "secret", timestamp: "2026-12-13T11:00:00.000Z" },
 			{ id: "mid", verdict: "secret", timestamp: "2026-12-13T10:00:00.000Z" },
 		],
-		20,
+		2,
 	).map((entry) => entry.id);
-	check("the labelling sample is newest first", sampleOrder.join(",") === "new,mid,old", sampleOrder.join(","));
+	check("the labelling sample is newest first, and truncates from the old end", sampleOrder.join(",") === "new,mid", sampleOrder.join(","));
 
 	// --- the fail-closed throw path -------------------------------------------------------
 	// `classify()` throwing is the failure the handler's catch exists for, and this path withholds
@@ -3014,6 +3022,25 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 		"a local throw with the taint recorded withholds nothing, and the entry says so",
 		thrownLocalEntry?.data.verdict === "unavailable" && thrownLocalEntry?.data.withheld === undefined,
 		JSON.stringify(thrownLocalEntry?.data),
+	);
+
+	// The normal entry is written before `appendTaint`, and that call is outside the nested try, so
+	// a taint append that throws lands in the outer catch with an adjudication entry already on
+	// record. The catch entry documents the failure; it must not claim a second withhold for the
+	// same result -- `withheld` counts results, not entries.
+	const taintFailedH = detectorHarness(REMOTE);
+	await taintFailedH.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	taintFailedH.setClassifier(CLASSIFIER, classifiedSecret());
+	taintFailedH.failAppend((customType) => customType === "secret-routing.taint");
+	await taintFailedH.result("read", textBlock(SECRET_TEXT));
+	const taintFailedSession = serialize(taintFailedH, "taint-failed.jsonl");
+	const taintFailedEntries = taintFailedSession.entries.filter((e) => e.kind === "secret-routing.adjudicate");
+	check(
+		"a taint append that throws after the verdict is one withhold, not two",
+		taintFailedEntries.length === 2 &&
+			taintFailedEntries.filter((e) => e.data.withheld === true).length === 1 &&
+			summarise([taintFailedSession]).criteria.falsePositiveRate.withheld === 1,
+		JSON.stringify(taintFailedEntries.map((e) => e.data)),
 	);
 
 	// --- the gate itself -----------------------------------------------------------------

@@ -271,7 +271,8 @@ Task 5, because Task 5 is what shipped them.
 The fixtures were the root cause, not a side issue: the sops fixture was `ENC[AES256_GCM,data:abc,
 iv:def]`, which produces zero high-entropy runs, so the test could not see the multiplicity that
 broke the metric. The block now generates ciphertext-shaped blobs and asserts the writer records
-≥ 6 suppressed matches on it. Suite after the corrections: 347 passed, 0 failed.
+≥ 6 suppressed matches on it. Suite after the corrections and the round-2 fixes: 359 passed,
+0 failed.
 
 ## Explicitly not in this plan
 
