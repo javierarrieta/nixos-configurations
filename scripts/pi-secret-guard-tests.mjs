@@ -1808,6 +1808,93 @@ console.log("\ndetector: a classifier that cannot answer (assertion 1)");
 	check("and never taints", entriesOf(missing, "secret-routing.taint").length === 0);
 }
 
+console.log("\ndetector: the §2b gate fields — adjudicateMs, queueMs, withheld, cause");
+{
+	// §2b's three rate gates are unfalsifiable without these. Prefilter `ms` is sub-millisecond,
+	// so a latency gate read off it passes vacuously while the WAN round trip and the queue wait
+	// go unrecorded; and a timeout, a 5xx, an unresolvable model and a wrong-shaped answer all
+	// used to collapse into one `unavailable`.
+	const timed = detectorHarness(REMOTE);
+	await timed.start("startup");
+	timed.setClassifier(CLASSIFIER, classifiedClean());
+	await timed.result("read", textBlock(SECRET_TEXT));
+	{
+		const d = lastAdjudication(timed).data;
+		check(
+			"an adjudication records its own time and its queue wait",
+			typeof d.adjudicateMs === "number" && typeof d.queueMs === "number",
+			JSON.stringify(d),
+		);
+	}
+	await timed.input();
+	await timed.result("read", textBlock(SECRET_TEXT));
+	check(
+		"a cached verdict records neither, because it made no call",
+		lastAdjudication(timed).data.cached === true && lastAdjudication(timed).data.adjudicateMs === undefined,
+		JSON.stringify(lastAdjudication(timed).data),
+	);
+
+	const causeOf = async (result) => {
+		const h = detectorHarness(REMOTE);
+		await h.start("startup");
+		h.setClassifier(CLASSIFIER, result);
+		await h.result("read", textBlock(SECRET_TEXT));
+		return lastAdjudication(h).data.cause;
+	};
+	check(
+		"an abort is a timeout, the one deadline this call sets",
+		(await causeOf({ api: "typesafe-system-one", answers: {}, stopReason: "aborted" })) === "timeout",
+	);
+	check(
+		"an error whose message says so is a timeout",
+		(await causeOf({ api: "typesafe-system-one", answers: {}, stopReason: "error", errorMessage: "request timed out" })) === "timeout",
+	);
+	check(
+		"a 5xx is an error, not a timeout",
+		(await causeOf({ api: "typesafe-system-one", answers: {}, stopReason: "error", errorMessage: "stub: 503" })) === "error",
+	);
+	check(
+		"a stop with the wrong answer shape is neither",
+		(await causeOf({ api: "typesafe-system-one", answers: {}, stopReason: "stop" })) === "shape",
+	);
+	{
+		const h = detectorHarness(REMOTE);
+		await h.start("startup");
+		h.setClassifier(undefined, classifiedClean());
+		await h.result("read", textBlock(SECRET_TEXT));
+		check(
+			"an unresolvable classifier is its own cause",
+			lastAdjudication(h).data.cause === "no-model",
+			JSON.stringify(lastAdjudication(h).data),
+		);
+	}
+
+	// The false-positive rate is a rate over withheld results, so a withhold has to be findable
+	// in the log and attributable to the provider it protected.
+	const w = detectorHarness(REMOTE);
+	// An assistant message naming the remote model, so `dispatchedProvider` resolves rather than
+	// returning unknown -- the field under test is which provider the entry names.
+	await w.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	w.setClassifier(CLASSIFIER, classifiedSecret());
+	await w.result("read", textBlock(SECRET_TEXT));
+	{
+		const d = lastAdjudication(w).data;
+		check(
+			"a withheld result is marked withheld, with the provider it was withheld from",
+			d.withheld === true && d.provider === REMOTE.provider,
+			JSON.stringify(d),
+		);
+	}
+	await w.input();
+	w.setClassifier(CLASSIFIER, classifiedClean());
+	await w.result("read", textBlock(["ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ", "marker: SUPERSECRETMARKER-CLEAN"].join("\n")));
+	check(
+		"a clean verdict is not marked withheld",
+		lastAdjudication(w).data.withheld === undefined && lastAdjudication(w).data.provider === REMOTE.provider,
+		JSON.stringify(lastAdjudication(w).data),
+	);
+}
+
 console.log("\ndetector: the dispatched provider is the later of model_change and the answer (assertions 8, 25, 26)");
 {
 	// Decision 5. A `/model` switch appends a `model_change` and sends no message, so the
@@ -2296,7 +2383,8 @@ console.log("\ndetector: a later handler cannot restore what was withheld (asser
 	);
 	check(
 		"and the ledger records the failure",
-		entriesOf(failing, "secret-routing.adjudicate").some((e) => e.data.verdict === "error") &&
+		entriesOf(failing, "secret-routing.adjudicate").some((e) => e.data.verdict === "unavailable" && e.data.cause === "error") &&
+			entriesOf(failing, "secret-routing.adjudicate").length === 1 &&
 			entriesOf(failing, "secret-routing.taint").length === 1,
 		JSON.stringify(failing.appended().map((e) => e.customType)),
 	);
@@ -2535,6 +2623,79 @@ console.log("\nboth extensions load together (the cross-import resolves under pi
 		loaded.errors.length > 0 && loaded.errors.some((e) => /sops-routing-guard/.test(String(e.error))),
 		JSON.stringify(loaded.errors.map((e) => e.error)),
 	);
+}
+
+console.log("\nscan-log-report: the reader computes §2b over what the detector wrote");
+{
+	// The point of this block is the contract, not the arithmetic: the gate in §2b is only
+	// falsifiable if the script reads the fields the extension actually appends. A hand-written
+	// fixture would pass even if the two disagreed, which is how a rate-based gate becomes a rate
+	// nobody computes.
+	const { summarise, readSession } = await import("./scan-log-report.mjs");
+
+	const h = detectorHarness(REMOTE);
+	await h.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	await h.result("read", textBlock(SECRET_TEXT));
+	h.setClassifier(CLASSIFIER, classifiedClean());
+	await h.input();
+	await h.result("read", textBlock('api_key = "a7"'));
+	await h.input();
+	await h.result("read", textBlock("secrets.yaml: ENC[AES256_GCM,data:abc,iv:def]"));
+
+	const dir = mkdtempSync(join(tmpdir(), "scan-log-"));
+	const file = join(dir, "session.jsonl");
+	const rows = h
+		.appended()
+		.filter((e) => e.customType === "secret-routing.scan" || e.customType === "secret-routing.adjudicate")
+		.map((e, i) => ({ type: "custom", customType: e.customType, id: `e${i}`, data: e.data }));
+	writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n"));
+
+	const session = readSession(file);
+	check("the reader parses the detector's own entries", session.entries.length === rows.length, `${session.entries.length} of ${rows.length}`);
+
+	const s = summarise([session]);
+	check(
+		"it sees every scan and adjudication (the veto adjudicates nothing)",
+		s.scans === 3 && s.adjudications === 2,
+		JSON.stringify({ scans: s.scans, adj: s.adjudications }),
+	);
+	check(
+		"the veto rate is one result in three",
+		Math.abs(s.criteria.vetoRate.value - 1 / 3) < 1e-9 && s.criteria.vetoRate.suppressedHits >= 0,
+		JSON.stringify(s.criteria.vetoRate),
+	);
+	check(
+		"the withheld result is found, with its provider",
+		s.criteria.falsePositiveRate.withheld === 1,
+		JSON.stringify(s.criteria.falsePositiveRate),
+	);
+	check(
+		"an unlabelled sample is unmeasured, never zero",
+		s.criteria.falsePositiveRate.status === "unmeasured" && s.criteria.falsePositiveRate.value === undefined,
+		JSON.stringify(s.criteria.falsePositiveRate),
+	);
+	check(
+		"latency is the classify call plus the queue wait",
+		typeof s.criteria.latencyP95Ms.value === "number" && s.criteria.latencyP95Ms.samples === 2,
+		JSON.stringify(s.criteria.latencyP95Ms),
+	);
+	check("no timeout means a zero rate, not a missing one", s.criteria.timeoutRate.timeouts === 0 && s.criteria.timeoutRate.value === 0, JSON.stringify(s.criteria.timeoutRate));
+	check(
+		"per-tool rates are reported per tool",
+		s.criteria.perToolHitRate.tools.length === 1 && s.criteria.perToolHitRate.tools[0].tool === "read",
+		JSON.stringify(s.criteria.perToolHitRate.tools),
+	);
+
+	// Labelling one withheld result as a false positive must move the number -- and must not be
+	// read as a pass on a sample of one.
+	const labelled = summarise([session], { ...Object.fromEntries(rows.filter((r) => r.data.withheld).map((r) => [r.id, "fp"])) });
+	check(
+		"a labelled false positive is a rate of 100%, not a pass",
+		labelled.criteria.falsePositiveRate.value === 1 && labelled.criteria.falsePositiveRate.status === "insufficient sample",
+		JSON.stringify(labelled.criteria.falsePositiveRate),
+	);
+	rmSync(dir, { recursive: true, force: true });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
