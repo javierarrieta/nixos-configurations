@@ -655,10 +655,13 @@ export default function (pi: ExtensionAPI) {
 			if (scan.veto !== undefined || scan.hits.length === 0) return undefined;
 
 			const verdict = await adjudicate(ctx, text, scan.hits);
-			// The withhold is decided here, before the entry is written, because §2b's
-			// false-positive rate is a rate over withheld results and the entry is the only place
-			// it is recorded. Writing the entry first and the outcome later is how the numerator
-			// ends up in a different log from the denominator.
+			// The withhold is decided here, before the entry is written, because the entry is the only
+			// place a withhold is recorded at all: log it after the outcome and the record of what
+			// changed the transcript ends up in a different log from the decision that changed it.
+			// §2b's false-positive rate is computed over `verdict: "secret"`, not over this field --
+			// `withheld` is absent whenever the dispatch was local, which is every host in this fleet
+			// -- and it is not a subset of that population either: a budget withhold changes the
+			// transcript on a classifier-free decision and carries a different verdict string.
 			const willWithhold = verdict.outcome === "secret" && !local;
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, {
@@ -666,6 +669,11 @@ export default function (pi: ExtensionAPI) {
 					windows: verdict.windows,
 					verdict: verdict.verdict,
 					probability: verdict.probability ?? null,
+					// The prefilter signal that got this result adjudicated. The adjudicate entry is
+					// what the labelling sample prints, and without the signal the operator is asked to
+					// judge "secret or not" with no pointer to what tripped the prefilter -- the content
+					// is deliberately never logged, so this is the only clue available.
+					signal: scan.hit ?? null,
 					// The provider this result would have gone to. On every entry, not only a
 					// withheld one: the false-positive sample has to be reviewable per destination.
 					provider: dispatched?.provider ?? null,

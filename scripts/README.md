@@ -75,15 +75,23 @@ to every session; this reads them and prints the five criteria with their thresh
 
 ```sh
 ./scan-log-report.mjs                      # defaults to $HOME/.pi/agent/sessions
-./scan-log-report.mjs --gate path/to/dir   # exit 1 if a criterion is over threshold
+./scan-log-report.mjs --gate path/to/dir   # exit 1 unless every criterion passed
 ./scan-log-report.mjs --json               # machine-readable
 ./scan-log-report.mjs --labels labels.json # feed back the false-positive verdicts
 ```
 
-`labels.json` is a JSON object mapping an adjudicate entry id to `"fp"` or `"tp"`. The
-withholding false-positive rate is a human judgement about a withheld result, so an unlabelled
-sample is reported as **unmeasured, never as zero**. Run without `--labels` first: it prints the
-withheld sample to review, with the ids to key the labels by.
+`labels.json` is a JSON object mapping `"<session path>#<entry id>"` (or a bare entry id, where
+ids do not collide across the sessions read) to `"fp"` or `"tp"`. The false-positive rate is a
+human judgement about a `verdict: "secret"` adjudication, so an unlabelled sample is reported as
+**unmeasured, never as zero**. Run without `--labels` first: it prints the secret verdicts to
+review — newest first, with the signal that tripped the prefilter and the provider the result
+would have gone to — and the keys to label them by.
+
+Two things the report deliberately does not treat as a pass. `--gate` fails closed: an
+`unmeasured`, `insufficient sample` or `no data` criterion exits 1, because a rate nobody measured
+is not a rate that passed. And a secret verdict answered from the verdict memo is not a second
+observation — re-reading one file four times is one judgement, so cached verdicts are excluded
+from the false-positive denominator and from the sample, and reported separately.
 
 Design doc: `docs/superpowers/specs/2026-12-10-pi-classifier-taint-routing-design.md`, §2b.
 Its writer↔reader contract is under test in `pi-secret-guard-tests.mjs`.

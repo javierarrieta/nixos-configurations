@@ -145,6 +145,8 @@ from. Add to the adjudication entry:
 - `queueMs` — wait for a `MAX_CONCURRENT` slot. (Prefilter `ms` is sub-millisecond; it
   passes the latency gate vacuously.)
 - `withheld: true` plus the dispatched provider — the numerator of the false-positive rate.
+  **Superseded 2026-12-13**; see the addendum. The fields shipped as written; what they *mean*
+  changed.
 - `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`.
 
 The failure path appends one entry per gated result; a throw that writes nothing puts the
@@ -176,14 +178,17 @@ this call sets (`timeoutMs`), and an `error` counts as a timeout only when its m
 Probe P6 would replace the inference with a measurement; until then a laptop on a hotel wifi and
 a dead endpoint are separated by a string match.
 
-The reader computes all five criteria, prints the withheld sample for labelling, and takes
+The reader computes all five criteria, prints the secret-verdict sample for labelling, and takes
 verdicts back through `--labels`. An unlabelled sample is **unmeasured, never zero**. `--gate`
 makes the exit status mean the verdict.
 
 Nine checks added; **eight fail against the previous body** (stashed: 305 passed, 8 failed).
 Suite with the fix: 322 passed, 0 failed. The reader's test feeds it entries a live harness
-appended, not a hand-written fixture — the point is the writer↔reader contract, and a fixture
-would pass even if the two disagreed.
+appended rather than a hand-written fixture — the point is the writer↔reader contract, and a
+fixture would pass even if the two disagreed. **That claim was only half true when written**: the
+remote-dispatch fixture was harness-built, but the local-dispatch and veto fixtures were typed by
+hand, which is what let two of the criteria below be wrong while the suite was green. Corrected
+in the addendum.
 
 ## Task 6 — evidence the design ships without
 
@@ -235,6 +240,35 @@ Carried in spec §9 and §12; each needs an operator call, not an implementation
    `.sort()`, now throws in the test instead of reordering the session's scope for every later
    reader. Seven checks pin the shape; assertions 6, 24 and 28 stay red for the remaining reason —
    no router is registered.
+
+## Addendum — 2026-12-13: two of the criteria this plan defined did not measure what they claimed
+
+A review of the landed reader found three defects, each of which could have been reported as a
+pass on a gate that had not been measured. They are recorded here rather than quietly edited out of
+Task 5, because Task 5 is what shipped them.
+
+1. **Criterion 1 divided by a population that included repeats of one judgement.** The verdict memo
+   answers a re-read of the same bytes with the same verdict and no request, and the handler logs
+   it anyway. Four reads of one file were four `secret` entries and one classifier call, so the
+   ≥ 20-label sample could be satisfied by 20 copies of the same text and the rate computed from
+   n = 1. Cached verdicts are now excluded from the denominator, the timeout and latency rows
+   already excluded them, and the count is reported as `cachedSecrets`.
+2. **`withheld` is not a subset of `verdict: "secret"`.** A budget withhold carries
+   `outcome: "secret"` and so sets `withheld: true`, while its verdict string is `budget exceeded`
+   — a prefilter-volume decision, not a classifier judgement. It is reported beside criterion 1 as
+   `budgetWithholds` and kept out of the classifier's false-positive rate.
+3. **Criterion 4's unit was match occurrences, and ciphertext is mostly matches.** One read of this
+   repo's own `secrets.yaml` records **117 suppressed matches**, so a suppressed-over-seen ratio is
+   dominated by content the veto was right to drop: a veto that discarded a real private key
+   diluted to 1.96% in that population and passed a 2% bar. The criterion is now a **kind** gate —
+   any credential-shaped signal in `suppressedSignals` fails, one event is enough — with the ratio
+   and the match count printed as context. A vetoed scan predating the `suppressed` field is `no
+   data`, and `--gate` now fails closed on `no data` / `unmeasured` / `insufficient sample`.
+
+The fixtures were the root cause, not a side issue: the sops fixture was `ENC[AES256_GCM,data:abc,
+iv:def]`, which produces zero high-entropy runs, so the test could not see the multiplicity that
+broke the metric. The block now generates ciphertext-shaped blobs and asserts the writer records
+≥ 6 suppressed matches on it. Suite after the corrections: 347 passed, 0 failed.
 
 ## Explicitly not in this plan
 
