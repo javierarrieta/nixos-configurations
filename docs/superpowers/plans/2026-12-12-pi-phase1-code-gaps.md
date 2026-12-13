@@ -86,7 +86,7 @@ fails against the presence test** — "a clear that predates the shape match sti
 0 failed. Assertion 23's other clauses — pre-change heals once, second resume heals nothing
 — were already covered and still pass.
 
-## Task 3 — the verdict memo key must carry the classifier, prompt and threshold
+## Task 3 — the verdict memo key must carry the classifier, prompt and threshold — **DONE 2026-12-12**
 
 **Blocker R5-B3 (memo half).** `modules/home-manager/pi/extensions/secret-routing.ts:289`.
 
@@ -100,6 +100,20 @@ result echoes nothing.
 
 Test (assertion 31): a stub whose echoed model differs from the requested alias must not
 reuse a cached verdict.
+
+Fix: the key is `hash(windows ‖ modelTag ‖ instructions ‖ criteria ‖ CONFIDENCE)`, where
+`modelTag` is the last **served** model the memo was keyed against, falling back to the alias
+before the first result arrives. `ClassifierResult.model` is only known after the call, so a
+change invalidates by dropping every entry rather than by re-keying, and the result that
+learned the new name is not memoised under the stale tag. The question text moved out of the
+`classify()` call into constants shared with the key, so rewording it or retuning `CONFIDENCE`
+invalidates the cache instead of silently outliving it.
+
+**Residual, documented in §5a rather than hidden:** the memo is consulted before the call, so a
+mid-session alias repoint is caught on the first non-cached adjudication, not at the swap.
+
+Four checks added. **Two fail against the payload-only key** (stashed: 299 passed, 2 failed);
+with the fix the suite is 301 passed, 0 failed.
 
 ## Task 4 — a vetoed result must still log its suppressed hits
 

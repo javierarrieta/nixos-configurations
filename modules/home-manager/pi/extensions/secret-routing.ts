@@ -81,6 +81,22 @@ const GATED_TOOLS = new Set(["read", "bash", "grep"]);
 // phase 1's scan log, and TIMEOUT_MS from probe P6 (§9 bullet 13). All six are
 // provisional.
 const CONFIDENCE = 0.8; // provisional; the probability of `true`
+
+/**
+ * The one `bool` question, written once. The verdict memo hashes this text (decision 18),
+ * so rewording it invalidates every verdict cached under the old wording. Inlining it in
+ * the `classify()` call would let the key and the call drift apart, which is the failure
+ * the key exists to prevent.
+ */
+const CLASSIFIER_INSTRUCTIONS =
+	"`text` contains a credential, private key, token or password value that " +
+	"would grant access if it were sent to a third party.";
+const CLASSIFIER_CRITERIA = {
+	true: "such a value appears",
+	false:
+		"ordinary source, config, hashes, sops ciphertext, certificates and " +
+		"public keys, logs, or documentation",
+};
 const TIMEOUT_MS = 1500; // one request (maxRetries is 0 -- the two are a pair). Measured
 // round trip 0.40-0.42 s from the workspace and 0.55-0.59 s from a second host, so
 // 2.5-2.7x the slower median; P6's laptop figure decides whether this stays
@@ -91,9 +107,10 @@ const MAX_CONCURRENT = 4; // adjudications in flight at once
 /**
  * Verdict memo size. The classifier is deterministic on this engine (measured
  * 2026-12-11: the same request returned the same probability to all sixteen digits on
- * four calls), so a content hash is a sound key -- but an unbounded map keyed by every
- * byte scanned is a leak with a long session behind it, which is why this is an LRU
- * with a cap rather than a Map that only grows.
+ * four calls), so a content hash is a sound key **for the model that produced it** -- see
+ * `servedModel` below, which is what keeps that qualifier from being decorative. An
+ * unbounded map keyed by every byte scanned is a leak with a long session behind it,
+ * which is why this is an LRU with a cap rather than a Map that only grows.
  */
 const MEMO_LIMIT = 256;
 
@@ -286,8 +303,19 @@ export default function (pi: ExtensionAPI) {
 	let announcedError = false;
 	// One user message is one turn: `input` resets this, `tool_result` spends from it.
 	let admittedThisTurn = 0;
-	// Verdict memo: payload hash -> isSecret, in insertion order so the eviction is LRU.
+	// Verdict memo: hash(windows, served model, prompt text, threshold) -> isSecret, in
+	// insertion order so the eviction is LRU.
 	const memo = new Map<string, boolean>();
+	// The classifier the last cached verdict was produced by, as `provider/model`.
+	//
+	// `jev-latest` is an alias: probe P1 measured it and `jevos-v5` naming one model on one
+	// endpoint, and the design expects the alias to be repointed at a successor. A key built
+	// from the id passed to `findOfType` is therefore unchanged by the very swap decision 18
+	// exists to detect, and a stale "not secret" would be served from the cache with no
+	// request and no log line. The field that moves is `ClassifierResult.model`, which is
+	// only known after the call, so the memo remembers it and drops every entry the moment
+	// it changes.
+	let servedModel: string | undefined;
 	/**
 	 * Withheld results, by `toolCallId`, for the re-scan in `context_with_system`.
 	 *
@@ -381,7 +409,23 @@ export default function (pi: ExtensionAPI) {
 		}
 		const windows = windowsFor(text, hits).slice(0, MAX_WINDOWS);
 		const payload = windows.join("\n---\n");
-		const key = createHash("sha256").update(payload).digest("hex");
+		// Decision 18: the key carries everything that can change the verdict, not just the
+		// bytes. Before this, editing the prompt or retuning CONFIDENCE left every verdict
+		// cached earlier in the session in play, and the session could withhold on a threshold
+		// that no longer exists.
+		const modelTag = servedModel ?? `${CLASSIFIER_PROVIDER}/${CLASSIFIER_MODEL}`;
+		const key = createHash("sha256")
+			.update(
+				[
+					payload,
+					modelTag,
+					CLASSIFIER_INSTRUCTIONS,
+					CLASSIFIER_CRITERIA.true,
+					CLASSIFIER_CRITERIA.false,
+					String(CONFIDENCE),
+				].join("\u0000"),
+			)
+			.digest("hex");
 		const memoized = memoGet(key);
 		if (memoized !== undefined) {
 			// A cached verdict costs no request, so it spends no per-turn slot: the budget
@@ -450,7 +494,22 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 			const secret = answer.probability >= CONFIDENCE;
-			memoSet(key, secret);
+			// The model that answered, falling back to the alias when the result echoes nothing
+			// (the harness stub does, and a provider is not required to). A different answer
+			// means the alias now names another model than the one every cached verdict was
+			// keyed against, so the whole cache goes -- and this result is not re-memoised, because
+			// its own key was built from the tag that just went stale. It costs one adjudication
+			// per session to learn the served name; it buys the invalidation.
+			const served =
+				typeof result.model === "string"
+					? `${result.provider ?? classifier.provider}/${result.model}`
+					: modelTag;
+			if (served !== modelTag) {
+				memo.clear();
+				servedModel = served;
+			} else {
+				memoSet(key, secret);
+			}
 			return {
 				outcome: secret ? "secret" : "clean",
 				verdict: secret ? "secret" : "clean",
@@ -469,6 +528,7 @@ export default function (pi: ExtensionAPI) {
 		announcedError = false;
 		admittedThisTurn = 0;
 		memo.clear();
+		servedModel = undefined;
 		// A detector that failed to load is otherwise indistinguishable from a clean
 		// session: pi logs a failed extension and loads the rest. One line per session
 		// makes the two states different.
