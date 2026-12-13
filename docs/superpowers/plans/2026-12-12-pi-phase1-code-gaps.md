@@ -144,7 +144,7 @@ from. Add to the adjudication entry:
 - `adjudicateMs` — wall time of the `classify()` call.
 - `queueMs` — wait for a `MAX_CONCURRENT` slot. (Prefilter `ms` is sub-millisecond; it
   passes the latency gate vacuously.)
-- `withheld: true` plus the dispatched provider — the numerator of the false-positive rate.
+- `withheld: true` plus the dispatched provider — the denominator of the false-positive rate.
   **Superseded 2026-12-13**; see the addendum. The fields shipped as written; what they *mean*
   changed.
 - `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`.
@@ -253,14 +253,17 @@ Task 5, because Task 5 is what shipped them.
    ≥ 20-label sample could be satisfied by 20 copies of the same text and the rate computed from
    n = 1. Cached verdicts are now excluded from the denominator, the timeout and latency rows
    already excluded them, and the count is reported as `cachedSecrets`.
-2. **`withheld` is not a subset of `verdict: "secret"`.** A budget withhold carries
-   `outcome: "secret"` and so sets `withheld: true`, while its verdict string is `budget exceeded`
-   — a prefilter-volume decision, not a classifier judgement. It is reported beside criterion 1 as
-   `budgetWithholds` and kept out of the classifier's false-positive rate.
+2. **`withheld` is not a subset of `verdict: "secret"`, and a budget verdict is not a subset of
+   `withheld`.** A budget verdict carries `outcome: "secret"` and a verdict string of
+   `budget exceeded` or `turn budget exceeded` — a prefilter-volume decision, not a classifier
+   judgement — and on a local dispatch it sets no `withheld` at all. It is reported beside
+   criterion 1 as `budgetWithholds`, from the verdict string, and kept out of the classifier's
+   false-positive rate.
 3. **Criterion 4's unit was match occurrences, and ciphertext is mostly matches.** One read of this
    repo's own `secrets.yaml` records **117 suppressed matches**, so a suppressed-over-seen ratio is
    dominated by content the veto was right to drop: a veto that discarded a real private key
-   diluted to 1.96% in that population and passed a 2% bar. The criterion is now a **kind** gate —
+   diluted below 1% in that population — one credential among 117 suppressed matches, before the
+   seen hits join the denominator — and passed a 2% bar. The criterion is now a **kind** gate —
    any credential-shaped signal in `suppressedSignals` fails, one event is enough — with the ratio
    and the match count printed as context. A vetoed scan predating the `suppressed` field is `no
    data`, and `--gate` now fails closed on `no data` / `unmeasured` / `insufficient sample`.

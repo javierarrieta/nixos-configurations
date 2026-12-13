@@ -658,10 +658,11 @@ export default function (pi: ExtensionAPI) {
 			// The withhold is decided here, before the entry is written, because the entry is the only
 			// place a withhold is recorded at all: log it after the outcome and the record of what
 			// changed the transcript ends up in a different log from the decision that changed it.
+			// (The fail-closed throw path below is the one other place, and it logs `withheld` too.)
 			// §2b's false-positive rate is computed over `verdict: "secret"`, not over this field --
-			// `withheld` is absent whenever the dispatch was local, which is every host in this fleet
-			// -- and it is not a subset of that population either: a budget withhold changes the
-			// transcript on a classifier-free decision and carries a different verdict string.
+			// `withheld` is absent whenever the dispatch was local, which is the case on the one host
+			// that opts in today -- and it is not a subset of that population either: a budget
+			// decision carries a different verdict string and spends no classifier call.
 			const willWithhold = verdict.outcome === "secret" && !local;
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, {
@@ -761,6 +762,11 @@ export default function (pi: ExtensionAPI) {
 					cause: "error",
 					why: "detector threw before a verdict",
 					...(hitsSeen > 0 ? { hits: hitsSeen } : {}),
+					// The withhold this path is about to perform, recorded on the entry that documents it:
+					// `!local || !recorded` is exactly the condition the return below withholds on, and
+					// without it the highest-severity withhold -- the one taken because the detector could
+					// not decide -- was absent from the population §2b counts.
+					...(!local || !recorded ? { withheld: true } : {}),
 					...(recorded ? {} : { taintEntryWritten: false }),
 				});
 			} catch {

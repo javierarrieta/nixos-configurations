@@ -173,14 +173,19 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 	//    labels over 20 cached copies of one false positive produced `sampleEnough: true` and a
 	//    verdict computed from n=1.
 	//
-	//    `withheld` is reported but is NOT a subset of this population. A budget withhold carries
-	//    `outcome: "secret"` and so sets `withheld: true`, while its verdict string is "budget
-	//    exceeded" -- it changed the transcript on a classifier-free decision, so it is counted
-	//    beside criterion 1 rather than inside it, and `budgetWithholds` keeps it visible.
+	//    `withheld` is reported but is NOT a subset of this population, and neither population is
+	//    the other's subset. A budget decision carries `outcome: "secret"` and a verdict string
+	//    of "budget exceeded" or "turn budget exceeded", so it is excluded here by string -- it is
+	//    a classifier-free decision and no false-positive judgement could explain it. `withheld`
+	//    is `outcome === "secret" && !local`, so on a local dispatch a budget decision sets no
+	//    `withheld` at all; deriving the budget count from `withheld` therefore reported zero on
+	//    every local dispatch -- the case on the host that opts in today -- and left the decision
+	//    visible nowhere. The population is the verdict string, independent of the dispatch, and
+	//    `budgetWithholds` keeps it visible beside criterion 1.
 	const secretVerdicts = adjudications.filter((a) => a.verdict === "secret" && a.cached !== true);
 	const cachedSecrets = adjudications.filter((a) => a.verdict === "secret" && a.cached === true);
 	const withheld = adjudications.filter((a) => a.withheld === true);
-	const budgetWithholds = withheld.filter((a) => a.verdict !== "secret");
+	const budgetWithholds = adjudications.filter((a) => a.verdict === "budget exceeded" || a.verdict === "turn budget exceeded");
 	const labelled = secretVerdicts.filter((a) => labelFor(a) === "fp" || labelFor(a) === "tp");
 	const falsePositives = labelled.filter((a) => labelFor(a) === "fp").length;
 
@@ -311,7 +316,10 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 				vetoed: vetoed.length,
 				vetoRate,
 				status:
-					scans.length === 0
+					// No signal-bearing result is nothing measured, and criteria 2 and 3 answer an empty
+					// denominator with "no data" too. A gate row that printed `pass` over 0 of 0 would be
+					// the same defect class this criterion exists to catch.
+					scans.length === 0 || signalBearingResults === 0
 						? "no data"
 						: vetoesUnattributed > 0
 							? "no data"
@@ -425,7 +433,7 @@ export function main(argv = process.argv.slice(2)) {
 		console.log("");
 		console.log(`1. FP rate among secret verdicts  ${pct(c.falsePositiveRate.value)}  (<= ${pct(c.falsePositiveRate.threshold)})  ${c.falsePositiveRate.status}`);
 		console.log(
-			`     ${c.falsePositiveRate.secretVerdicts} secret verdicts (${c.falsePositiveRate.cachedSecrets} cached re-reads excluded), ${c.falsePositiveRate.withheld} withheld of which ${c.falsePositiveRate.budgetWithholds} by budget rather than classifier, ${c.falsePositiveRate.labelled} labelled of ${c.falsePositiveRate.sampleEnough ? "enough" : `${THRESHOLDS.minSample} needed`}`,
+			`     ${c.falsePositiveRate.secretVerdicts} secret verdicts (${c.falsePositiveRate.cachedSecrets} cached re-reads excluded), ${c.falsePositiveRate.withheld} withheld, budget verdicts ${c.falsePositiveRate.budgetWithholds} (classifier-free, outside the rate), ${c.falsePositiveRate.labelled} labelled of ${c.falsePositiveRate.sampleEnough ? "enough" : `${THRESHOLDS.minSample} needed`}`,
 		);
 		console.log(`2. timeout rate                 ${pct(c.timeoutRate.value)}  (<= ${pct(c.timeoutRate.threshold)})  ${c.timeoutRate.status}`);
 		console.log(`     ${c.timeoutRate.timeouts} timeouts over ${c.timeoutRate.over} hit-bearing adjudications`);
@@ -480,7 +488,9 @@ export function main(argv = process.argv.slice(2)) {
 			console.error(`gate: FAIL - ${reasons.join("; ")}`);
 			return 1;
 		}
-		console.log("gate: PASS - every criterion measured and within threshold");
+		// stderr, like the FAIL line above: `--json` promises stdout is the summary document and
+		// nothing else, and this line used to break JSON.parse on exactly the run that passed.
+		console.error("gate: PASS - every criterion measured and within threshold");
 	}
 	return 0;
 }
