@@ -1,0 +1,83 @@
+# Style Report — `2026-12-10-pi-classifier-taint-routing-design.md` (lines 1–1366)
+
+Mode: REVIEW · Standard: Heilmeier Catechism · Angle: clarity, precision, brevity, objective framing
+
+## Blockers
+
+**1. Two mutually exclusive specifications of the `sessionTaint` memo key.**
+Lines 223–226 (§3, *taint*) vs line 828 (§6.4, export table), with line 1258 (§11) repeating the §6.4 key name.
+§3: "the watermark tracks those and nothing else: a new `toolCall` cannot change the answer". §6.4: "The watermark must cover **message** entries as well as routing entries, or a new `toolCall` shape match is invisible to the cache and the answer goes stale-clean." These are opposite requirements for the same cache, and they imply different implementations. §3 is the one consistent with the section's own decision ("It folds recorded entries only — it does not replay request shapes", line 196) and with assertion 22; §6.4's sentence reads as a leftover from before that decision. The key name in the document (`(leafId, lastFoldedEntryId)`) also matches neither: the shipped memo keys on `{leaf, index, lastId}` (`sops-routing-guard.ts:232`). Recommendation: delete the §6.4 sentence and align the key name with the code in all three places.
+
+**2. Orphan sentence fragment.** Line 593 (§6.2, *Per-turn budget*): a line reading only `covers the cap.` follows the `MAX_CONCURRENT` paragraph. It parses as nothing. Delete or complete it.
+
+**3. §9 bullet 10 contains an unparseable sentence plus an orphan fragment.** Lines 1030–1035. "A tainted session with a dispatched model keeps running with withholding rather than failing **when the previous dispatch is itself among `chosen`**: the fallback re-dispatches that model, with withholding intact, rather than surfacing an error. / `    was already dispatched.`" The bolded clause is inserted into a sentence that no longer reads, and line 1035 is a dangling remnant. Rewrite the bullet as one sentence: the condition, the fallback, the consequence.
+
+**4. Unparseable conditional.** Line 919 (§8, *Two pi profiles*): "still the fallback if this proves phase 1's measured friction proves unacceptable." Two finite verbs, no object. Presumably: "still the fallback if phase 1's measured friction proves unacceptable."
+
+**5. G6's central claim about §9 bullet 5 is false as the document stands.** Lines 100–107 (§2, G6) vs line 995 (§9 bullet 5) vs line 1339 (§12 item 1).
+G6 says the new `session_start` scope warning "is what lets §9 bullet 5 say 'nothing warns' no longer." §9 bullet 5 still ends "A model appended by accident is policy until the operator notices, and nothing warns" (line 995), and §12 item 1 repeats it (line 1339) while also stating "The router does not compare it against `piZdrRemoteModels`". A fresh reader cannot tell whether the warning exists, whether it compares scope against `piZdrRemoteModels`, or whether an accidental `Ctrl+S` append warns. This is the document asserting a property of its own text that its own text contradicts. Recommendation: pick one state and propagate it — either rewrite §9 bullet 5 and §12 item 1 to name the warning and its exact trigger, or drop the clause at lines 106–107.
+
+**6. Three undefined identifiers carry the justification for the two-arm derivation.** Lines 831–833 (§6.4): "the summarizer must stay conservative (C2), the clear must be branch-scoped for the component the operator uses it on (C3), and the hot path must not read the filesystem (C5). A single fold can satisfy any two of those." C2, C3 and C5 appear nowhere else in the document and are not defined in §3. The constraint labels are the entire argument for the design's most consequential structural choice, and the reader has no way to check "any two of those." Recommendation: spell the three constraints out inline, or cite where they are defined (the plan document, if that is their home).
+
+## Major
+
+**7. Header metadata contradicts §10 and §12.** Lines 1–10 vs lines 1167, 1271–1295.
+Header: "Updated: 2026-12-11", "Status: draft, reviewed twice". §10 line 1167 records a source read dated 2026-12-12; §12 describes a completed round-3 pass and a revision made from it. The header understates the document's own state by a full review round. Separately, line 1277 instructs the reader to read "Fixed" rows as "fixed in the round-3 revision" "where the disposition says so" — no disposition row says so, so the instruction is unactionable. And lines 1281–1287 assert that round 3's five blockers "are gone" and call that "the shape of convergence" without listing them, while round 1's 25 rows are listed in full. Recommendation: update the header; add a round-3 column or a short round-3 findings list; drop the interpretive gloss at line 1284.
+
+**8. The same round-trip measurement is stated four times with three different framings.** Lines 57–64 (§1), 508–510 (§6.2 `TIMEOUT_MS` comment), 1058–1062 (§9 bullet 13), 1160–1166 (§10 P6). The four numbers (0.40, 0.42, 0.55, 0.59 s) plus the "2.5–2.7x" ratio are restated each time, and §6.2 justifies the same constant as "~3.6x headroom" from a different denominator. Recommendation: keep the measurement once, in §10 P6; have §1, §6.2 and §9 bullet 13 cite it.
+
+**9. Verbatim duplicated rationale.** Decision 3 (line 287) and §9 bullet 3 (lines 974–979) both contain "Two hatches, and they are not interchangeable" followed by a full explanation of pin vs clear. §6.2 line 641 and §9 bullet 1 lines 959–960 both contain "A prefilter miss is visible as a scan with no hit". §9 bullet 1 states its own logging rationale twice inside one bullet: "every scan logged with its signal, every adjudication logged with its probability" (line 958) and "which is why every scan is logged" (line 960). Recommendation: one canonical statement each, cross-reference elsewhere.
+
+**10. Evidence cited for an unanswered probe.** Line 1009 (§9 bullet 7): "logs no request bodies (probe P7)". P7 is listed as an open probe at line 1141 and has no entry in the "Probe results" block (only P1, P2, P4, P6 report results). The accepted-risk disposition rests on a fact the document elsewhere treats as unverified. Action: **CALIBRATE** — "P7 will confirm; if it logs bodies, this acceptance is void."
+
+**11. P4's completeness claim is contradicted two paragraphs later.** Lines 1167 ("P4 is answered from the source, and there is no remaining question"), 1187 ("no second question survives that read") vs 1189–1192 ("What the source cannot prove is that the extension is *in* that path in a real process"). Also, P4 sits under the heading "Probes the operator runs before the implementation is trusted" (lines 1129–1131) but was not run — it was read. Action: **CALIBRATE** to "answered from the pinned source; live-host confirmation is S6's loaded-set assertion", and either move P4 out of the operator-probe table or retitle the table.
+
+**12. Determinism claimed from four observations, and extended to a conclusion it does not support.** Line 302 (decision 18): "the same request returned `0.9075977819470679` on four calls across two networks, so the classifier is deterministic on this engine and the hash key is sound"; repeated at line 1164. Four identical responses do not establish determinism, and classifier determinism says nothing about whether the memo key (a content hash) is collision-free or covers the fields that matter. Action: **CALIBRATE** to "bit-identical across four calls on this engine", and state the memo-key soundness argument separately.
+
+**13. The 12.7% measurement is stretched past what it measures.** Lines 52–55 (§1) and 940–946 (§8). The figure is a count over 263 tracked files in one worktree; the conclusions drawn are (a) "would blind the agent on about one file read in eight" — a claim about read traffic, not file population; (b) "because they are committed files every one of those hits is a false positive" — committed does not entail non-secret; the real premise is the operator's judgment that committed content is disclosure-approved; (c) line 945 widens to "close to 100% false positives on ordinary repository content", beyond the measured corpus. Action: **CALIBRATE** all three to the measured population and state the false-positive premise as a judgment rather than a consequence of being committed.
+
+**14. Editorial notes about the document's own layout, in the body.** Line 946 (§8): "That number is the row's justification, and it belongs in §1 as well as here" — an instruction to a previous revision, already carried out at line 52. Lines 609–611 (§6.2): "an earlier revision of this document wrongly claimed omitting `usage` erased the tool's token accounting". Lines 700–701 (§6.3): "it is not an empty candidate set and it is not 'unreachable for a routed session'" — refuting a phrase from an earlier revision that no reader has seen. Action: **DROP** from the body; §12 is the only place revision history belongs.
+
+**15. Uncalibrated count for the conservative replay.** Line 227 (§3): "only the conservative replay reads the disk, and it runs twice a session." Its stated call sites are `session_start` and the summarizer (lines 186–188); compaction can fire more than once per session. Action: **CALIBRATE** to "at `session_start` and once per compaction".
+
+**16. Two mutually exclusive "one loosening direction" claims, and a doubled intensifier.** Line 188: shipping a cleared-but-still-secret transcript to a remote summariser is "the one loosening direction the design does not allow". Line 979: `/secret-guard-clear` "is the one loosening direction in the design". Both cannot be unique. Same pattern with "load-bearing": line 120 ("the load-bearing constraint of the whole design") and line 1260 ("not modified, and that is load-bearing"). Recommendation: drop the superlatives and name each constraint plainly.
+
+**17. One referent, six names.** "router allowlist" (240, 328), "the session's resolved scope" (100, 240, 291, 890), `ctx.scopedModels`, "the scope", "the policy" (100, 291, 993, 1339), "candidate set" (§6.3, §12 item 4). Round-1 finding B6 (line 1304) records this as fixed by defining `router allowlist`; the document still alternates, and "the scope is the policy" and "the allowlist is the policy" read as two different claims. Pick one term for the authority and one for the derived candidate list.
+
+**18. §7 has duplicate and self-contradicting rows.** Lines 882–883: "`models.json` unreadable at load" and "`models.json` unreadable" — the second is subsumed by the first. Lines 887–888: two rows for the no-candidate / no-previous corner, both ending "the documented corner". Line 882 also contradicts itself inside one cell: "there is no announce: ... and nothing else can tell" followed by "warned once at `session_start`". Merge the pairs and resolve the clause.
+
+**19. Stale paragraph in §6.4.** Line 813: "`taintedFromModel` is set from the **dispatched** model, not from `ctx.model`" — but line 776 states `taintedFromModel` moves into the entry as `data.from`, and line 1258 (§11) lists it as deleted. The paragraph describes state the design removes. Rewrite in terms of `data.from`.
+
+**20. Contradictory slogans for the same design choice.** Line 380 (§5a): "which is the argument for one derivation over two" vs line 831 (§6.4): "Two arms, not one derivation". Both are the document's summary of the same decision. Use one phrasing.
+
+**21. Stale vocabulary in §6.5.** Line 867: "the router, which calls the guard's getters at request time" — decision 4 (line 290) rejects exporting setters and getters from the guard as unworkable under jiti with `moduleCache: false`. The router calls the derivation, not getters.
+
+**22. Sentence with no object, and an undecided scope question.** Lines 1128–1129 (§10): "no assertion may touch the network; the suite already enforces." Enforces it how — an existing guard in the harness, a lint, a convention? The claim about the suite is unevidenced and the sentence is incomplete. Lines 1126–1128 then say a load smoke test is required and that "2026-12-02 §12 item 4 asks for one in CI", while the plan extends the local `.mjs`; whether CI is in scope is left undecided. Action: name the mechanism, and state whether CI placement is in or out of scope.
+
+**23. Unparseable clause in §6.3.** Lines 745–747: "Neither surface is right in phase 1 only because no virtual model is registered yet; this is the first thing the router's own step has to land alongside it." The second clause has no parseable subject-complement relation. Rewrite as: "In phase 1 both surfaces are correct only because no virtual model is registered; the router's own step must land this change in the same commit."
+
+## Nits
+
+24. **Forward references before definition.** `G3`/`G4` used at lines 33 and 47, before §2 defines them; "taint" at line 27, before §3; "gated tool result" at line 93, before the gated set is identified at line 294 (via 2026-12-02 decision 8); "live readers" at line 88, before §6.4 line 766 names the three; "heal" introduced at line 208 and reused at 793, 1068, 1210 with no definition at first use. Add a one-line gloss at first use or reorder.
+25. **Bold overuse.** Argumentative clauses are bolded at lines 66, 100, 186, 202, 208, 287, 745, 831, 941, 1167 and throughout the decision table. When every contrast is emphasised, none is scannable; reserve bold for §3 term names.
+26. **Self-evaluating prose.** Line 103 "What makes G6 honest rather than merely worded is one `session_start` warning"; line 120 "This is the load-bearing constraint of the whole design"; line 1284 "which is the shape of convergence". State the mechanism, drop the verdict on the writing.
+27. **Hyperbole.** Line 424: the Nix store "keeps every copy forever" — it is garbage-collectible. **CALIBRATE** to "keeps every past copy until the store is garbage-collected".
+28. **Cryptic ellipsis.** Line 471: "that requires a filter in the derivation, not care:". Say what the alternative is, or drop.
+29. **Over-claim.** Line 683: "the previously dispatched model, which by definition resolved" — it resolved when it was dispatched; credentials may have failed since. **CALIBRATE**.
+30. Line 791: "asserted by 20" — write "assertion 20".
+31. Line 1062: "keep 1500 while the logged p95 stays under ~0.75 s" — 0.75 s is not derived; state the basis (half the deadline) and drop the tilde.
+32. Lines 1083–1086: "a 1,000-tool-call session adds roughly 1,500 custom entries" — the arithmetic is not shown, and scans fire only on gated results while adjudications fire only on hits, so 1,500 is an unexplained midpoint. Show the bound. Same passage: three stacked "which" clauses ("which the session file carries, which `getBranch()` returns, and which every branch re-walk touches").
+33. Line 287 "A 79% classifier" vs lines 258, 934, 961 "79.6%" — inconsistent rounding of one figure.
+34. Line 1289 "tens of milliseconds on a CPU" vs line 60 "28-130 ms of CPU" — 130 ms is not tens of milliseconds.
+35. Line 289 "dead on arrival" — colloquial; "unusable from the first request" is the fact.
+36. Line 97 "taint moves the session to a self-hosted model by itself" — "automatically, with no operator action".
+37. Line 1167 "Read 2026-12-12" postdates the header's "Updated: 2026-12-11" (see finding 7).
+38. Assertion numbering: `12a` at line 1218 sits among bare integers 1–24, and §9 bullet 18 (line 1110) is separated from bullet 17 by a blank line unlike every other item in that list.
+39. §11 line 1258 is a single ~700-character table cell with nine semicolon-separated changes; the table stops being scannable. Move that row's content to a bulleted sub-list.
+40. §6.2 placeholder (lines 618–627) presents the phase-2 `/route-pin` sentence unlabelled, while §5a lines 378–380 state that sentence is phase-2 text and phase 1 ships without it. Mark the phase-2 sentence inline.
+41. Line 1100 (§9 bullet 17): "every ordinary request stays gated" — the placeholder keeps the *content* withheld; "stays gated" is a different claim.
+42. Line 630: "The remedy is addressed to the operator, because a model cannot change its own model" — the precise fact is that the assistant has no way to switch the session's model.
+
+## Coverage note
+
+Full document audited (lines 1–1366, three read passes). Context files were consulted only for claims my findings depend on: the shipped fail-closed states behind line 202 (confirmed at `sops-routing-guard.ts:654-657`, so that claim is calibrated and is not reported), and the memo key behind finding 1 (`sops-routing-guard.ts:229-232`). I did not audit the implementation otherwise, and I did not read the plan document, so finding 6's pointer to where C2/C3/C5 might be defined is unverified.
