@@ -1737,6 +1737,27 @@ console.log("\ndetector: load-time gate and the scan log");
 		JSON.stringify(lastScan(on).data),
 	);
 
+	// Assertion 32. A veto returns before the hits are evaluated, so if it logs zero the scan
+	// entry reads "no evidence of a problem" at every true rate and the trade the veto set makes
+	// -- disclosure of secret-shaped content -- is unmeasurable. Count and signal names only.
+	const vetoCalls = on.classifierCalls().length;
+	await on.result("read", textBlock("secrets.yaml: ENC[AES256_GCM,data:abc,iv:def]\n# the api_key field lives in this file"));
+	{
+		const d = lastScan(on).data;
+		check(
+			"a veto records the hits it suppressed",
+			d.veto === "sops-ciphertext" && d.hits === 0 && d.suppressed === 1 && d.suppressedSignals.includes("api-key"),
+			JSON.stringify(d),
+		);
+		check("and still costs no adjudication", on.classifierCalls().length === vetoCalls, `calls=${on.classifierCalls().length}`);
+	}
+	await on.result("read", textBlock("nothing to see"));
+	check(
+		"a clean result suppresses nothing",
+		lastScan(on).data.suppressed === 0 && lastScan(on).data.suppressedSignals.length === 0,
+		JSON.stringify(lastScan(on).data),
+	);
+
 	await on.result("read", [{ type: "image", data: "AAAA", mimeType: "image/png" }]);
 	check(
 		"an image block is not scanned at all",

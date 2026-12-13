@@ -115,7 +115,7 @@ mid-session alias repoint is caught on the first non-cached adjudication, not at
 Four checks added. **Two fail against the payload-only key** (stashed: 299 passed, 2 failed);
 with the fix the suite is 301 passed, 0 failed.
 
-## Task 4 — a vetoed result must still log its suppressed hits
+## Task 4 — a vetoed result must still log its suppressed hits — **DONE 2026-12-12**
 
 **Blocker R5-B3 (log half).** `secret-routing.ts:191` returns `hits: []` on a veto, so the
 scan entry records zero.
@@ -126,6 +126,15 @@ unmeasurable. Record **count and signal names only** — no content, no adjudica
 taint.
 
 Test (assertion 32).
+
+Fix: `scanText` collects hits **before** the veto branches return, via a new `collectHits`
+helper, and the veto branches return them as `suppressed`. The scan entry gains `suppressed`
+(count) and `suppressedSignals` (deduped, sorted names) on every result — zero and empty when
+there is no veto. No content, no adjudication, no taint: a veto still spends no classifier call,
+and the extra work is prefilter-only, in-process, on bytes already in memory.
+
+Three checks added; **two fail against the old body** (stashed: 302 passed, 2 failed). With the
+fix: 304 passed, 0 failed.
 
 ## Task 5 — the four §2b gate fields, and the reader that consumes them
 
