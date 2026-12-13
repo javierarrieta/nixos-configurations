@@ -11,7 +11,7 @@
  * `~/.pi/agent/sessions`) or at individual `.jsonl` files.
  *
  * It reports the five criteria and says which are computable. The first one is not computable
- * from the log alone -- a false positive is a human judgement about a withheld result -- so
+ * from the log alone -- a false positive is a human judgement about a secret verdict -- so
  * this prints the sample to review and takes the verdicts back through `--labels`.
  *
  * `--gate` makes it a gate: exit 1 when a computable criterion is over threshold or there are
@@ -29,7 +29,12 @@ export const THRESHOLDS = {
 	falsePositiveRate: 0.05,
 	timeoutRate: 0.01,
 	latencyP95Ms: 1000,
-	vetoRate: 0.02,
+	/**
+	 * Share of secret-shaped signals a veto threw away rather than adjudicated -- NOT how often
+	 * a veto fired. A veto on a sops file containing nothing else suppressed no evidence and
+	 * cost nothing; counting it against the gate punishes the vetoes that are working.
+	 */
+	vetoSuppression: 0.02,
 	minSessions: 20,
 	minSample: 20,
 };
@@ -93,8 +98,8 @@ function rate(numerator, denominator) {
 /**
  * Compute §2b's five criteria over parsed sessions.
  *
- * `labels` maps an adjudicate entry id to `"fp"` or `"tp"` -- the human verdict on a withheld
- * result. Without it criterion 1 is reported as unmeasured rather than as zero: an unreviewed
+ * `labels` maps an adjudicate entry id to `"fp"` or `"tp"` -- the human verdict on a secret
+ * verdict. Without it criterion 1 is reported as unmeasured rather than as zero: an unreviewed
  * sample is not a passing rate, and reading it as one would be the most expensive mistake this
  * script could make.
  */
@@ -119,10 +124,17 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 		if (counted) sessionsWithData.add(session.file);
 	}
 
-	// 1. Withholding false-positive rate. Only a withheld result can be a false positive here,
-	//    and only a human says which one was.
+	// 1. False-positive rate over SECRET VERDICTS. The detector's claim is "this carries a
+	//    secret"; that is what a human labels. It used to be a rate over withheld results, and
+	//    that denominator is unreachable on a local model: `willWithhold = secret && !local`, so
+	//    a host whose dispatched provider is self-hosted records zero withheld however many
+	//    false positives it produces -- measured 2026-12-13 on a laptop running halogen, two
+	//    false `secret` verdicts and a `withheld` count of zero, which the criterion reported as
+	//    "unmeasured" forever. `withheld` stays reported: it is the subset that actually changed
+	//    the transcript.
+	const secretVerdicts = adjudications.filter((a) => a.verdict === "secret");
 	const withheld = adjudications.filter((a) => a.withheld === true);
-	const labelled = withheld.filter((a) => labels[a.id] === "fp" || labels[a.id] === "tp");
+	const labelled = secretVerdicts.filter((a) => labels[a.id] === "fp" || labels[a.id] === "tp");
 	const falsePositives = labelled.filter((a) => labels[a.id] === "fp").length;
 
 	// 2. Timeout rate, over hit-bearing results. An adjudication with no `hits` field was a
@@ -137,8 +149,15 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 		.map((a) => a.adjudicateMs + (a.queueMs ?? 0))
 		.sort((x, y) => x - y);
 
-	// 4. Veto rate, with the suppressed hits the veto threw away.
+	// 4. What the veto discarded. The rate that matters is not how often a veto fired -- one on a
+	//    sops file with nothing else in it suppressed zero evidence -- but how much of the
+	//    prefilter's work it threw away. The denominator is every signal the prefilter saw: the
+	//    hits on results that went on to adjudicate, plus the hits a veto suppressed. A vetoed
+	//    scan records `hits: 0` and its discarded count in `suppressed`, so the two terms do not
+	//    overlap.
 	const vetoed = scans.filter((s) => s.veto !== null && s.veto !== undefined);
+	const suppressedHits = vetoed.reduce((sum, s) => sum + (s.suppressed ?? 0), 0);
+	const seenHits = scans.reduce((sum, s) => sum + (s.hits ?? 0), 0);
 	const suppressedSignals = new Map();
 	for (const scan of vetoed) {
 		for (const signal of scan.suppressedSignals ?? []) {
@@ -158,6 +177,7 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 	}
 
 	const vetoRate = rate(vetoed.length, scans.length);
+	const vetoSuppression = rate(suppressedHits, seenHits + suppressedHits);
 	const timeoutRate = rate(timeouts.length, hitBearing.length);
 	const falsePositiveRate = rate(falsePositives, labelled.length);
 	const p95 = percentile(latencies, 0.95);
@@ -176,6 +196,7 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 			falsePositiveRate: {
 				value: falsePositiveRate,
 				threshold: thresholds.falsePositiveRate,
+				secretVerdicts: secretVerdicts.length,
 				withheld: withheld.length,
 				labelled: labelled.length,
 				sampleEnough: labelled.length >= thresholds.minSample,
@@ -202,13 +223,16 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 				p50: percentile(latencies, 0.5),
 				status: p95 === undefined ? "no data" : p95 <= thresholds.latencyP95Ms ? "pass" : "fail",
 			},
-			vetoRate: {
-				value: vetoRate,
-				threshold: thresholds.vetoRate,
-				vetoed: vetoed.length,
-				suppressedHits: vetoed.reduce((sum, s) => sum + (s.suppressed ?? 0), 0),
+			vetoSuppression: {
+				value: vetoSuppression,
+				threshold: thresholds.vetoSuppression,
+				suppressedHits,
+				signals: seenHits + suppressedHits,
 				suppressedSignals: Object.fromEntries([...suppressedSignals].sort()),
-				status: vetoRate === undefined ? "no data" : vetoRate <= thresholds.vetoRate ? "pass" : "fail",
+				// Context only. A high veto rate with nothing suppressed is a working veto.
+				vetoed: vetoed.length,
+				vetoRate,
+				status: vetoSuppression === undefined ? "no data" : vetoSuppression <= thresholds.vetoSuppression ? "pass" : "fail",
 			},
 			perToolHitRate: {
 				tools: [...perTool.values()]
@@ -219,10 +243,10 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 	};
 }
 
-/** The withheld results to review, newest first, as lines a human can label. */
-export function withheldSample(summary, adjudications, limit) {
-	const withheld = adjudications.filter((a) => a.withheld === true);
-	return withheld.slice(-limit).reverse();
+/** The secret verdicts to review, newest first, as lines a human can label. */
+export function secretSample(adjudications, limit) {
+	const secret = adjudications.filter((a) => a.verdict === "secret");
+	return secret.slice(-limit).reverse();
 }
 
 function pct(value) {
@@ -251,9 +275,9 @@ Paths default to $HOME/.pi/agent/sessions.
 
   --json            emit the summary as JSON instead of a table
   --labels <file>   JSON map of adjudicate entry id -> "fp" | "tp" (the human verdict
-                    on a withheld result). Without it the false-positive rate is
+                    on a secret verdict). Without it the false-positive rate is
                     reported as unmeasured, never as zero.
-  --sample <n>      withheld results to print for labelling (default ${THRESHOLDS.minSample})
+  --sample <n>      secret verdicts to print for labelling (default ${THRESHOLDS.minSample})
   --gate            exit 1 if a computable criterion is over threshold, or there are
                     fewer than ${THRESHOLDS.minSessions} sessions with detector data
   -h, --help        this text
@@ -298,9 +322,9 @@ export function main(argv = process.argv.slice(2)) {
 		console.log(`entries:  ${summary.scans} scans, ${summary.adjudications} adjudications`);
 		if (summary.sessions.malformedLines) console.log(`          (${summary.sessions.malformedLines} malformed lines skipped)`);
 		console.log("");
-		console.log(`1. withholding false positives  ${pct(c.falsePositiveRate.value)}  (<= ${pct(c.falsePositiveRate.threshold)})  ${c.falsePositiveRate.status}`);
+		console.log(`1. false positives in secret    ${pct(c.falsePositiveRate.value)}  (<= ${pct(c.falsePositiveRate.threshold)})  ${c.falsePositiveRate.status}`);
 		console.log(
-			`     ${c.falsePositiveRate.withheld} withheld, ${c.falsePositiveRate.labelled} labelled of ${c.falsePositiveRate.sampleEnough ? "enough" : `${THRESHOLDS.minSample} needed`}`,
+			`     ${c.falsePositiveRate.secretVerdicts} secret verdicts (${c.falsePositiveRate.withheld} withheld), ${c.falsePositiveRate.labelled} labelled of ${c.falsePositiveRate.sampleEnough ? "enough" : `${THRESHOLDS.minSample} needed`}`,
 		);
 		console.log(`2. timeout rate                 ${pct(c.timeoutRate.value)}  (<= ${pct(c.timeoutRate.threshold)})  ${c.timeoutRate.status}`);
 		console.log(`     ${c.timeoutRate.timeouts} timeouts over ${c.timeoutRate.over} hit-bearing adjudications`);
@@ -308,8 +332,10 @@ export function main(argv = process.argv.slice(2)) {
 			`3. added latency p95            ${c.latencyP95Ms.value ?? "n/a"} ms  (<= ${c.latencyP95Ms.threshold} ms)  ${c.latencyP95Ms.status}`,
 		);
 		console.log(`     p50 ${c.latencyP95Ms.p50 ?? "n/a"} ms over ${c.latencyP95Ms.samples} adjudications (classify + queue wait)`);
-		console.log(`4. veto rate                    ${pct(c.vetoRate.value)}  (<= ${pct(c.vetoRate.threshold)})  ${c.vetoRate.status}`);
-		console.log(`     ${c.vetoRate.vetoed} vetoed results suppressed ${c.vetoRate.suppressedHits} hits: ${JSON.stringify(c.vetoRate.suppressedSignals)}`);
+		console.log(`4. veto suppression           ${pct(c.vetoSuppression.value)}  (<= ${pct(c.vetoSuppression.threshold)})  ${c.vetoSuppression.status}`);
+		console.log(
+			`     ${c.vetoSuppression.suppressedHits} of ${c.vetoSuppression.signals} signals discarded by ${c.vetoSuppression.vetoed} vetoes (veto rate ${pct(c.vetoSuppression.vetoRate)}): ${JSON.stringify(c.vetoSuppression.suppressedSignals)}`,
+		);
 		console.log("5. per-tool hit rate            reported, not gated");
 		for (const row of c.perToolHitRate.tools) {
 			console.log(`     ${row.tool.padEnd(12)} ${pct(row.rate)} of ${row.scans} results (${row.hits} hits)`);
@@ -317,9 +343,9 @@ export function main(argv = process.argv.slice(2)) {
 		if (!summary.sessions.enough) {
 			console.log(`\nnot enough data: ${summary.sessions.withDetectorData} sessions with detector data, ${THRESHOLDS.minSessions} required.`);
 		}
-		if (c.falsePositiveRate.status === "unmeasured" && withheldSample(summary, adjudications, options.sample).length > 0) {
-			console.log("\nwithheld results to label (write {\"<id>\": \"fp\"|\"tp\"} and pass --labels):");
-			for (const entry of withheldSample(summary, adjudications, options.sample)) {
+		if (c.falsePositiveRate.status === "unmeasured" && secretSample(adjudications, options.sample).length > 0) {
+			console.log("\nsecret verdicts to label (write {\"<id>\": \"fp\"|\"tp\"} and pass --labels):");
+			for (const entry of secretSample(adjudications, options.sample)) {
 				console.log(`  ${entry.id}  ${entry.tool}  provider=${entry.provider ?? "unknown"}  p=${entry.probability ?? "?"}`);
 			}
 		}
@@ -327,7 +353,7 @@ export function main(argv = process.argv.slice(2)) {
 
 	if (options.gate) {
 		const c = summary.criteria;
-		const failing = [c.falsePositiveRate, c.timeoutRate, c.latencyP95Ms, c.vetoRate].filter(
+		const failing = [c.falsePositiveRate, c.timeoutRate, c.latencyP95Ms, c.vetoSuppression].filter(
 			(row) => row.status === "fail" || row.status === "insufficient sample" || row.status === "unmeasured",
 		);
 		if (!summary.sessions.enough || failing.length > 0) return 1;

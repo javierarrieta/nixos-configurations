@@ -2738,9 +2738,14 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 		JSON.stringify({ scans: s.scans, adj: s.adjudications }),
 	);
 	check(
-		"the veto rate is one result in three",
-		Math.abs(s.criteria.vetoRate.value - 1 / 3) < 1e-9 && s.criteria.vetoRate.suppressedHits >= 0,
-		JSON.stringify(s.criteria.vetoRate),
+		"a veto that discarded nothing passes, even at a 1-in-3 veto rate",
+		s.criteria.vetoSuppression.value === 0 && s.criteria.vetoSuppression.status === "pass" && s.criteria.vetoSuppression.vetoed === 1,
+		JSON.stringify(s.criteria.vetoSuppression),
+	);
+	check(
+		"secret verdicts are the denominator, withheld reported beside them",
+		s.criteria.falsePositiveRate.secretVerdicts === 1 && s.criteria.falsePositiveRate.withheld === 1,
+		JSON.stringify(s.criteria.falsePositiveRate),
 	);
 	check(
 		"the withheld result is found, with its provider",
@@ -2764,13 +2769,55 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 		JSON.stringify(s.criteria.perToolHitRate.tools),
 	);
 
-	// Labelling one withheld result as a false positive must move the number -- and must not be
+	// Labelling one secret verdict as a false positive must move the number -- and must not be
 	// read as a pass on a sample of one.
-	const labelled = summarise([session], { ...Object.fromEntries(rows.filter((r) => r.data.withheld).map((r) => [r.id, "fp"])) });
+	const labelled = summarise([session], { ...Object.fromEntries(rows.filter((r) => r.data.verdict === "secret").map((r) => [r.id, "fp"])) });
 	check(
 		"a labelled false positive is a rate of 100%, not a pass",
 		labelled.criteria.falsePositiveRate.value === 1 && labelled.criteria.falsePositiveRate.status === "insufficient sample",
 		JSON.stringify(labelled.criteria.falsePositiveRate),
+	);
+
+	// The case measured 2026-12-13 on a laptop whose dispatched provider was local: two `secret`
+	// verdicts, and because `willWithhold = secret && !local` neither carries a `withheld` field.
+	// Criterion 1 used to take withheld as its denominator, so it reported "unmeasured" here --
+	// permanently, on any host that stays on a self-hosted model, which is every host in the fleet.
+	const localSession = {
+		file: "local.jsonl",
+		malformed: 0,
+		entries: [
+			{ kind: "secret-routing.scan", id: "s1", data: { tool: "read", hits: 1, hit: "api-key", veto: null, suppressed: 0 } },
+			{ kind: "secret-routing.adjudicate", id: "a1", data: { tool: "read", verdict: "secret", probability: 0.9361, provider: "llm01-halogen", adjudicateMs: 1042, queueMs: 0 } },
+			{ kind: "secret-routing.scan", id: "s2", data: { tool: "read", hits: 1, hit: "ssh-public-key", veto: null, suppressed: 0 } },
+			{ kind: "secret-routing.adjudicate", id: "a2", data: { tool: "read", verdict: "secret", probability: 0.9256, provider: "llm01-halogen", adjudicateMs: 1012, queueMs: 0 } },
+		],
+	};
+	const localUnlabelled = summarise([localSession]);
+	check(
+		"a local dispatch's secret verdicts are counted even with nothing withheld",
+		localUnlabelled.criteria.falsePositiveRate.secretVerdicts === 2 && localUnlabelled.criteria.falsePositiveRate.withheld === 0,
+		JSON.stringify(localUnlabelled.criteria.falsePositiveRate),
+	);
+	const localLabelled = summarise([localSession], { a1: "fp", a2: "fp" });
+	check(
+		"and they are labelable: two false positives on a local model is a rate, not 'unmeasured'",
+		localLabelled.criteria.falsePositiveRate.value === 1 && localLabelled.criteria.falsePositiveRate.labelled === 2,
+		JSON.stringify(localLabelled.criteria.falsePositiveRate),
+	);
+
+	// The other half of the veto change: the gate is what the veto threw away, not how often it
+	// fired. Four discarded signals out of four is a total recall loss and must fail.
+	const loss = summarise([
+		{
+			file: "loss.jsonl",
+			malformed: 0,
+			entries: [{ kind: "secret-routing.scan", id: "v1", data: { tool: "read", hits: 0, hit: null, veto: "sops-ciphertext", suppressed: 4, suppressedSignals: ["api-key", "token-assignment"] } }],
+		},
+	]);
+	check(
+		"a veto that discarded real signals fails",
+		loss.criteria.vetoSuppression.value === 1 && loss.criteria.vetoSuppression.status === "fail",
+		JSON.stringify(loss.criteria.vetoSuppression),
 	);
 	rmSync(dir, { recursive: true, force: true });
 }

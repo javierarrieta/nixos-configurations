@@ -150,7 +150,7 @@ ship.
 **They ship as of 2026-12-12**, together with the reader that computes them:
 `scripts/scan-log-report.mjs` reads the session JSONL (default `~/.pi/agent/sessions`), prints
 all five criteria with their thresholds, and takes the false-positive verdicts back through
-`--labels`, because that one is a human judgement about a withheld result and no log can supply
+`--labels`, because that one is a human judgement about a secret verdict and no log can supply
 it. An unlabelled sample is reported as **unmeasured, never as zero** — reading an unreviewed
 sample as a pass would be the most expensive error the gate could make. `--gate` makes the exit
 status mean the verdict, so the gate can be run rather than remembered.
@@ -159,10 +159,10 @@ status mean the verdict, so the gate can be run rather than remembered.
 
 | Criterion | Threshold | Measured from (new fields marked **+**) |
 |---|---|---|
-| Withholding false-positive rate | a labelled weekly sample of ≥ 20 withheld results is reviewed; **≤ 5% false positives** | **+** `withheld: true` and the dispatched provider on the adjudicate entry, plus the sampled verdicts. A clear-follows-withhold ratio is **not** this measure: one clear covers every prior withhold, and the design's recommended response — the pin — writes no clear, so an operator doing the right thing would score zero |
+| False-positive rate among secret verdicts | a labelled weekly sample of ≥ 20 `verdict: "secret"` adjudications is reviewed; **≤ 5% false positives** | **+** the dispatched provider on the adjudicate entry, plus the sampled verdicts. **The denominator changed 2026-12-13:** it was withheld results, but `willWithhold = secret && !local`, so a host whose dispatched provider is self-hosted — which is every host in this fleet today — records zero withheld however many false positives it produces, and this row could never leave *unmeasured*. `withheld` is still logged and still reported, as the subset that actually changed the transcript. A clear-follows-withhold ratio is **not** this measure: one clear covers every prior withhold, and the design's recommended response — the pin — writes no clear, so an operator doing the right thing would score zero |
 | Timeout rate | ≤ 1% of hit-bearing results end in a timeout | **+** `cause: "timeout"` on the adjudicate entry, over results with ≥ 1 hit. Today a timeout, a 5xx, an unresolvable model and a wrong-shaped answer all collapse into `unavailable`, and the throw path logs nothing |
 | Added latency | p95 of adjudicated results ≤ 1.0 s | **+** `adjudicateMs` + `queueMs` on the adjudicate entry. Prefilter `ms` is sub-millisecond and would pass this gate vacuously while the WAN round trip and the `MAX_CONCURRENT` queue wait go unrecorded |
-| Veto rate | ≤ 2% of gated results vetoed, with the suppressed hit count logged on each | `veto`, **+** suppressed `hits` and `suppressedSignals` |
+| Veto suppression | ≤ 2% of the prefilter's signals discarded by a veto — suppressed hits ÷ all signals seen | **+** suppressed `hits` and `suppressedSignals` on the scan entry. **This replaced "veto rate" 2026-12-13:** a veto on a sops file containing nothing else suppresses zero evidence and costs nothing, so a rate over results punished the vetoes that are working. The first real run scored 16.67% on one such no-op veto out of six results |
 | Per-tool hit rate | recorded per tool and reported before `CONFIDENCE` is changed | `tool`, `hit` |
 
 **The first row is expected to fail, and that is worth stating before phase 1 runs.** §1 and
@@ -172,7 +172,8 @@ that is ~100% negative withholds ≈ 0.127 × 0.204 ≈ **2.6% of reads, nearly 
 wrong** — a false-positive share near 100%, not ≤ 5%, unless `CONFIDENCE = 0.8` buys far
 more specificity than 79.6% implies. §3 and §9 bullet 25 both disclaim that figure's
 transfer to this call shape, so the honest reading is that this criterion is a bet on
-specificity nobody has measured. Sampling withheld results is what measures it.
+specificity nobody has measured. Sampling secret verdicts is what measures it — on a
+self-hosted-model host there is nothing else to sample.
 
 **A first measurement of the mechanism, 2026-12-12 (§6.3).** Three of nine clean fixtures scored
 0.934–0.953, and sweeping `CONFIDENCE` from 0.5 to 0.9 changed none of them. The false positives
@@ -780,6 +781,35 @@ around a prefilter hit, which is different text and can change an answer. This i
 evidence about a failure mode, **not** a measured false-positive rate — §2b's ≤ 5% still has
 to come from the withheld sample of real sessions.
 
+**The first real run, 2026-12-13, corrected the paragraph above.** The probe called `classify()`
+directly on whole files, which bypassed the prefilter. In the pipeline two of those three never
+reach a classifier: the x509 PEM is vetoed by `CERTIFICATE && !PRIVATE_KEY` before any call, and
+`export GITHUB_TOKEN_ENV=GITHUB_TOKEN` produces no hit at all, because `_` is a word character so
+`\btoken\s*=` finds no boundary before `TOKEN`. Only the `<YOUR_API_KEY>` documentation case
+survives the prefilter — and it does withhold. The veto layer is doing more work than this section
+gave it credit for, and the exposure is narrower.
+
+It is also not the same set of false positives. End to end on a laptop, three fixtures in one
+session: 6 scans, 2 adjudications, **both wrong** — the README at 0.9361 on `api-key`, and an
+`ssh-rsa AAAA…` public key at 0.9256 on `ssh-public-key`. The probe's ssh fixture was
+`ssh-ed25519` and scored 0.287, so what the classifier is keying on is the key-type string, not
+anything about secrecy. Two consequences the probe could not show:
+
+- **A false positive writes a taint, and taint is monotonic.** That session was gated for its
+  remaining life because it read a README. The cost of this mode is the sticky taint, not the
+  withhold — the withhold never fired, because the dispatched provider was local.
+- **The laptop's round trip is ~1 s.** 1042 ms and 1012 ms, both with `queueMs: 0`, so that is
+  pure transport and not contention. It is above §2b's 1.0 s latency gate on its own, which
+  leaves `TIMEOUT_MS = 1500` about 50% headroom over the median. §2b's latency row and
+  `TIMEOUT_MS` both need to be revisited against this number.
+
+**Open, deliberately not decided here:** whether to veto ssh public keys the way certificates are
+already vetoed. The consistent argument is that a bare public key carries no secret and
+`CLASSIFIER_CRITERIA.false` already says so. The hazard is that a veto suppresses **every** hit in
+that result, so a file holding both a public key and a real secret would go unadjudicated — the
+certificate veto dodges that with `&& !PRIVATE_KEY`, and the ssh equivalent needs "veto only when
+no other HIT signal fired". That is a recall decision for the operator, not a bug fix.
+
 **Two defences, because a throw is fail-open.** `maxRetries: 0` bounds attempts and
 `timeoutMs` bounds the wait, so the worst case added per gated result is one request of
 at most 1.5 s. And the handler's top-level `catch` is a **withhold on remote or unknown**,
@@ -867,9 +897,10 @@ It is repeated in the notify, which is where the human reads it.
 signal names) and `veto` — and every adjudication appends its probability, verdict and
 window count **plus the four fields §2b's gate is computed from**: `adjudicateMs` and
 `queueMs` (the wall time of the `classify()` call and the wait for a concurrency slot —
-prefilter `ms` is sub-millisecond and would pass the latency gate vacuously), `withheld:
-true` with the dispatched provider (nothing else records that a result was withheld, and
-without it the false-positive rate has no numerator), and `cause: "timeout" | "error" |
+prefilter `ms` is sub-millisecond and would pass the latency gate vacuously), `withheld: true`
+with the dispatched provider (nothing else records that a result actually changed the
+transcript; the false-positive rate is computed over `verdict: "secret"`, not over this, because
+this field is absent whenever the dispatch was local), and `cause: "timeout" | "error" |
 "no-model" | "shape"` on every `unavailable`, so a timeout is separable from an auth error,
 an unresolvable model and a wrong-shaped answer. **The failure path appends one entry per
 gated result**: a throw that writes nothing would leave the denominator and the numerator in
