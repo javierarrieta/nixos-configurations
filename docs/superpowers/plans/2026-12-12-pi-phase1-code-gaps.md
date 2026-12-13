@@ -45,7 +45,7 @@ Tests: six checks added under `assertions 8, 25, 26` in `scripts/pi-secret-guard
 all pass, and **four of the six fail against the previous body** (verified by stashing the
 fix and re-running: 292 passed, 0 failed with the fix).
 
-## Task 2 — the one-time heal is an ordering test
+## Task 2 — the one-time heal is an ordering test — **DONE 2026-12-12**
 
 **Blocker R5-B2.** `sops-routing-guard.ts:866`, with `hasRoutingEntry` at `:784`.
 
@@ -57,17 +57,34 @@ Why the presence test is wrong, not merely weaker: a pre-change transcript that 
 cleared once carries a `clear` entry forever, so "no routing entry of either kind" is false
 for exactly the resumed sessions the heal exists for. Those sessions gate on nothing.
 
-Two further limits the shipped code ignores:
+Two further limits, both implemented:
 
 - the heal applies **only** when the conservative arm's trigger came from a shape replay.
   When it came from a recorded routing entry there is nothing to heal, and treating it as a
   shape match appends a duplicate taint on every resume.
 - a `clear` that postdates the shape match must leave the session cleared.
 
-Tests (assertion 23): resumed pre-change branch with a shape match and no routing entry →
-exactly one `secret-routing.taint`; second resume → none; branch whose only routing entry
-is a `clear` **predating** the match → exactly one; `clear` **postdating** it → none; taint
-from a recorded entry → none.
+Fix: `taintFromTranscript` keeps its exported signature and wraps a `taintReplay` that also
+reports **what it keyed on** (`entry` / `shape` / `unknown`) and **where**; `healApplies`
+consumes it.
+
+- `source !== "shape"` → no heal.
+- the last routing entry of either kind **on the current branch** is located in the array the
+  replay walked, and must sit before the shape match. A clear on an abandoned branch does not
+  count — it is not the operator's decision about this branch.
+- unreadable branch or entries, a routing entry with no id, or one that cannot be located in
+  `getEntries()` → no heal. Guessing that it predates the shape match is how a clear gets
+  silently undone.
+- `hasRoutingEntry` is deleted rather than left beside the new test: two authorities for one
+  condition is how this file acquired the bug.
+- The export contract holds — `compaction-summarizer.ts` still imports `taintFromTranscript`
+  with the same `string | undefined` signature.
+
+Tests: five checks added beside the existing heal block. All pass; **the discriminating one
+fails against the presence test** — "a clear that predates the shape match still heals"
+(verified by stashing the fix: 295 passed, 2 failed). Suite total with the fix: 297 passed,
+0 failed. Assertion 23's other clauses — pre-change heals once, second resume heals nothing
+— were already covered and still pass.
 
 ## Task 3 — the verdict memo key must carry the classifier, prompt and threshold
 
