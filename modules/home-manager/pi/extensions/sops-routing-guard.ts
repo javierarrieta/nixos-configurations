@@ -651,20 +651,40 @@ function secretReasonForToolCall(
  * -- see `piExtensionStoreDir` in default.nix.
  */
 export function taintFromTranscript(ctx: ExtensionContext): string | undefined {
+	return taintReplay(ctx)?.reason;
+}
+
+/**
+ * What the conservative replay keyed on, and where.
+ *
+ * `taintFromTranscript` is the export the summarizer uses; this is the same single walk
+ * with the two extra fields the one-time heal needs, kept in one place so the heal and the
+ * replay cannot drift into different readings of the same transcript -- the failure mode
+ * this design keeps being reviewed for.
+ *
+ * `source` is `"entry"` when a recorded `secret-routing.taint` decided it, `"shape"` when
+ * a replayed tool call did, and `"unknown"` for the two fail-closed states, where there is
+ * nothing to attribute and no position to compare against.
+ */
+type TaintReplay = { reason: string; source: "entry" | "shape" | "unknown"; index: number };
+
+function taintReplay(ctx: ExtensionContext): TaintReplay | undefined {
 	type ContentItem = { type?: string; name?: string; arguments?: Record<string, unknown> };
 	let entries: unknown;
 	try {
 		entries = ctx.sessionManager.getEntries();
 	} catch {
-		return "the session transcript could not be read";
+		return { reason: "the session transcript could not be read", source: "unknown", index: -1 };
 	}
-	if (!Array.isArray(entries)) return "the session transcript has an unexpected shape";
-	for (const raw of entries as EntryLike[]) {
+	if (!Array.isArray(entries)) return { reason: "the session transcript has an unexpected shape", source: "unknown", index: -1 };
+	const all = entries as EntryLike[];
+	for (let index = 0; index < all.length; index++) {
+		const raw = all[index];
 		// A recorded taint: the detector's verdict, or a heal. This arm IGNORES
 		// `secret-routing.clear` on purpose -- compaction must stay gated after a
 		// clear, because the transcript still holds the material (design doc §3).
 		if (raw?.type === "custom" && raw.customType === TAINT_ENTRY) {
-			return raw.data?.reason ?? "a recorded secret-routing taint";
+			return { reason: raw.data?.reason ?? "a recorded secret-routing taint", source: "entry", index };
 		}
 		const content = raw?.message?.content;
 		if (!Array.isArray(content)) continue;
@@ -672,7 +692,7 @@ export function taintFromTranscript(ctx: ExtensionContext): string | undefined {
 			if (item?.type !== "toolCall" || !item.arguments) continue;
 			const args = item.arguments as Record<string, unknown>;
 			const reason = secretReasonForToolCall(item.name, args, ctx.cwd, true);
-			if (reason) return reason;
+			if (reason) return { reason, source: "shape", index };
 		}
 	}
 	return undefined;
@@ -813,20 +833,59 @@ function currentPin(ctx: ExtensionContext): string | undefined {
 	return undefined;
 }
 
-/** Does the branch carry any routing record? The one-time heal runs only when it carries none. */
-function hasRoutingEntry(ctx: ExtensionContext): boolean {
+/**
+ * Does the one-time heal apply? It is an **ordering**, not a presence test (design doc §3,
+ * §6.4), and it is bounded by what the replay keyed on.
+ *
+ * Presence is wrong, not merely weaker: a pre-change transcript that was cleared once
+ * carries a `clear` entry forever, so "no routing entry of either kind" is false for
+ * exactly the resumed sessions the heal exists for -- those sessions would gate on
+ * nothing. Under the ordering rule a clear *after* the shape match wins and the cleared
+ * session stays cleared, while a clear *before* it does not stop the heal.
+ *
+ * Two bounds the presence test could not express:
+ *
+ * - the heal fires only when the replay's trigger was a **shape replay**. When a recorded
+ *   entry decided it there is nothing to heal, and appending another would duplicate the
+ *   taint on every resume.
+ * - the comparison is against the **current branch**, not every entry. A clear on an
+ *   abandoned branch is not the operator's decision about this branch, and letting it
+ *   suppress the heal would leave the live readers off on a branch that was never cleared.
+ *
+ * Positions come from the array the replay walked, so the two sides are comparable;
+ * `getBranch()` is a subsequence of `getEntries()`. A routing entry that cannot be located
+ * there stops the heal: guessing that it predates the shape match is how a clear gets
+ * silently undone.
+ */
+function healApplies(ctx: ExtensionContext, replay: TaintReplay | undefined): boolean {
+	if (replay === undefined || replay.source !== "shape") return false;
 	let branch: unknown;
+	let entries: unknown;
 	try {
 		branch = ctx.sessionManager.getBranch();
+		entries = ctx.sessionManager.getEntries();
 	} catch {
-		// Cannot tell => do not heal. Writing an entry into a branch we cannot read
-		// would be guessing.
-		return true;
+		return false;
 	}
-	if (!Array.isArray(branch)) return true;
-	return (branch as EntryLike[]).some(
-		(entry) => entry?.type === "custom" && (entry.customType === TAINT_ENTRY || entry.customType === CLEAR_ENTRY),
-	);
+	if (!Array.isArray(branch) || !Array.isArray(entries)) return false;
+	const onBranch = new Set<string>();
+	for (const entry of branch as EntryLike[]) {
+		if (entry?.type === "custom" && (entry.customType === TAINT_ENTRY || entry.customType === CLEAR_ENTRY)) {
+			if (typeof entry.id !== "string") return false;
+			onBranch.add(entry.id);
+		}
+	}
+	if (onBranch.size === 0) return true;
+	let located = 0;
+	let last = -1;
+	(entries as EntryLike[]).forEach((entry, index) => {
+		if (typeof entry?.id === "string" && onBranch.has(entry.id)) {
+			located++;
+			if (index > last) last = index;
+		}
+	});
+	if (located < onBranch.size) return false;
+	return last < replay.index;
 }
 
 /**
@@ -889,14 +948,15 @@ export default function (pi: ExtensionAPI) {
 			// the conservative arm, so it also sees what the hot path deliberately cannot:
 			// the filesystem grep arm and a taint recorded on a branch that is no longer
 			// current.
-			const derived = taintFromTranscript(ctx);
+			const replay = taintReplay(ctx);
+			const derived = replay?.reason;
 			if (derived !== undefined) {
 				// One-time heal. A transcript recorded before the ledger existed carries no
 				// routing entry, so `sessionTaint` would call it clean and stop gating -- the
-				// silent regression this change exists to prevent. A branch that carries a
-				// taint OR a clear is left alone: healing after a clear would undo the
-				// operator's decision on every resume.
-				if (!hasRoutingEntry(ctx)) {
+				// silent regression this change exists to prevent. A branch whose last routing
+				// entry postdates the shape match is left alone: healing after a clear would
+				// undo the operator's decision on every resume. See `healApplies`.
+				if (healApplies(ctx, replay)) {
 					try {
 						pi.appendEntry(TAINT_ENTRY, { reason: derived });
 					} catch {

@@ -447,7 +447,7 @@ settings.enabledModels  --resolved at session start-->  ctx.scopedModels  --> ro
 Two shippable halves, in this order, because the second changes what the first is
 worth:
 
-**Status on this branch, as of 2026-12-12: phase 1 has landed, three parts of it not to
+**Status on this branch, as of 2026-12-12: phase 1 has landed, two parts of it not to
 spec.** `secret-routing.ts` exists (671 lines); the guard carries the two-armed derivation,
 `dispatchedProvider`, the pin entry and the pin footer; the `.sh` exports three extension
 paths; and the harness seams §11 lists exist, except a fake `ctx.scopedModels`. Phase 2 has
@@ -461,18 +461,22 @@ phase-2 work:
 
 | specified | shipped | assertions red until it lands |
 |---|---|---|
-| the one-time heal is an **ordering** test (§3, §6.4) | `:866` is `if (!hasRoutingEntry(ctx))` — the presence test this document rejects | 23 |
 | the verdict memo key carries the classifier, the prompt and `CONFIDENCE` (decision 18) | `secret-routing.ts:289` keys on the payload hash alone | 31 |
 | a vetoed result still logs its suppressed hits (§6.2, §9 bullet 18) | `:191` returns `hits: []` on a veto, so the scan entry records zero | 32 |
 
-**Closed 2026-12-12:** `dispatchedProvider` is now the later of the last `model_change` and
-the last assistant message (decision 5), including at the `tool_call` gate, and assertions
+**Closed 2026-12-12:**
+
+- `dispatchedProvider` is now the later of the last `model_change` and the last assistant
+message (decision 5), including at the `tool_call` gate, and assertions
 8, 25 and 26 are green — four of the six checks added for it fail against the previous body.
 A `model_change` naming the router's own provider resolves to unknown rather than falling
 back to the older answer, because the router selects no physical model and the older answer
 could call the session local while the router may dispatch remote.
+- the one-time heal is an **ordering** test, with both bounds (§3, §6.4). Assertion 23 is
+green; the check that discriminates is "a clear that predates the shape match still heals",
+which the presence test fails.
 
-1. **Detector — LANDED, with the three gaps above.** §6.2 plus the derivation and reader
+1. **Detector — LANDED, with the two gaps above.** §6.2 plus the derivation and reader
    changes it needs. Its live predicate is `dispatchedProvider(ctx)`, which landed with
    phase 1 rather than phase 2 because the guard's own readers needed it regardless of the
    router. The placeholder's `/route-pin` sentence is
@@ -1021,11 +1025,14 @@ would never fire on the state it exists for — a pre-change transcript that has
 once carries a `clear` entry forever, so "no routing entry of either kind" is false for
 exactly the resumed sessions the heal is meant to serve, and the session would gate on
 nothing. Under the ordering rule a clear *after* the shape match wins, and the cleared
-session stays cleared. Two limits the shipped code currently ignores (§5a): the heal applies
-**only when the conservative arm's trigger came from a shape replay** — when it came from a
-recorded routing entry there is nothing to heal, and treating it as a shape match would
-append a duplicate taint on every resume — and the shipped test is still
-`if (!hasRoutingEntry(ctx))`, the presence form this paragraph rejects.
+session stays cleared. Two limits travel with the rule, and both are implemented: the heal
+applies **only when the conservative arm's trigger came from a shape replay** — when it came
+from a recorded routing entry there is nothing to heal, and treating it as a shape match
+would append a duplicate taint on every resume — and the comparison is against the **current
+branch**, not every entry, because a clear on an abandoned branch is not the operator's
+decision about this one. `taintFromTranscript` stays the exported shape; the replay it wraps
+now also reports what it keyed on and where, so the heal and the replay cannot drift into
+different readings of one transcript.
 
 **G6's one warning lives here** (§2 calls it what makes G6 honest rather than merely
 worded). At `session_start`, once per session, the guard compares the providers named by the
@@ -1145,7 +1152,7 @@ dispatch, so the two mechanisms do not interact; probe P5 checks that.
 | a second extension also replaces `tool_result` content | handlers run in filesystem order and the last full `content` wins. The defence is a re-inspection in **`context_with_system`**, which runs after every `context` handler and owns the final message list — so it is independent of handler order — keyed on the `toolCallId` of the results this extension withheld: one map lookup per message, not a second adjudication, and **not** a scan for the placeholder marker, which is exactly what a restoring handler removes. Re-imposing on a message that already carries the placeholder is a no-op, and a request with nothing withheld is returned untouched. A later handler that restores the text is therefore re-withheld (§9 bullet 17 records what the id map does not survive). Structured content from the original result is dropped deliberately |
 | detector did not load | the announce is absent and no scan entries appear; §10 asserts both |
 | operator clears a taint | a `secret-routing.clear` entry is appended behind a confirm; the guard's readers and the router see it. The **summarizer does not** — it keeps the conservative arm, so a clear cannot un-gate remote compaction. A `resume` afterwards warns once from the conservative arm while the live readers stay cleared |
-| resumed pre-change transcript, cleared once, then resumed again | the heal fires by **ordering**, not by absence: the last routing entry older than the shape match is what re-arms the live readers. A cleared session whose `clear` postdates the shape match stays cleared and gates on nothing — that is the intended outcome, not a missed heal. Assertion 23; **the shipped code still tests presence** (§5a) |
+| resumed pre-change transcript, cleared once, then resumed again | the heal fires by **ordering**, not by absence: the last routing entry older than the shape match is what re-arms the live readers. A cleared session whose `clear` postdates the shape match stays cleared and gates on nothing — that is the intended outcome, not a missed heal. Assertion 23, green as of 2026-12-12 |
 | a comin health-gate rollback reverts the extension code after phase 1 | a real event in this fleet, and a taint-losing one: decision 4 made the ledger the truth and deleted the module flag, so a session whose only carrier is a `secret-routing.taint` entry reads **clean** under a rolled-back guard that folds shape replay plus a flag it no longer has. The heal is one-directional — it heals pre-change transcripts forward — so there is no path back. **To be closed before phase 2:** the entry format stays forward-compatible and a rolled-back guard treats a `secret-routing.taint` it did not write as a taint, asserted rather than assumed. Until then a rollback is a taint-losing event and the footer will say untainted |
 
 ## 8. Alternatives considered
@@ -1604,8 +1611,9 @@ Assertions:
     gains exactly one (this is the case the presence test silently drops); and a branch whose
     `clear` **postdates** the shape match gains none. The heal applies only when the
     conservative arm's trigger came from a shape replay, so a branch whose taint came from a
-    recorded entry gains nothing. **Red until the ordering test lands (§5a)** — the shipped
-    presence test passes the second clause and fails the third
+    recorded entry gains nothing. **Done 2026-12-12** — the presence test passed the second
+    clause and failed the third; the check that fails against it is "a clear that predates the
+    shape match still heals"
 24. `/route-pin local` sends a **clean** session to a local candidate for a `reason: "user"`
     request, and `/route-pin off` returns it to the scope's first remote — the pin is not
     only exercised in the tainted case
@@ -1648,7 +1656,7 @@ Assertions:
 | `modules/home-manager/pi/extensions/local-models.ts` | **new file, not yet created**: `localChatModels(ctx)` and `probeCredentials(models)`, extracted from the candidate logic duplicated in `compaction-summarizer.ts`. Imported by the router and the summarizer; **not** by the guard, and not added to `piExtensionNames` — it is a library, not a registered extension |
 | `scripts/scan-log-report` (name to be chosen) | **new deliverable**: the reader that computes §2b's five criteria over session JSONL. Without an owner and a script, a rate-based gate is a rate nobody computes |
 | `modules/home-manager/pi/extensions/secret-routing.ts` | **landed (671 lines)** — detector. The router half is pending: `registerVirtualModel`, `route()`, `/route-pin`. **Not to spec, per §5a:** the verdict memo keys on the payload hash, not `hash(windows ‖ served model ‖ prompt ‖ CONFIDENCE)`; a vetoed result logs zero suppressed hits; the adjudicate entry lacks `adjudicateMs`, `queueMs`, `withheld`, the provider and `cause` |
-| `modules/home-manager/pi/extensions/sops-routing-guard.ts` | `dispatchedProvider`; the two-armed derivation — `taintFromTranscript` (conservative, ignores clears) plus `sessionTaint` (branch fold over the three routing customTypes only, no shape replay, reset-aware, memoised incrementally on the `{leaf, index, lastId}` key canonicalised in §3, returns `{ tainted, trigger?, from? }`); one-time heal at `session_start` **by ordering — the last routing entry of either kind predating the shape match, and only when the conservative trigger came from a shape replay** (the shipped test is still the presence form, §5a); three live readers changed to `sessionTaint`; the G6 scope-vs-`piZdrRemoteModels` notify at `session_start` (assertion 33); **`sessionTaintedWithSecrets`, `taintReason` and `taintedFromModel` deleted**, with the taint entry carrying `{ reason, from }`; the clear appends a `secret-routing.clear` entry **and its confirm text, its two notifies and the module header comment are updated** (they currently say the clear cannot survive a restart); `model_select`'s routable target and `previousModel ?? from` revert; `updateStatus` renders the pin as well as the taint; chat-filtered, route-aware `localHint()`. `secretReasonForToolCall` is unchanged, `replay: boolean` and all |
+| `modules/home-manager/pi/extensions/sops-routing-guard.ts` | `dispatchedProvider`; the two-armed derivation — `taintFromTranscript` (conservative, ignores clears) plus `sessionTaint` (branch fold over the three routing customTypes only, no shape replay, reset-aware, memoised incrementally on the `{leaf, index, lastId}` key canonicalised in §3, returns `{ tainted, trigger?, from? }`); one-time heal at `session_start` **by ordering — the last routing entry of either kind predating the shape match, and only when the conservative trigger came from a shape replay** (landed 2026-12-12); three live readers changed to `sessionTaint`; the G6 scope-vs-`piZdrRemoteModels` notify at `session_start` (assertion 33); **`sessionTaintedWithSecrets`, `taintReason` and `taintedFromModel` deleted**, with the taint entry carrying `{ reason, from }`; the clear appends a `secret-routing.clear` entry **and its confirm text, its two notifies and the module header comment are updated** (they currently say the clear cannot survive a restart); `model_select`'s routable target and `previousModel ?? from` revert; `updateStatus` renders the pin as well as the taint; chat-filtered, route-aware `localHint()`. `secretReasonForToolCall` is unchanged, `replay: boolean` and all |
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts`, `readLocalProviders` | **not changed, and the coupling is deliberate**: it is the function that makes `typesafe` "local" (§9 bullet 11). Listed so the next reader finds it |
 | `modules/home-manager/pi/extensions/compaction-summarizer.ts` | **not modified, and that is load-bearing**: it keeps calling `taintFromTranscript`, whose conservative arm ignores `secret-routing.clear`, so a clear cannot un-gate remote compaction. Its `providerIsLocal(ctx.model?.provider)` site is left alone because it asks which provider serves the summarisation call, not which provider the router would select — which under `route/auto` means the summarizer always reads `"route"` as remote. That is recorded in §9 bullet 12, not fixed here. Note also that `localSummarizers()` filters by declared-local provider only, so `typesafe/jev-latest` becomes a summarizer candidate that is **not filtered by model type** (`localSummarizers()` filters on provider membership only). Whether it sorts last on `contextWindow` is **unmeasured**: if it does not, a clean-session compaction sends a transcript digest to the classifier endpoint, which contradicts §9 bullet 7's "holds no chat context". Filter by model type in the phase-2 step or measure it. On a host whose only declared provider is `typesafe` it would be the only candidate, so compaction tries a classifier, fails, and cancels — still the safe direction, since a tainted session's candidate list never contains a remote |
 | `modules/home-manager/pi/AGENTS.md` | the monotonic rule, the two hatches, and the withheld-result behaviour |
@@ -1791,8 +1799,8 @@ Open questions:
 6. **Widening the gated set.** `codemode`, MCP, web fetch and subagent results carry
    arbitrary text today (§9 bullet 9). Blocked on phase 1's numbers, because widening
    before the threshold is measured makes the measurement uninterpretable.
-7. **Phase-1 code that is specified and not implemented.** Three items, listed with the
-   assertion each one keeps red in §5a: the ordering test in the one-time heal, the
-   classifier-carrying verdict memo key, and the suppressed-hit log on a veto. None is prose;
-   each is an edit to a shipped file plus the assertion that already describes it. The fourth
-   item — `dispatchedProvider`'s `model_change` term — closed on 2026-12-12.
+7. **Phase-1 code that is specified and not implemented.** Two items, listed with the
+   assertion each one keeps red in §5a: the classifier-carrying verdict memo key, and the
+   suppressed-hit log on a veto. None is prose; each is an edit to a shipped file plus the
+   assertion that already describes it. The other two — `dispatchedProvider`'s
+   `model_change` term, and the heal's ordering test — closed on 2026-12-12.

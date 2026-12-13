@@ -1119,6 +1119,45 @@ console.log("\noperator clear of the taint (issue #204 F3, design doc §12.2)");
 	);
 }
 {
+	// Assertion 23's two cases the presence test could not tell apart. A `clear` that
+	// predates the shape match must not disable healing forever: that transcript carries an
+	// unhealed shape match with no taint entry, so its live readers are off on every later
+	// resume. A `clear` that postdates it is the operator's decision, and wins.
+	const clearedBefore = [{ type: "custom", customType: "secret-routing.clear", data: {}, id: "c0" }, ...transcriptWithSecret];
+	const before = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await before.start("resume", clearedBefore);
+	check(
+		"a clear that predates the shape match still heals",
+		before.appended().filter((e) => e.customType === "secret-routing.taint").length === 1,
+		JSON.stringify(before.appended().map((e) => e.customType)),
+	);
+	check("and the healed session gates its live readers", statusTainted(before), `status=${before.status()}`);
+
+	const clearedAfter = [...transcriptWithSecret, { type: "custom", customType: "secret-routing.clear", data: {}, id: "c9" }];
+	const after = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await after.start("resume", clearedAfter);
+	check(
+		"a clear that postdates the shape match is not undone",
+		after.appended().length === 0,
+		JSON.stringify(after.appended().map((e) => e.customType)),
+	);
+	check("and that session stays cleared", !statusTainted(after), `status=${after.status()}`);
+
+	// The other bound: when a recorded entry is what the replay keyed on, there is nothing
+	// to heal, and appending another would duplicate the taint on every resume.
+	const recordedFirst = [
+		{ type: "custom", customType: "secret-routing.taint", data: { reason: "a recorded secret-routing taint" }, id: "t0" },
+		...transcriptWithSecret,
+	];
+	const recorded = harness(agentDirWith(["local-selfhosted"]), LOCAL);
+	await recorded.start("resume", recordedFirst);
+	check(
+		"a taint that came from a recorded entry is not healed a second time",
+		recorded.appended().length === 0,
+		JSON.stringify(recorded.appended().map((e) => e.customType)),
+	);
+}
+{
 	// The fold does not replay request shapes, so a *blocked* remote read taints nothing:
 	// the assistant's toolCall is in the transcript and no result follows it.
 	const h = harness(agentDirWith(["local-selfhosted"]), REMOTE);
