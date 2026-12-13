@@ -18,7 +18,7 @@ not scheduled by this document.
 - Each task is one commit, with the assertion it turns green named in the message.
 - Do not push without explicit operator confirmation (repo AGENTS.md).
 
-## Task 1 — `dispatchedProvider` must consider `model_change`
+## Task 1 — `dispatchedProvider` must consider `model_change` — **DONE 2026-12-12**
 
 **Blocker R5-B1.** `modules/home-manager/pi/extensions/sops-routing-guard.ts:686-703`.
 
@@ -31,20 +31,19 @@ Why it matters: an operator who switches to a remote model on a clean session an
 issues a gated read is judged against the stale assistant message, so the read is admitted
 as if still local. That is the bypass the helper exists to close.
 
-Fix:
+Fix: done.
 
-- Walk the branch once; track the last `assistant` message and the last `model_change`
-  entry by their position on the branch, and return the provider implied by whichever is
-  later. A `model_change` whose target is the virtual model is not a physical provider —
-  keep the existing routable-provider handling.
-- Keep the existing memo behaviour; the memo key must invalidate on a new `model_change`
-  too, or the fix is cached away.
+- Walks the branch once, recording the index of the last `assistant` message with a
+  `provider`/`model` pair and the last `model_change` with a `provider`/`modelId` pair, and
+  returns whichever is later. `EntryLike` gained `provider`/`modelId`.
+- A `model_change` naming `ROUTER_PROVIDER` resolves to `undefined` (unknown, treated as
+  remote) rather than falling back to the older answer.
+- No memo to invalidate: `dispatchedProvider` has none. `sessionTaint`'s memo keys on the
+  branch leaf and is unaffected.
 
-Tests (already written as assertions 8, 25, 26 in spec §10):
-
-- switch to remote on a clean session, then a gated read → refused.
-- the same rule asserted at the `tool_call` gate, not only at the helper.
-- a `model_change` that follows the last assistant message wins; an older one does not.
+Tests: six checks added under `assertions 8, 25, 26` in `scripts/pi-secret-guard-tests.mjs`;
+all pass, and **four of the six fail against the previous body** (verified by stashing the
+fix and re-running: 292 passed, 0 failed with the fix).
 
 ## Task 2 — the one-time heal is an ordering test
 

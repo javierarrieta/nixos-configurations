@@ -223,6 +223,10 @@ type EntryLike = {
 	customType?: string;
 	data?: { reason?: string; from?: ModelRef; pin?: string };
 	message?: { role?: string; provider?: string; model?: string; content?: unknown };
+	// `model_change` carries the selected model, under a different field name from the
+	// assistant message's (`modelId` vs `model`) -- see `dispatchedProvider`.
+	provider?: string;
+	modelId?: string;
 };
 
 /**
@@ -682,6 +686,19 @@ export function taintFromTranscript(ctx: ExtensionContext): string | undefined {
  * routed session remote and block its secret reads -- the router would be dead on
  * arrival (design doc §4 decision 5). `undefined` before the first assistant message
  * is safe: no tool call can exist yet, and every caller treats it as remote.
+ *
+ * It is the **later** of the last `model_change` and the last assistant message, not the
+ * assistant message alone (decision 5, round 4's B1). A `/model` switch appends a
+ * `model_change` and sends nothing, so an operator who switches to a remote provider and
+ * then has a gated read judged on the assistant message alone is still called local: the
+ * read passes, taints after the content is in context, and ships on the next request.
+ * That is the exact bypass this helper exists to close, and `tool_call` is where it bites
+ * -- which is why the rule applies here and not only at `session_start`.
+ *
+ * A `model_change` naming the router's own provider selects no physical model -- the
+ * router decides per request and nothing has answered since -- so it resolves to unknown,
+ * which every caller treats as remote. Falling back to the older assistant message there
+ * would call the session local while the router may dispatch remote.
  */
 export function dispatchedProvider(ctx: ExtensionContext): ModelRef | undefined {
 	let branch: unknown;
@@ -692,13 +709,29 @@ export function dispatchedProvider(ctx: ExtensionContext): ModelRef | undefined 
 	}
 	if (!Array.isArray(branch)) return undefined;
 	const entries = branch as EntryLike[];
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const message = entries[i]?.message;
-		if (message?.role === "assistant" && typeof message.provider === "string" && typeof message.model === "string") {
-			return { provider: message.provider, id: message.model };
+	let assistant = -1;
+	let switched = -1;
+	for (let i = entries.length - 1; i >= 0 && (assistant < 0 || switched < 0); i--) {
+		const entry = entries[i];
+		const message = entry?.message;
+		if (assistant < 0 && message?.role === "assistant" && typeof message.provider === "string" && typeof message.model === "string") {
+			assistant = i;
+		} else if (switched < 0 && entry?.type === "model_change" && typeof entry.provider === "string" && typeof entry.modelId === "string") {
+			switched = i;
 		}
 	}
-	return undefined;
+	// Whichever of the two came last decides; a switch with no answer after it wins.
+	if (switched > assistant) {
+		const entry = entries[switched];
+		const provider = entry?.provider;
+		const modelId = entry?.modelId;
+		if (provider === ROUTER_PROVIDER || typeof provider !== "string" || typeof modelId !== "string") return undefined;
+		return { provider, id: modelId };
+	}
+	if (assistant < 0) return undefined;
+	const last = entries[assistant]?.message;
+	if (typeof last?.provider !== "string" || typeof last?.model !== "string") return undefined;
+	return { provider: last.provider, id: last.model };
 }
 
 /**

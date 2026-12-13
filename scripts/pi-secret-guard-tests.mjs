@@ -1745,6 +1745,77 @@ console.log("\ndetector: a classifier that cannot answer (assertion 1)");
 	check("and never taints", entriesOf(missing, "secret-routing.taint").length === 0);
 }
 
+console.log("\ndetector: the dispatched provider is the later of model_change and the answer (assertions 8, 25, 26)");
+{
+	// Decision 5. A `/model` switch appends a `model_change` and sends no message, so the
+	// last assistant message names the provider the session has already left. Judging a
+	// gated read on that stale message is the bypass this rule closes: the read is called
+	// local, passes, taints after the content is in context, and ships on the next request.
+	const switchedThenRead = [
+		{ message: { role: "user", content: "read the key" } },
+		{ message: { role: "assistant", provider: "local-selfhosted", model: "model-a", content: [] } },
+		{ type: "model_change", provider: "remote-hosted", modelId: "model-b" },
+	];
+	const h = detectorHarness(LOCAL);
+	await h.start("startup", switchedThenRead);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	const patch = await h.result("read", textBlock(SECRET_TEXT));
+	check(
+		"a switch to remote after the last answer makes the next gated read a remote one",
+		Array.isArray(patch?.content) && !JSON.stringify(patch).includes("SUPERSECRETMARKER"),
+		JSON.stringify(patch),
+	);
+	check(
+		"and the taint records the remote provider it was withheld from",
+		entriesOf(h, "secret-routing.taint").length === 1 && entriesOf(h, "secret-routing.taint")[0].data.from?.provider === "remote-hosted",
+		JSON.stringify(entriesOf(h, "secret-routing.taint")),
+	);
+
+	// The mirror, so the rule cannot be inverted into "the switch always wins": an answer
+	// after the switch is what actually ran. The harness model is REMOTE on purpose -- if
+	// the gate read `ctx.model` instead of the branch, this would withhold and fail here.
+	const answeredAfterSwitch = [
+		{ type: "model_change", provider: "remote-hosted", modelId: "model-b" },
+		{ message: { role: "assistant", provider: "local-selfhosted", model: "model-a", content: [] } },
+	];
+	const local = detectorHarness(REMOTE);
+	await local.start("startup", answeredAfterSwitch);
+	local.setClassifier(CLASSIFIER, classifiedSecret());
+	const answered = await local.result("read", textBlock(SECRET_TEXT));
+	check(
+		"an answer after the switch wins, so the read is local and passes",
+		answered === undefined,
+		JSON.stringify(answered),
+	);
+
+	// Assertion 8 at the helper itself, including the router case: selecting `route/auto`
+	// selects no physical model, and falling back to the older answer would call the
+	// session local while the router may dispatch remote.
+	const branchCtx = (entries) => ({
+		cwd: "/home/operator/project",
+		model: LOCAL,
+		sessionManager: { getBranch: () => entries, getEntries: () => entries, getLeafId: () => null },
+	});
+	check(
+		"with neither an answer nor a switch it is unknown",
+		guardModule.dispatchedProvider(branchCtx([{ message: { role: "user", content: "hi" } }])) === undefined,
+	);
+	check(
+		"a switch with no answer after it resolves to the selected provider",
+		guardModule.dispatchedProvider(branchCtx([{ type: "model_change", provider: "remote-hosted", modelId: "model-b" }]))?.provider ===
+			"remote-hosted",
+	);
+	check(
+		"a switch to the router resolves to unknown, not to the older answer",
+		guardModule.dispatchedProvider(
+			branchCtx([
+				{ message: { role: "assistant", provider: "local-selfhosted", model: "model-a", content: [] } },
+				{ type: "model_change", provider: "route", modelId: "auto" },
+			]),
+		) === undefined,
+	);
+}
+
 console.log("\ndetector: a secret verdict on a local dispatch (assertion 2)");
 {
 	const h = detectorHarness(LOCAL);
