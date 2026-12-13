@@ -218,7 +218,15 @@ Carried in spec §9 and §12; each needs an operator call, not an implementation
    (`localChatModels(ctx)` + `probeCredentials(models)`), extracted from
    `compaction-summarizer.ts`. Phase-2 work; do not start it before the router.
 5. **Harness**: add a fake `ctx.scopedModels` — the only remaining seam gap; assertions 6,
-   24 and 28 depend on it.
+   24 and 28 depend on it. **Done 2026-12-12.** The fake carries pi's own shape —
+   `readonly ScopedModel[]` of `{ model, thinkingLevel? }`, frozen on read — and models the one
+   trap a naive fake would hide: **empty means nothing was scoped, i.e. every model is usable**,
+   not "nothing is allowed". A router that read empty as an empty allowlist would block every
+   dispatch on an unscoped host, and a fake that only ever held a populated list would let that
+   ship. Frozen on read because pi's is `readonly`: the obvious candidate-sort, an in-place
+   `.sort()`, now throws in the test instead of reordering the session's scope for every later
+   reader. Seven checks pin the shape; assertions 6, 24 and 28 stay red for the remaining reason —
+   no router is registered.
 
 ## Explicitly not in this plan
 
