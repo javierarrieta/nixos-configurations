@@ -205,7 +205,9 @@ type Verdict = {
 	/**
 	 * Why an `unavailable` is unavailable (§2b). A timeout, a 5xx, an unresolvable model and a
 	 * wrong-shaped answer all used to collapse into one `unavailable`, and the timeout gate is
-	 * a rate over timeouts specifically.
+	 * a rate over timeouts specifically. The fail-closed catch writes its own entry with
+	 * `cause: "throw"` rather than one of these: `classify()` does not throw, so a throw is the
+	 * detector failing around the call and is not a call observation for the timeout rate.
 	 */
 	cause?: "timeout" | "error" | "no-model" | "shape";
 	/** Wall time of the `classify()` call, and the wait for a `MAX_CONCURRENT` slot (§2b). */
@@ -769,7 +771,10 @@ export default function (pi: ExtensionAPI) {
 					verdict: "unavailable",
 					probability: null,
 					provider: dispatched?.provider ?? null,
-					cause: "error",
+					// Not `error`: `error` is a classify result, and criterion 2 measures timeouts over
+					// calls. `throw` says this entry is the detector failing around the call, so the reader
+					// leaves it out of that denominator.
+					cause: "throw",
 					why: "detector threw before a verdict",
 					...(hitsSeen > 0 ? { hits: hitsSeen } : {}),
 					// The withhold this path is about to perform, recorded on the entry that documents it --

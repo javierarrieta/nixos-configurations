@@ -77,9 +77,13 @@ export const CREDENTIAL_SIGNALS = new Set([
 const CLASSIFIER_FREE_VERDICTS = new Set(["budget exceeded", "turn budget exceeded"]);
 
 /**
- * Walk a directory tree for session JSONL. Symlinks are not followed -- a link can put one session
- * under two paths, or make the walk loop -- and a path named twice is returned once, because files
- * are the session count `--gate` compares against twenty.
+ * Walk a directory tree for session JSONL.
+ *
+ * A target is resolved before the walk, so a symlinked sessions directory -- or a symlinked
+ * `.jsonl` argument -- is read rather than silently reported as an empty tree, which is a false
+ * "no data" verdict on the exact path the docs prescribe. Inside the tree a link is **skipped**:
+ * a link can put one session under two paths, or make the walk loop. Paths are de-duplicated after
+ * resolution, because files are the session count `--gate` compares against twenty.
  */
 export function findSessionFiles(targets) {
 	const out = new Set();
@@ -103,11 +107,24 @@ export function findSessionFiles(targets) {
 			out.add(p);
 		}
 	};
-	for (const t of targets) walk(t);
+	for (const target of targets) {
+		let resolved;
+		try {
+			resolved = fs.realpathSync(target);
+		} catch {
+			continue;
+		}
+		walk(resolved);
+	}
 	return [...out].sort();
 }
 
-/** Parse one JSONL file into the detector's custom entries. Malformed lines are counted, not fatal. */
+/**
+ * Parse one JSONL file into the detector's custom entries. Malformed lines are counted, not fatal.
+ *
+ * A file that cannot be read is reported as `unreadable`, not as a malformed line: the gate fails
+ * on both, but the operator must not be sent looking for a bad line in a file that has none.
+ */
 export function readSession(file) {
 	const entries = [];
 	let malformed = 0;
@@ -115,7 +132,7 @@ export function readSession(file) {
 	try {
 		text = fs.readFileSync(file, "utf8");
 	} catch {
-		return { file, entries, malformed: 1 };
+		return { file, entries, malformed: 0, unreadable: true };
 	}
 	for (const line of text.split("\n")) {
 		if (!line.trim()) continue;
@@ -155,10 +172,15 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 	const scans = [];
 	const adjudications = [];
 	const sessionsWithData = new Set();
+	const malformedFiles = [];
+	const unreadableFiles = [];
 	let malformed = 0;
 
 	for (const session of sessions) {
-		malformed += session.malformed ?? 0;
+		const badLines = session.malformed ?? 0;
+		malformed += badLines;
+		if (badLines > 0) malformedFiles.push({ file: session.file, lines: badLines });
+		if (session.unreadable === true) unreadableFiles.push(session.file);
 		let counted = false;
 		for (const entry of session.entries) {
 			if (entry.kind === SCAN) {
@@ -221,11 +243,19 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 	//    verdict carries `hits: n` but returns before `classify()`, and a `no-model` entry never
 	//    resolved a model, so neither can time out: including them reported `0.00% pass` over 20
 	//    adjudications with no call behind them, and let one timeout beside 99 budget verdicts read
-	//    as 1% under the 1% bar while the only call made had timed out (measured 2026-12-13). An
-	//    adjudication with no `hits` field was a single-window call whose hits the scan already
+	//    as 1% under the 1% bar while the only call made had timed out (measured 2026-12-13). The
+	//    fail-closed catch entry (`cause: "throw"`) is not a call observation either -- `classify()`
+	//    does not throw, so a throw is the detector failing around the call -- and counting it made
+	//    a throw before the call look like a call, and a throw after one count the same call twice.
+	//    An adjudication with no `hits` field was a single-window call whose hits the scan already
 	//    counted, so fall back to 1.
 	const hitBearing = adjudications.filter(
-		(a) => (a.hits ?? 1) >= 1 && a.cached !== true && !CLASSIFIER_FREE_VERDICTS.has(a.verdict) && a.cause !== "no-model",
+		(a) =>
+			(a.hits ?? 1) >= 1 &&
+			a.cached !== true &&
+			!CLASSIFIER_FREE_VERDICTS.has(a.verdict) &&
+			a.cause !== "no-model" &&
+			a.cause !== "throw",
 	);
 	const timeouts = adjudications.filter((a) => a.cause === "timeout");
 
@@ -295,6 +325,8 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 			required: thresholds.minSessions,
 			enough: sessionsWithData.size >= thresholds.minSessions,
 			malformedLines: malformed,
+			malformedFiles,
+			unreadableFiles,
 		},
 		scans: scans.length,
 		adjudications: adjudications.length,
@@ -390,12 +422,28 @@ function pct(value) {
 	return value === undefined ? "n/a" : `${(value * 100).toFixed(2)}%`;
 }
 
+/** Paths for a gate reason, capped so one broken tree cannot bury the other reasons. */
+function pathSummary(paths) {
+	const shown = paths.slice(0, 5).join(", ");
+	const more = paths.length - 5;
+	return more > 0 ? `${shown} and ${more} more` : shown;
+}
+
 function parseArgs(argv) {
-	const options = { targets: [], labels: undefined, sample: THRESHOLDS.minSample, gate: false, json: false, help: false };
+	const options = {
+		targets: [],
+		labels: undefined,
+		sample: THRESHOLDS.minSample,
+		gate: false,
+		allowMalformed: false,
+		json: false,
+		help: false,
+	};
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--json") options.json = true;
 		else if (arg === "--gate") options.gate = true;
+		else if (arg === "--allow-malformed") options.allowMalformed = true;
 		else if (arg === "--help" || arg === "-h") options.help = true;
 		else if (arg === "--labels") options.labels = argv[++i];
 		else if (arg === "--sample") options.sample = Number(argv[++i]);
@@ -419,9 +467,13 @@ Paths default to $HOME/.pi/agent/sessions.
   --gate            exit 1 unless every criterion passed. That includes failing on an
                     unmeasured, under-sampled or no-data criterion -- a rate nobody
                     measured is not a rate that passed -- on fewer than
-                    ${THRESHOLDS.minSessions} sessions with detector data, and on any
-                    malformed session line: a line that could not be parsed may be the
-                    entry a criterion needed to see.
+                    ${THRESHOLDS.minSessions} sessions with detector data, on a malformed
+                    session line (a line that could not be parsed may be the entry a
+                    criterion needed to see), and on a session file that could not be read.
+  --allow-malformed  with --gate, forgive malformed session lines: name them on stderr and
+                    evaluate the criteria anyway. Repair or delete the line when you can.
+                    A session file that could not be read is NOT forgiven -- an I/O failure
+                    is not a corrupted log.
   -h, --help        this text
 `;
 
@@ -467,6 +519,9 @@ export function main(argv = process.argv.slice(2)) {
 		console.log(`sessions: ${summary.sessions.withDetectorData} with detector data of ${summary.sessions.files} files read`);
 		console.log(`entries:  ${summary.scans} scans, ${summary.adjudications} adjudications`);
 		if (summary.sessions.malformedLines) console.log(`          (${summary.sessions.malformedLines} malformed lines skipped)`);
+		if (summary.sessions.unreadableFiles.length) {
+			console.log(`          (${summary.sessions.unreadableFiles.length} session files could not be read)`);
+		}
 		console.log("");
 		console.log(`1. FP rate among secret verdicts  ${pct(c.falsePositiveRate.value)}  (<= ${pct(c.falsePositiveRate.threshold)})  ${c.falsePositiveRate.status}`);
 		console.log(
@@ -518,12 +573,30 @@ export function main(argv = process.argv.slice(2)) {
 		const failing = [c.falsePositiveRate, c.timeoutRate, c.latencyP95Ms, c.vetoSuppression].filter(
 			(row) => row.status === "fail" || row.status === "insufficient sample" || row.status === "unmeasured" || row.status === "no data",
 		);
-		const malformed = summary.sessions.malformedLines;
-		if (malformed > 0 || !summary.sessions.enough || failing.length > 0) {
+		const { malformedLines: malformed, malformedFiles, unreadableFiles } = summary.sessions;
+		// A truncated line may be the veto entry criterion 4 needed to see, so a read set that lost
+		// one is not a population the gate can pass over -- unless the operator forgives it, in which
+		// case the files are still named so the line can be repaired or deleted.
+		const forgivenMalformed = options.allowMalformed && malformed > 0;
+		if (forgivenMalformed) {
+			console.error(
+				`gate: forgiven ${malformed} malformed session ${malformed === 1 ? "line" : "lines"} in ${pathSummary(malformedFiles.map((row) => row.file))}`,
+			);
+		}
+		const malformedBlocks = malformed > 0 && !options.allowMalformed;
+		if (unreadableFiles.length > 0 || malformedBlocks || !summary.sessions.enough || failing.length > 0) {
 			const reasons = [];
-			// A truncated line may be the veto entry criterion 4 needed to see, so a read set that lost
-			// one is not a population the gate can pass over.
-			if (malformed > 0) reasons.push(`${malformed} malformed session ${malformed === 1 ? "line" : "lines"} skipped`);
+			// An unreadable file is an I/O failure, not a corrupted log: no flag forgives it.
+			if (unreadableFiles.length > 0) {
+				reasons.push(
+					`${unreadableFiles.length} session ${unreadableFiles.length === 1 ? "file" : "files"} could not be read: ${pathSummary(unreadableFiles)}`,
+				);
+			}
+			if (malformedBlocks) {
+				reasons.push(
+					`${malformed} malformed session ${malformed === 1 ? "line" : "lines"} in ${pathSummary(malformedFiles.map((row) => row.file))}`,
+				);
+			}
 			if (!summary.sessions.enough) reasons.push(`${summary.sessions.withDetectorData} of ${THRESHOLDS.minSessions} sessions with detector data`);
 			for (const row of failing) reasons.push(`${row.name ?? "criterion"} = ${row.status}`);
 			console.error(`gate: FAIL - ${reasons.join("; ")}`);

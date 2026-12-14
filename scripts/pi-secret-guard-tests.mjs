@@ -2407,7 +2407,7 @@ console.log("\ndetector: a later handler cannot restore what was withheld (asser
 	);
 	check(
 		"and the ledger records the failure",
-		entriesOf(failing, "secret-routing.adjudicate").some((e) => e.data.verdict === "unavailable" && e.data.cause === "error") &&
+		entriesOf(failing, "secret-routing.adjudicate").some((e) => e.data.verdict === "unavailable" && e.data.cause === "throw") &&
 			entriesOf(failing, "secret-routing.adjudicate").length === 1 &&
 			entriesOf(failing, "secret-routing.taint").length === 1,
 		JSON.stringify(failing.appended().map((e) => e.customType)),
@@ -3110,20 +3110,35 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 	);
 
 	// Session files are the denominator `--gate` compares against twenty, so the walk has to count a
-	// symlink or a repeated path once, not twice -- and must not follow a link into a cycle.
+	// symlink or a repeated path once, not twice -- and must not follow a link into a cycle. A link
+	// *inside* the tree is skipped; a link that is the argument is resolved, because the documented
+	// invocation is a path an operator may have relocated, and reporting zero files for it is a
+	// false "no data" verdict rather than a safe one.
 	const walkDir = join(dir, "walk");
 	mkdirSync(walkDir);
 	const realFile = join(walkDir, "real.jsonl");
 	writeFileSync(realFile, "");
 	symlinkSync(realFile, join(walkDir, "link.jsonl"));
+	const unlistable = join(walkDir, "unlistable");
+	mkdirSync(unlistable);
+	writeFileSync(join(unlistable, "hidden.jsonl"), "");
+	chmodSync(unlistable, 0o000);
 	const linkedDir = join(dir, "walk-linked");
 	mkdirSync(linkedDir);
 	symlinkSync(walkDir, join(linkedDir, "nested"));
+	const targetLink = join(dir, "walk-target-link");
+	symlinkSync(walkDir, targetLink);
 	check(
-		"the walk skips symlinks and returns each path once",
+		"the walk skips symlinks inside the tree, tolerates an unlistable child, and returns each path once",
 		findSessionFiles([walkDir, walkDir, linkedDir]).join(",") === realFile,
 		JSON.stringify(findSessionFiles([walkDir, walkDir, linkedDir])),
 	);
+	check(
+		"and a symlinked target is resolved, not reported as an empty tree",
+		findSessionFiles([targetLink]).join(",") === realFile,
+		JSON.stringify(findSessionFiles([targetLink])),
+	);
+	chmodSync(unlistable, 0o755);
 
 	// --- the fail-closed throw path -------------------------------------------------------
 	// `classify()` throwing is the failure the handler's catch exists for, and this path withholds
@@ -3143,6 +3158,15 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 			thrownEntry?.data.withheld === true &&
 			summarise([thrownSession]).criteria.falsePositiveRate.withheld === 1,
 		JSON.stringify({ entry: thrownEntry?.data, fp: summarise([thrownSession]).criteria.falsePositiveRate }),
+	);
+	// `classify()` does not throw, so this entry is the detector failing around the call. Counting it
+	// made a throw before the call look like a call observation for the timeout rate.
+	check(
+		"and a throw before any verdict is not a call observation",
+		thrownEntry?.data.cause === "throw" &&
+			summarise([thrownSession]).criteria.timeoutRate.over === 0 &&
+			summarise([thrownSession]).criteria.timeoutRate.status === "no data",
+		JSON.stringify({ entry: thrownEntry?.data, timeout: summarise([thrownSession]).criteria.timeoutRate }),
 	);
 
 	// On a local dispatch with the taint recorded the same throw passes the result, so the entry
@@ -3177,6 +3201,14 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 			taintFailedEntries.filter((e) => e.data.withheld === true).length === 1 &&
 			summarise([taintFailedSession]).criteria.falsePositiveRate.withheld === 1,
 		JSON.stringify(taintFailedEntries.map((e) => e.data)),
+	);
+	// The same result is one call, so criterion 2 must not count the verdict entry and the catch
+	// entry as two observations.
+	check(
+		"a throw after the verdict does not count the same call twice in the timeout denominator",
+		summarise([taintFailedSession]).criteria.timeoutRate.over === 1 &&
+			taintFailedEntries.filter((e) => e.data.cause === "throw").length === 1,
+		JSON.stringify({ timeout: summarise([taintFailedSession]).criteria.timeoutRate, causes: taintFailedEntries.map((e) => e.data.cause) }),
 	);
 
 	// The mirror case. On a local dispatch the verdict entry never claims the withhold -- nothing was
@@ -3342,23 +3374,59 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 	);
 
 	// A truncated line is not a session the gate can pass over: it may be the veto entry criterion
-	// 4 needed to see. The parse stays non-fatal -- the rest of the file still counts -- and the
-	// gate refuses with the reason.
-	const malformedDir = join(dir, "malformed");
-	mkdirSync(malformedDir);
-	writeFileSync(
-		join(malformedDir, "truncated.jsonl"),
-		[
-			JSON.stringify({ type: "custom", customType: "secret-routing.scan", id: "m0", data: { tool: "read", hits: 0, hit: null, veto: null, suppressed: 0, suppressedSignals: [] } }),
-			'{"type":"custom","customType":"secret-routing.scan","id":"m1","data":{"tool":"re',
-		].join("\n"),
-	);
-	const malformed = capture(() => ({ code: reportMain(["--gate", malformedDir]) }));
+	// 4 needed to see. The fixture is the all-pass one, so no other reason can force the exit
+	// status -- with a one-file fixture the session floor fails the gate anyway, and removing the
+	// malformed arm leaves the assertion as green as it was.
+	const truncated = gateFixture("truncated");
+	writeFileSync(join(truncated.dir, "truncated.jsonl"), '{"type":"custom","customType":"secret-routing.scan","id":"m1","data":{"tool":"re');
+	const malformed = capture(() => ({ code: reportMain(["--gate", truncated.dir, "--labels", truncated.labels]) }));
 	check(
-		"--gate fails on a malformed session line rather than passing over it",
-		malformed.code === 1 && /1 malformed session line skipped/.test(malformed.stderr),
+		"--gate fails on a malformed session line and names the file",
+		malformed.code === 1 && /1 malformed session line in .*truncated\.jsonl/.test(malformed.stderr),
 		JSON.stringify({ code: malformed.code, stderr: malformed.stderr }),
 	);
+	// The remedy for a line that cannot be repaired, without giving up the fail-closed default.
+	const forgiven = capture(() => ({
+		code: reportMain(["--gate", "--json", "--allow-malformed", truncated.dir, "--labels", truncated.labels]),
+	}));
+	check(
+		"--allow-malformed forgives the line, names it, and leaves --json one document",
+		forgiven.code === 0 &&
+			/gate: forgiven 1 malformed session line in .*truncated\.jsonl/.test(forgiven.stderr) &&
+			(() => {
+				try {
+					JSON.parse(forgiven.stdout);
+					return true;
+				} catch {
+					return false;
+				}
+			})(),
+		JSON.stringify({ code: forgiven.code, stderr: forgiven.stderr, stdout: forgiven.stdout.slice(0, 120) }),
+	);
+
+	// A file that cannot be read is not a malformed line: the operator must not be sent looking for a
+	// bad line in a file that has none, and no flag forgives an I/O failure.
+	const unreadableFixture = gateFixture("unreadable");
+	const lockedPath = join(unreadableFixture.dir, "locked.jsonl");
+	writeFileSync(lockedPath, "");
+	chmodSync(lockedPath, 0o000);
+	const unreadable = capture(() => ({ code: reportMain(["--gate", unreadableFixture.dir, "--labels", unreadableFixture.labels]) }));
+	check(
+		"an unreadable session file fails the gate under its own reason, with the path",
+		unreadable.code === 1 &&
+			/1 session file could not be read: .*locked\.jsonl/.test(unreadable.stderr) &&
+			!/malformed/.test(unreadable.stderr),
+		JSON.stringify({ code: unreadable.code, stderr: unreadable.stderr }),
+	);
+	const unreadableAllowed = capture(() => ({
+		code: reportMain(["--gate", "--allow-malformed", unreadableFixture.dir, "--labels", unreadableFixture.labels]),
+	}));
+	check(
+		"and --allow-malformed does not forgive a read error",
+		unreadableAllowed.code === 1 && /could not be read/.test(unreadableAllowed.stderr),
+		JSON.stringify({ code: unreadableAllowed.code, stderr: unreadableAllowed.stderr }),
+	);
+	chmodSync(lockedPath, 0o644);
 	rmSync(dir, { recursive: true, force: true });
 }
 

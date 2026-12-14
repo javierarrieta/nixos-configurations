@@ -14,7 +14,7 @@ not scheduled by this document.
 
 - Work in a fresh worktree off `origin/main`, not in the primary checkout.
 - Tests: `scripts/pi-secret-guard-tests.mjs`, run through `scripts/pi-secret-guard-tests.sh`.
-  No assertion may touch the network; `modelRegistry.classify` is the stub point (`:199`).
+  No assertion may touch the network; `modelRegistry.classify` is the stub point.
 - Each task is one commit, with the assertion it turns green named in the message.
 - Do not push without explicit operator confirmation (repo AGENTS.md).
 
@@ -147,7 +147,8 @@ from. Add to the adjudication entry:
 - `withheld: true` plus the dispatched provider — the denominator of the false-positive rate.
   **Superseded 2026-12-13**; see the addendum. The fields shipped as written; what they *mean*
   changed.
-- `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`.
+- `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`, and
+  `cause: "throw"` on the fail-closed catch entry (not a classify observation).
 
 The failure path appends one entry per gated result; a throw that writes nothing puts the
 denominator and the numerator in different logs.
@@ -167,10 +168,11 @@ What shipped:
   up in a different log from the denominator. `provider` is on every entry, not only a withheld
   one, so the false-positive sample is reviewable per destination.
 - `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`.
-- the **throw path writes an adjudicate entry too** (`cause: "error"`, `why: "detector threw
-  before a verdict"`). Before this, the results that never reached a verdict were absent from the
-  same log their denominator lives in, and every rate was computed over a population with the
-  failures quietly removed.
+- the **throw path writes an adjudicate entry too** (`cause: "throw"`, `why: "detector threw
+  before a verdict"`; `throw` so criterion 2 does not count it as a call, and so a taint-append
+  failure after a verdict does not count the same call twice). Before this, the results that never
+  reached a verdict were absent from the same log their denominator lives in, and every rate was
+  computed over a population with the failures quietly removed.
 
 **One inference, recorded where it can be found.** `ClassifierResult` has no field distinguishing
 a timeout from another error, so `cause` is derived: `aborted` is attributed to the one deadline
@@ -305,6 +307,32 @@ the same reason as the addendum above.
   line count are gone.
 
 Suite after this round: **390 passed, 0 failed.**
+
+## Addendum — 2026-12-13, targeted review of those fixes: the gate's arms and the walk
+
+A focused review of the pushed head found the fixes still short in four places. One more commit
+fixes them; the suite is **396 passed, 0 failed.**
+
+- **`findSessionFiles` skipped a symlinked target**, so `--gate ~/.pi/agent/sessions` on a host
+  where that path is a link reported zero files and a normal-looking "no data". Targets are now
+  resolved with `realpathSync`; links *inside* the tree are still skipped, for the loop and
+  duplicate reasons the docstring gives.
+- **The malformed-line gate was unattributed, unbounded and miscounted read errors.** It failed on
+  any bad line without naming the file, reported an unreadable session as a malformed line, and
+  had no remedy for an append-only log. It now names the offending files, counts unreadable files
+  under their own reason, and takes `--allow-malformed`, which prints the files it forgave and
+  evaluates the criteria anyway — an unreadable file is never forgiven.
+- **Criterion 2 still counted the catch entry.** `classify()` does not throw, so a throw before
+  the call was not a call observation, and a throw after a verdict counted the same call twice.
+  The catch entry now carries `cause: "throw"` and the denominator excludes it.
+- Docs: §6.2 and §10 P6 now say the laptop endpoint is the default titan URL and that the
+  unrecorded fact is the route, `queueMs: 0` no longer reads as "pure transport", row 2's "the
+  throw path logs nothing" clause is replaced by the string-match caveat, and the stale `:199`
+  reference in this plan is gone.
+
+The gate's own arms are now tested: a `fail` criterion, an `insufficient sample`, an all-pass run,
+and a malformed line inside the all-pass fixture, whose removal of the malformed arm would
+otherwise leave the suite green.
 
 ## Explicitly not in this plan
 

@@ -64,9 +64,10 @@ sets nothing else: the per-tool breakdown from phase 1's scan log (§2b) is what
 API (`POST /v1/systemone`: a `state` plus typed `bool`/`choice`/`score` questions,
 returning probabilities, no generated text). It is self-hosted, costs nothing per
 call, and answers in 28-130 ms of CPU per single-question call on **titan**
-(measured 2026-12-10) — which is **not** what a client waits. The measured round trips,
-with the host class each was taken from, are recorded once in §10 P6 and cited from there;
-that figure is the number that decides `TIMEOUT_MS` (§9 bullet 13). It shares no accelerator with
+(measured 2026-12-10) — which is **not** what a client waits. The measured round trips are
+recorded once in §10 P6 and cited from there, each with its host class named except the laptop
+observation, which records its endpoint but not whether the route was the mesh or the public
+internet; that figure is the number that decides `TIMEOUT_MS` (§9 bullet 13). It shares no accelerator with
 any chat model, so adjudication can neither starve halogen nor be starved by it. pi
 supports the API natively: `typesafe` is a
 built-in provider whose `jev-latest` model uses `api: "typesafe-system-one"`,
@@ -156,7 +157,10 @@ sample as a pass would be the most expensive error the gate could make. `--gate`
 status mean the verdict, so the gate can be run rather than remembered, and it **fails closed**:
 `unmeasured`, `insufficient sample` and `no data` each fail it, because a criterion nobody
 measured is not a criterion that passed, and so does a malformed session line: a line that could
-not be parsed may be the entry a criterion needed to see. Label keys are `"<session path>#<entry id>`, or a bare
+not be parsed may be the entry a criterion needed to see. `--allow-malformed` forgives that line
+for a log that cannot be repaired, naming the file on stderr before evaluating the criteria; a
+session file that could not be read is never forgiven, because an I/O failure is not a corrupted
+log. Label keys are `"<session path>#<entry id>`, or a bare
 entry id where ids do not collide — pi mints entry ids unique within a session, not across
 sessions, so a bare-id map over a fleet-wide read can apply one verdict to two entries.
 
@@ -165,7 +169,7 @@ sessions, so a bare-id map over a fleet-wide read can apply one verdict to two e
 | Criterion | Threshold | Measured from (new fields marked **+**) |
 |---|---|---|
 | False-positive rate among secret verdicts | a labelled weekly sample of ≥ 20 **non-cached** `verdict: "secret"` adjudications is reviewed; **≤ 5% false positives** | **+** the dispatched provider on the adjudicate entry, plus the sampled verdicts. **The denominator changed 2026-12-13:** it was withheld results, but `willWithhold = secret && !local`, so a host whose dispatched provider is self-hosted — which is the case on the one host that opts in today — records zero withheld however many false positives it produces, and this row could never leave *unmeasured*. **Two corrections the same day.** (a) The cached-verdict exclusion is load-bearing: the verdict memo answers a re-read of the same bytes with the same verdict and no request, and the handler logs it anyway, so one file read four times was four `secret` entries and one judgement — 20 labels over 20 cached copies of one text satisfied the ≥ 20 sample and produced a verdict computed from n=1. Cached verdicts are now excluded here, as they already were from the timeout and latency rows. Identical content read in **separate** sessions still counts again — the memo is per session and no content digest is logged — so the sample is non-cached, not distinct content. (b) `withheld` is reported but is **not** a subset of this population, and a budget verdict is not a subset of `withheld` either: it carries the verdict string `budget exceeded` or `turn budget exceeded` (`outcome` is the handler's in-memory field and is never logged), and on a local dispatch it sets no `withheld` at all. It is counted beside this row as `budgetWithholds`, from the verdict string rather than from `withheld`, deliberately outside the classifier's false-positive rate, because it is a prefilter-volume decision no classifier judgement could explain. A clear-follows-withhold ratio is **not** this measure: one clear covers every prior withhold, and the design's recommended response — the pin — writes no clear, so an operator doing the right thing would score zero |
-| Timeout rate | ≤ 1% of the hit-bearing results the classifier was asked about end in a timeout | **+** `cause: "timeout"` on the adjudicate entry, over results with ≥ 1 hit that reached a call. A budget verdict carries `hits` but returns before `classify()`, and a `no-model` entry never resolved a model, so neither can time out: including them let a budget-only log report `0.00% pass` over adjudications with no call behind them, and let one timeout beside 99 budget verdicts read as 1% under the 1% bar while the only call made had timed out (measured 2026-12-13). Today a timeout, a 5xx, an unresolvable model and a wrong-shaped answer all collapse into `unavailable`, and the throw path logs nothing |
+| Timeout rate | ≤ 1% of the hit-bearing results the classifier was asked about end in a timeout | **+** `cause: "timeout"` on the adjudicate entry, over results with ≥ 1 hit that reached a call. A budget verdict carries `hits` but returns before `classify()`, and a `no-model` entry never resolved a model, so neither can time out: including them let a budget-only log report `0.00% pass` over adjudications with no call behind them, and let one timeout beside 99 budget verdicts read as 1% under the 1% bar while the only call made had timed out (measured 2026-12-13). The fail-closed catch writes its own entry with `cause: "throw"` and is excluded too: `classify()` does not throw, so a throw is the detector failing around the call rather than a call observation, and counting it made a throw before a call look like one and a throw after a verdict count the same call twice. Today a timeout, a 5xx, an unresolvable model and a wrong-shaped answer all collapse into `unavailable`; the timeout/error split is a string match on the failure, not a measurement |
 | Added latency | p95 of adjudicated results ≤ 1.0 s | **+** `adjudicateMs` + `queueMs` on the adjudicate entry. Prefilter `ms` is sub-millisecond and would pass this gate vacuously while the WAN round trip and the `MAX_CONCURRENT` queue wait go unrecorded |
 | Credential signals discarded by a veto | **zero.** Any of the six named credential-shaped signals appearing in a veto's `suppressedSignals` fails the gate | **+** suppressed `hits` and `suppressedSignals` on the scan entry. **This replaced a rate 2026-12-13, twice over.** It began as "veto rate", which scored 16.67% on one no-op veto out of six results; it became suppressed-hits-over-signals-seen, and that was wrong too, because the unit is match *occurrences* and sops ciphertext is a dense pile of high-entropy runs — one read of this repo's own `secrets.yaml` records **117 suppressed matches**, so the ratio is dominated by content the veto was right to drop while a veto that discarded a real private key dilutes into a pass — one credential among those 117 matches is below 1% before any seen hit joins the denominator, under a 2% bar. Kind, not count, is the question: discarding `high-entropy` inside ciphertext is the veto doing its job; discarding `private-key`, `age-key`, `aws-key-id`, `github-token`, `slack-token` or `k3s-token` is the leak §9 bullet 18 accepts on the condition that it stays measurable. The per-result ratio and the match count are still printed, as context. A vetoed scan predating the `suppressed` field cannot be attributed and makes this row `no data`, which fails the gate; so does a read set with no signal-bearing result at all, because nothing to judge is `no data` rather than a pass — the same answer criteria 2 and 3 give an empty denominator. **The six names are the whole scope, and the exclusions are decisions:** `password-assignment`, `passwd`, `token-assignment`, `secret-assignment` and `api-key` are assignment- and prose-shaped (they fire on `token = ENC[...]` and on documentation about keys); `authorization-header` and `bearer-token` match prose as readily as a key; `ssh-public-key` carries no secret; and the `high-entropy` pseudo-signal fires on every sops ciphertext run. A veto that discards only those reports `pass` — the blind spot §9 bullet 18's "stays measurable" condition does not cover — and the test suite pins the exclusion list so a new writer signal has to be classified |
 | Per-tool hit rate | recorded per tool and reported before `CONFIDENCE` is changed | `tool`, `hit` |
@@ -805,12 +809,15 @@ anything about secrecy. Two consequences the probe could not show:
 - **A false positive writes a taint, and taint is monotonic.** That session was gated for its
   remaining life because it read a README. The cost of this mode is the sticky taint, not the
   withhold — the withhold never fired, because the dispatched provider was local.
-- **The laptop's round trip is ~1 s.** 1042 ms and 1012 ms, both with `queueMs: 0`, so that is
-  pure transport and not contention. The network position was not recorded, so this figure cannot
-  be assigned to one of §10 P6's classes (LAN, mesh, public internet) and P6 records it as an
-  unclassified observation. It is above §2b's 1.0 s latency gate either way, which leaves
-  `TIMEOUT_MS = 1500` about 50% headroom over the median. §2b's latency row and `TIMEOUT_MS` both
-  need to be revisited against it.
+- **The laptop's round trip is ~1 s.** 1042 ms and 1012 ms, both with `queueMs: 0`, which rules
+  out the `MAX_CONCURRENT` wait only: the rest is request, server inference and response, not
+  transport alone. The host is `macbookpro`, which sets no `pi.classifier.baseUrl`, so the
+  endpoint is the default `https://jev.titan.arrieta.eu/v1`
+  (`modules/home-manager/pi/default.nix`). What the measurement did not record is the **route** —
+  whether that round trip took the mesh or the public internet — so it is assigned to neither of
+  §10 P6's classes (LAN, mesh, public internet). It is above §2b's 1.0 s latency gate either way,
+  which leaves `TIMEOUT_MS = 1500` about 50% headroom over the median. §2b's latency row and
+  `TIMEOUT_MS` both need to be revisited against it.
 
 **Open, deliberately not decided here:** whether to veto ssh public keys the way certificates are
 already vetoed. The consistent argument is that a bare public key carries no secret and
@@ -922,8 +929,9 @@ taint could not be recorded, so it is absent on a local dispatch whose taint was
 is the case on the one host that opts in today — and the false-positive rate is computed over
 `verdict: "secret"`, not over this field), and `cause: "timeout" | "error" |
 "no-model" | "shape"` on every `unavailable`, so a timeout is separable from an auth error,
-an unresolvable model and a wrong-shaped answer. **The failure path appends one entry per
-gated result**: a throw that writes nothing would leave the denominator and the numerator in
+an unresolvable model and a wrong-shaped answer; the fail-closed catch writes its own entry with
+`cause: "throw"`, which a reader keeps out of criterion 2's denominator. **The failure path
+appends one entry per gated result**: a throw that writes nothing would leave the denominator and the numerator in
 different logs. That entry carries `taintEntryWritten: false` when the taint entry could not be
 recorded, so a reader can tell "the ledger does not know" from "the withhold did not happen".
 **On a vetoed result the suppressed hit list is
@@ -1677,10 +1685,10 @@ gate is not comfortably clear of the observed range, and that `TIMEOUT_MS = 1500
 above the worst p95 seen. The 0.40–0.42 s figure above is roughly half this one, so the two are
 different network
 positions and neither supersedes the other; the constant must be set from the slowest class, not the
-nearest one. A laptop observation exists (§6.2: 1042/1012 ms, above the gate on its own), but
-its network position was not recorded, so it is assigned to no class here and is not in the margin
-above; §9 bullet 7 says a laptop over the public internet is a real route for two hosts, and that
-figure is still missing. The 28-130 ms figure in §1 is server CPU, not client wait — the
+nearest one. A laptop observation exists (§6.2: 1042/1012 ms, above the gate on its own) against
+the default titan endpoint, but the route it took — mesh or public internet — was not recorded, so
+it is assigned to no class here and is not in the margin above; §9 bullet 7 says a laptop over the
+public internet is a real route for two hosts, and that figure is still missing. The 28-130 ms figure in §1 is server CPU, not client wait — the
 difference is the network, and it is an order of magnitude. That puts `TIMEOUT_MS = 1500` at
 roughly 2.6x the slower of the two samples — **n = 2 per path**, which is not the support a
 two-decimal ratio implies, and §9 bullet 13 says the ratio is not the trigger anyway: the

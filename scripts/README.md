@@ -76,6 +76,7 @@ to every session; this reads them and prints the five criteria with their thresh
 ```sh
 ./scan-log-report.mjs                      # defaults to $HOME/.pi/agent/sessions
 ./scan-log-report.mjs --gate path/to/dir   # exit 1 unless every criterion passed
+./scan-log-report.mjs --gate --allow-malformed path/to/dir  # forgive a corrupted line, naming it
 ./scan-log-report.mjs --json               # machine-readable
 ./scan-log-report.mjs --labels labels.json # feed back the false-positive verdicts
 ```
@@ -90,7 +91,9 @@ would have gone to — and the keys to label them by.
 Three things the report deliberately does not treat as a pass. `--gate` fails closed: an
 `unmeasured`, `insufficient sample` or `no data` criterion exits 1, because a rate nobody measured
 is not a rate that passed; so does a malformed session line, because the line that could not be
-parsed may be the vetoed scan criterion 4 needed to see. And a secret verdict answered from the
+parsed may be the vetoed scan criterion 4 needed to see; and so does a session file that could not
+be read. `--allow-malformed` forgives a malformed line — naming the file on stderr — for a log
+that cannot be repaired, and does not forgive a read error. And a secret verdict answered from the
 verdict memo is not a second observation — re-reading one file four times is one judgement, so
 cached verdicts are excluded from the false-positive denominator and from the sample, and reported
 separately. Identical content read in **separate sessions** still counts again: the memo is per
