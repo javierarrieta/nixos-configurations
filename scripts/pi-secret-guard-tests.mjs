@@ -2716,7 +2716,7 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 	// falsifiable if the script reads the fields the extension actually appends. A hand-written
 	// fixture would pass even if the two disagreed, which is how a rate-based gate becomes a rate
 	// nobody computes.
-	const { summarise, readSession, secretSample, main: reportMain, CREDENTIAL_SIGNALS } = await import("./scan-log-report.mjs");
+	const { summarise, readSession, secretSample, findSessionFiles, main: reportMain, CREDENTIAL_SIGNALS } = await import("./scan-log-report.mjs");
 
 	// The reader's criterion-4 gate is a set of signal NAMES, and a name that drifts from the
 	// writer's would empty the gate in silence -- a credential signal renamed on one side simply
@@ -2729,11 +2729,40 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 	const hitBlock = writerSource.match(/const HIT_SIGNALS[^=]*= \[([\s\S]*?)\n\];/);
 	if (!hitBlock) throw new Error("could not find HIT_SIGNALS in the detector source");
 	const hitSignals = new Set([...hitBlock[1].matchAll(/signal: "([^"]+)"/g)].map((match) => match[1]));
+	// The classification of every writer signal, as a decision recorded here rather than inferred
+	// from the reader's set: the set alone cannot tell "this is not a credential" from "someone
+	// deleted the member". A new signal in `HIT_SIGNALS` fails the loop below until it is added to
+	// one side or the other, and a member removed from `CREDENTIAL_SIGNALS` fails because it is in
+	// neither.
+	const NON_CREDENTIAL_SIGNALS = {
+		"password-assignment": "assignment-shaped: fires on `password = ENC[...]` and on prose",
+		passwd: "matches prose such as /etc/passwd and password-policy text",
+		"token-assignment": "assignment-shaped: fires on `token = ENC[...]` and on prose",
+		"secret-assignment": "assignment-shaped: fires on `secret = ENC[...]` and on prose",
+		"api-key": "matches a key *name* in prose (the <YOUR_API_KEY> README case), not a value",
+		"authorization-header": "matches `Authorization:` in prose, documentation and ciphertext values",
+		"bearer-token": "matches `Bearer <token>` in prose as readily as a live token",
+		"ssh-public-key": "a public key carries no secret (§9 bullet 18)",
+	};
 	for (const signal of CREDENTIAL_SIGNALS) {
 		check(
 			`criterion 4's credential set names a signal the writer can emit: ${signal}`,
 			hitSignals.has(signal),
 			`${signal} not in HIT_SIGNALS [${[...hitSignals].join(", ")}]`,
+		);
+	}
+	for (const signal of hitSignals) {
+		check(
+			`and every writer signal is classified, not silently ignored: ${signal}`,
+			CREDENTIAL_SIGNALS.has(signal) || Object.hasOwn(NON_CREDENTIAL_SIGNALS, signal),
+			`${signal}: add it to CREDENTIAL_SIGNALS or to NON_CREDENTIAL_SIGNALS with a reason`,
+		);
+	}
+	for (const [signal, reason] of Object.entries(NON_CREDENTIAL_SIGNALS)) {
+		check(
+			`a signal the gate leaves out is one the writer still emits: ${signal} (${reason})`,
+			hitSignals.has(signal) && !CREDENTIAL_SIGNALS.has(signal),
+			`${signal} in HIT_SIGNALS=${hitSignals.has(signal)} in CREDENTIAL_SIGNALS=${CREDENTIAL_SIGNALS.has(signal)}`,
 		);
 	}
 	check(
@@ -2925,6 +2954,83 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 		JSON.stringify(budgetLocal.criteria.falsePositiveRate),
 	);
 
+	// The other classifier-free string, from the writer: thirteen hit-bearing reads in one turn, so
+	// the thirteenth is over `MAX_PER_TURN` and reads `verdict: "turn budget exceeded"`. Without a
+	// fixture for it a typo in the reader's second string folded these into criterion 1's
+	// denominator and under-reported `budgetWithholds` -- silently, on the shape a sweep produces.
+	const turnH = detectorHarness(REMOTE);
+	await turnH.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	turnH.setClassifier(CLASSIFIER, classifiedClean());
+	for (let i = 0; i < 13; i++) await turnH.result("read", textBlock(`api_key = "sk-${i}"`));
+	const turnBudgets = entriesOf(turnH, "secret-routing.adjudicate").filter((e) => e.data.verdict === "turn budget exceeded");
+	const turnSummary = summarise([serialize(turnH, "turn-budget.jsonl")]);
+	check(
+		"the turn-budget verdict string is counted beside criterion 1 too",
+		turnBudgets.length === 1 &&
+			turnSummary.criteria.falsePositiveRate.budgetWithholds === 1 &&
+			turnSummary.criteria.falsePositiveRate.secretVerdicts === 0,
+		JSON.stringify({ entries: entriesOf(turnH, "secret-routing.adjudicate").map((e) => e.data.verdict), fp: turnSummary.criteria.falsePositiveRate }),
+	);
+
+	// --- criterion 2's population is the calls, not the hit-bearing entries ------------------
+	// A budget verdict carries `hits: n` but returns before `classify()`, so it can never time
+	// out. Counting it made the denominator a measure of sweep size: 99 budget verdicts beside
+	// one timeout read as 1/100 = 1% and passed the 1% bar while the only call made had timed out
+	// (measured 2026-12-13). The rows are hand-built here because the writer's strings are pinned
+	// by the harness cases above; this pins the arithmetic the population feeds.
+	const adjudicationRow = (id, data) => ({ kind: "secret-routing.adjudicate", id, data });
+	const dilution = summarise([
+		{
+			file: "dilution.jsonl",
+			malformed: 0,
+			entries: [
+				...Array.from({ length: 99 }, (_, i) =>
+					adjudicationRow(`b${i}`, { tool: "read", windows: 0, verdict: "budget exceeded", probability: null, hits: 9, provider: REMOTE.provider }),
+				),
+				adjudicationRow("t0", {
+					tool: "read",
+					windows: 1,
+					verdict: "unavailable",
+					probability: null,
+					cause: "timeout",
+					adjudicateMs: 1500,
+					queueMs: 0,
+					provider: REMOTE.provider,
+				}),
+			],
+		},
+	]);
+	check(
+		"a budget verdict cannot dilute one timeout under the 1% bar",
+		dilution.criteria.timeoutRate.over === 1 && dilution.criteria.timeoutRate.value === 1 && dilution.criteria.timeoutRate.status === "fail",
+		JSON.stringify(dilution.criteria.timeoutRate),
+	);
+	const budgetOnly = summarise([
+		{
+			file: "budget-only.jsonl",
+			malformed: 0,
+			entries: Array.from({ length: 20 }, (_, i) =>
+				adjudicationRow(`c${i}`, { tool: "read", windows: 0, verdict: "turn budget exceeded", probability: null, hits: 3, provider: REMOTE.provider }),
+			),
+		},
+	]);
+	check(
+		"a log with no classifier call is no data for the timeout rate, not a pass over zero",
+		budgetOnly.criteria.timeoutRate.over === 0 && budgetOnly.criteria.timeoutRate.status === "no data",
+		JSON.stringify(budgetOnly.criteria.timeoutRate),
+	);
+	check(
+		"and a no-model entry never reached a call to time out",
+		summarise([
+			{
+				file: "no-model.jsonl",
+				malformed: 0,
+				entries: [adjudicationRow("n0", { tool: "read", windows: 1, verdict: "unavailable", cause: "no-model", provider: REMOTE.provider })],
+			},
+		]).criteria.timeoutRate.status === "no data",
+		"a no-model entry was counted as a call",
+	);
+
 	// --- the veto that discards a credential: the leak the veto set risks ------------------
 	// Real writer output again. `AGE-SECRET-KEY-` with nothing after it is the signal name, not
 	// key material, so it is safe to keep in the tree; `ENC[` vetoes the whole result, so the
@@ -2978,16 +3084,46 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 
 	// The sample is what an operator labels from, and the documented order is newest first. The
 	// limit is below the entry count on purpose: a truncation that kept the oldest n returned the
-	// same order over three entries and passed.
-	const sampleOrder = secretSample(
+	// same order over three entries and passed. The entries go through `readSession`, because the
+	// field the order sorts on is the envelope `timestamp` the parser has to carry -- a unit test
+	// over hand-built objects cannot see it being dropped.
+	const orderFile = join(dir, "order.jsonl");
+	writeFileSync(
+		orderFile,
 		[
-			{ id: "old", verdict: "secret", timestamp: "2026-12-13T09:00:00.000Z" },
-			{ id: "new", verdict: "secret", timestamp: "2026-12-13T11:00:00.000Z" },
-			{ id: "mid", verdict: "secret", timestamp: "2026-12-13T10:00:00.000Z" },
-		],
-		2,
-	).map((entry) => entry.id);
-	check("the labelling sample is newest first, and truncates from the old end", sampleOrder.join(",") === "new,mid", sampleOrder.join(","));
+			{ id: "old", timestamp: "2026-12-13T09:00:00.000Z" },
+			{ id: "new", timestamp: "2026-12-13T11:00:00.000Z" },
+			{ id: "mid", timestamp: "2026-12-13T10:00:00.000Z" },
+		]
+			.map(({ id, timestamp }) =>
+				JSON.stringify({ type: "custom", customType: "secret-routing.adjudicate", id, timestamp, data: { verdict: "secret", provider: REMOTE.provider } }),
+			)
+			.join("\n"),
+	);
+	const parsedJudge = readSession(orderFile).entries.map((entry) => ({ ...entry.data, id: entry.id, timestamp: entry.timestamp }));
+	const sampleOrder = secretSample(parsedJudge, 2).map((entry) => entry.id);
+	check(
+		"the labelling sample is newest first, truncates from the old end, and keeps the parsed timestamp",
+		sampleOrder.join(",") === "new,mid" &&
+			secretSample(parsedJudge, 20).every((entry) => typeof entry.timestamp === "string" && entry.timestamp !== ""),
+		JSON.stringify({ order: sampleOrder, parsed: parsedJudge.map((entry) => entry.timestamp) }),
+	);
+
+	// Session files are the denominator `--gate` compares against twenty, so the walk has to count a
+	// symlink or a repeated path once, not twice -- and must not follow a link into a cycle.
+	const walkDir = join(dir, "walk");
+	mkdirSync(walkDir);
+	const realFile = join(walkDir, "real.jsonl");
+	writeFileSync(realFile, "");
+	symlinkSync(realFile, join(walkDir, "link.jsonl"));
+	const linkedDir = join(dir, "walk-linked");
+	mkdirSync(linkedDir);
+	symlinkSync(walkDir, join(linkedDir, "nested"));
+	check(
+		"the walk skips symlinks and returns each path once",
+		findSessionFiles([walkDir, walkDir, linkedDir]).join(",") === realFile,
+		JSON.stringify(findSessionFiles([walkDir, walkDir, linkedDir])),
+	);
 
 	// --- the fail-closed throw path -------------------------------------------------------
 	// `classify()` throwing is the failure the handler's catch exists for, and this path withholds
@@ -3119,47 +3255,54 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 
 	// An all-pass log: 20 sessions with data, 20 labelled secret verdicts, latencies under the
 	// gate. Exit 0, the PASS verdict on stderr, and `--json` stdout still one JSON document --
-	// which it was not while the PASS line went to stdout.
-	const passDir = join(dir, "pass");
-	mkdirSync(passDir);
-	const passLabels = {};
-	for (let i = 0; i < 20; i++) {
-		const id = `p${i}`;
-		const path = join(passDir, `s${String(i).padStart(2, "0")}.jsonl`);
-		writeFileSync(
-			path,
-			[
-				{
-					type: "custom",
-					customType: "secret-routing.scan",
-					id: `scan${i}`,
-					data: { tool: "read", bytes: 40, ms: 0.1, hit: "token-assignment", hits: 1, veto: null, suppressed: 0, suppressedSignals: [] },
-				},
-				{
-					type: "custom",
-					customType: "secret-routing.adjudicate",
-					id,
-					timestamp: "2026-12-13T10:00:00.000Z",
-					data: {
-						tool: "read",
-						windows: 1,
-						verdict: "secret",
-						probability: 0.97,
-						signal: "token-assignment",
-						provider: REMOTE.provider,
-						adjudicateMs: 200,
-						queueMs: 0,
+	// which it was not while the PASS line went to stdout. The same shape one field away is the
+	// fail case, so criterion 3's `fail` arm and criterion 1's `insufficient sample` arm are
+	// exercised by the same builder: without those, deleting `fail` from the failing filter left
+	// the suite green while the gate exited 0 over a criterion over threshold.
+	const gateFixture = (name, { adjudicateMs = 200, labelled = 20 } = {}) => {
+		const fixtureDir = join(dir, name);
+		mkdirSync(fixtureDir);
+		const fixtureLabels = {};
+		for (let i = 0; i < 20; i++) {
+			const id = `${name.replace(/[^a-z]/g, "")}${i}`;
+			const path = join(fixtureDir, `s${String(i).padStart(2, "0")}.jsonl`);
+			writeFileSync(
+				path,
+				[
+					{
+						type: "custom",
+						customType: "secret-routing.scan",
+						id: `scan${i}`,
+						data: { tool: "read", bytes: 40, ms: 0.1, hit: "token-assignment", hits: 1, veto: null, suppressed: 0, suppressedSignals: [] },
 					},
-				},
-			]
-				.map((row) => JSON.stringify(row))
-				.join("\n"),
-		);
-		passLabels[`${path}#${id}`] = "tp";
-	}
-	const labelsFile = join(dir, "pass-labels.json");
-	writeFileSync(labelsFile, JSON.stringify(passLabels));
-	const passing = capture(() => ({ code: reportMain(["--gate", "--json", passDir, "--labels", labelsFile]) }));
+					{
+						type: "custom",
+						customType: "secret-routing.adjudicate",
+						id,
+						timestamp: "2026-12-13T10:00:00.000Z",
+						data: {
+							tool: "read",
+							windows: 1,
+							verdict: "secret",
+							probability: 0.97,
+							signal: "token-assignment",
+							provider: REMOTE.provider,
+							adjudicateMs,
+							queueMs: 0,
+						},
+					},
+				]
+					.map((row) => JSON.stringify(row))
+					.join("\n"),
+			);
+			if (i < labelled) fixtureLabels[`${path}#${id}`] = "tp";
+		}
+		const labelsPath = join(dir, `${name}-labels.json`);
+		writeFileSync(labelsPath, JSON.stringify(fixtureLabels));
+		return { dir: fixtureDir, labels: labelsPath };
+	};
+	const passFixture = gateFixture("pass");
+	const passing = capture(() => ({ code: reportMain(["--gate", "--json", passFixture.dir, "--labels", passFixture.labels]) }));
 	check(
 		"--gate passes only when every criterion is measured, and says so on stderr",
 		passing.code === 0 && /gate: PASS/.test(passing.stderr),
@@ -3176,6 +3319,45 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 			}
 		})(),
 		passing.stdout.slice(0, 120),
+	);
+
+	// Criterion 3 over threshold: the same 20 sessions and 20 labels, each call 2 s. Exit 1 and the
+	// reason has to name the latency row -- `!sessions.enough` cannot see it.
+	const slowFixture = gateFixture("slow", { adjudicateMs: 2000 });
+	const slow = capture(() => ({ code: reportMain(["--gate", slowFixture.dir, "--labels", slowFixture.labels]) }));
+	check(
+		"--gate fails a criterion over threshold, not only an unmeasured one",
+		slow.code === 1 && /added latency p95 = fail/.test(slow.stderr),
+		JSON.stringify({ code: slow.code, stderr: slow.stderr }),
+	);
+
+	// Criterion 1 under-sampled: 20 sections with data, 20 secret verdicts, one label. The short
+	// sample has to be the reason, not the session floor.
+	const underLabelled = gateFixture("under-labelled", { labelled: 1 });
+	const shortSample = capture(() => ({ code: reportMain(["--gate", underLabelled.dir, "--labels", underLabelled.labels]) }));
+	check(
+		"and it fails an insufficient sample as `insufficient sample`, not as unmeasured",
+		shortSample.code === 1 && /false-positive rate among secret verdicts = insufficient sample/.test(shortSample.stderr),
+		JSON.stringify({ code: shortSample.code, stderr: shortSample.stderr }),
+	);
+
+	// A truncated line is not a session the gate can pass over: it may be the veto entry criterion
+	// 4 needed to see. The parse stays non-fatal -- the rest of the file still counts -- and the
+	// gate refuses with the reason.
+	const malformedDir = join(dir, "malformed");
+	mkdirSync(malformedDir);
+	writeFileSync(
+		join(malformedDir, "truncated.jsonl"),
+		[
+			JSON.stringify({ type: "custom", customType: "secret-routing.scan", id: "m0", data: { tool: "read", hits: 0, hit: null, veto: null, suppressed: 0, suppressedSignals: [] } }),
+			'{"type":"custom","customType":"secret-routing.scan","id":"m1","data":{"tool":"re',
+		].join("\n"),
+	);
+	const malformed = capture(() => ({ code: reportMain(["--gate", malformedDir]) }));
+	check(
+		"--gate fails on a malformed session line rather than passing over it",
+		malformed.code === 1 && /1 malformed session line skipped/.test(malformed.stderr),
+		JSON.stringify({ code: malformed.code, stderr: malformed.stderr }),
 	);
 	rmSync(dir, { recursive: true, force: true });
 }

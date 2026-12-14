@@ -252,10 +252,13 @@ Task 5, because Task 5 is what shipped them.
    it anyway. Four reads of one file were four `secret` entries and one classifier call, so the
    ≥ 20-label sample could be satisfied by 20 copies of the same text and the rate computed from
    n = 1. Cached verdicts are now excluded from the denominator, the timeout and latency rows
-   already excluded them, and the count is reported as `cachedSecrets`.
+   already excluded them, and the count is reported as `cachedSecrets`. The sample is
+   **non-cached**, not distinct content: the memo is per session and no content digest is logged,
+   so identical content read in separate sessions still counts again.
 2. **`withheld` is not a subset of `verdict: "secret"`, and a budget verdict is not a subset of
-   `withheld`.** A budget verdict carries `outcome: "secret"` and a verdict string of
-   `budget exceeded` or `turn budget exceeded` — a prefilter-volume decision, not a classifier
+   `withheld`.** A budget verdict carries the verdict string
+   `budget exceeded` or `turn budget exceeded` (`outcome` is the handler's in-memory field, never
+   logged) — a prefilter-volume decision, not a classifier
    judgement — and on a local dispatch it sets no `withheld` at all. It is reported beside
    criterion 1 as `budgetWithholds`, from the verdict string, and kept out of the classifier's
    false-positive rate.
@@ -271,8 +274,37 @@ Task 5, because Task 5 is what shipped them.
 The fixtures were the root cause, not a side issue: the sops fixture was `ENC[AES256_GCM,data:abc,
 iv:def]`, which produces zero high-entropy runs, so the test could not see the multiplicity that
 broke the metric. The block now generates ciphertext-shaped blobs and asserts the writer records
-≥ 6 suppressed matches on it. Suite after the corrections and the round-2 fixes: 360 passed,
-0 failed.
+≥ 6 suppressed matches on it. Suite after the corrections, the round-2 fixes and the second
+review round: 390 passed, 0 failed.
+
+## Addendum — 2026-12-13, second review round: what the corrections still missed
+
+A fresh review of the pushed head found these, and one more commit fixes them. Recorded here for
+the same reason as the addendum above.
+
+- **Criterion 2's denominator was every hit-bearing adjudication, including the classifier-free
+  budget verdicts and `no-model` entries.** They carry `hits` but return before `classify()`, so
+  they cannot time out: a budget-only log reported `0.00% pass` over adjudications with no call
+  behind them, and one timeout beside 99 budget verdicts read as 1% under the 1% bar while the
+  only call made had timed out. The population is now the calls, and §2b row 2 says so.
+- **`--gate`'s `fail` and `insufficient sample` arms had no test** — deleting `fail` from the
+  failing filter left the suite green — the reader's `"turn budget exceeded"` string had no
+  fixture, and the newest-first sample test bypassed `readSession`, so dropping the parsed
+  `timestamp` was silent.
+- **The credential-set test was one-directional.** Deleting one member from `CREDENTIAL_SIGNALS`,
+  or adding a signal to the writer, changed no assertion. It now classifies every name in
+  `HIT_SIGNALS` against the set or an explicit exclusion list, and §2b row 4 states the blind
+  spot: assignment-shaped names, the two header signals, the public key and the entropy
+  pseudo-signal are not counted, so a veto that discards only those reports `pass`.
+- **Malformed session lines never failed the gate**, and the session walk followed symlinks
+  despite its docstring and could count one file twice against the 20-session floor. The gate now
+  fails on a malformed line; the walk uses `lstatSync`, skips links and de-duplicates.
+- Doc corrections: the §6.2 laptop latency figure is recorded as an unclassified observation
+  (§10 P6's "No laptop-over-public-internet figure exists yet" now says exactly what is missing),
+  the addendum no longer calls `outcome` a log field, and §11's drifted line numbers and stale
+  line count are gone.
+
+Suite after this round: **390 passed, 0 failed.**
 
 ## Explicitly not in this plan
 

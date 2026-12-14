@@ -47,10 +47,17 @@ export const THRESHOLDS = {
 };
 
 /**
- * The signals that mean "a live credential is in this text", as opposed to the assignment-shaped
- * and entropy patterns that fire on ordinary repository content. Must name writer signals: a
- * test asserts every name here exists in the detector's `HIT_SIGNALS`, so a rename on either
- * side fails loudly rather than silently emptying the gate.
+ * The signals that mean "a live credential is in this text". Must name writer signals: a test
+ * asserts every name here exists in the detector's `HIT_SIGNALS`, and that every name there is
+ * either in this set or in the test's exclusion list, so a rename or a new signal on either side
+ * fails loudly rather than silently emptying the gate.
+ *
+ * The six names are the gate's whole scope, and what is left out is a decision, not an oversight:
+ * `password-assignment`, `passwd`, `token-assignment`, `secret-assignment` and `api-key` are
+ * assignment- and prose-shaped (they fire on `token = ENC[...]` and on documentation about keys);
+ * `authorization-header` and `bearer-token` match prose as readily as a key; `ssh-public-key`
+ * carries no secret; and the `high-entropy` pseudo-signal fires on every sops ciphertext run. A
+ * veto that discards only those reports **pass**, which is the blind spot §2b row 4 states.
  */
 export const CREDENTIAL_SIGNALS = new Set([
 	"private-key",
@@ -61,24 +68,43 @@ export const CREDENTIAL_SIGNALS = new Set([
 	"k3s-token",
 ]);
 
-/** Walk a directory tree for session JSONL. Symlinks are not followed. */
+/**
+ * Verdict strings the writer emits for a decision made without asking the classifier: a result
+ * over `MAX_WINDOWS` hits or over the per-turn budget is withheld on the hit count alone. These
+ * carry `hits`, so they look hit-bearing, but they return before `classify()` and can never time
+ * out; one set, used by both populations that have to leave them out.
+ */
+const CLASSIFIER_FREE_VERDICTS = new Set(["budget exceeded", "turn budget exceeded"]);
+
+/**
+ * Walk a directory tree for session JSONL. Symlinks are not followed -- a link can put one session
+ * under two paths, or make the walk loop -- and a path named twice is returned once, because files
+ * are the session count `--gate` compares against twenty.
+ */
 export function findSessionFiles(targets) {
-	const out = [];
+	const out = new Set();
 	const walk = (p) => {
 		let st;
 		try {
-			st = fs.statSync(p);
+			st = fs.lstatSync(p);
 		} catch {
 			return;
 		}
+		if (st.isSymbolicLink()) return;
 		if (st.isDirectory()) {
-			for (const name of fs.readdirSync(p)) walk(path.join(p, name));
+			let names;
+			try {
+				names = fs.readdirSync(p);
+			} catch {
+				return;
+			}
+			for (const name of names) walk(path.join(p, name));
 		} else if (st.isFile() && p.endsWith(".jsonl")) {
-			out.push(p);
+			out.add(p);
 		}
 	};
 	for (const t of targets) walk(t);
-	return out.sort();
+	return [...out].sort();
 }
 
 /** Parse one JSONL file into the detector's custom entries. Malformed lines are counted, not fatal. */
@@ -187,13 +213,20 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 	const secretVerdicts = adjudications.filter((a) => a.verdict === "secret" && a.cached !== true);
 	const cachedSecrets = adjudications.filter((a) => a.verdict === "secret" && a.cached === true);
 	const withheld = adjudications.filter((a) => a.withheld === true);
-	const budgetWithholds = adjudications.filter((a) => a.verdict === "budget exceeded" || a.verdict === "turn budget exceeded");
+	const budgetWithholds = adjudications.filter((a) => CLASSIFIER_FREE_VERDICTS.has(a.verdict));
 	const labelled = secretVerdicts.filter((a) => labelFor(a) === "fp" || labelFor(a) === "tp");
 	const falsePositives = labelled.filter((a) => labelFor(a) === "fp").length;
 
-	// 2. Timeout rate, over hit-bearing results. An adjudication with no `hits` field was a
-	//    single-window call whose hits the scan already counted, so fall back to the scan.
-	const hitBearing = adjudications.filter((a) => (a.hits ?? 1) >= 1 && a.cached !== true);
+	// 2. Timeout rate, over hit-bearing results the classifier was actually asked about. A budget
+	//    verdict carries `hits: n` but returns before `classify()`, and a `no-model` entry never
+	//    resolved a model, so neither can time out: including them reported `0.00% pass` over 20
+	//    adjudications with no call behind them, and let one timeout beside 99 budget verdicts read
+	//    as 1% under the 1% bar while the only call made had timed out (measured 2026-12-13). An
+	//    adjudication with no `hits` field was a single-window call whose hits the scan already
+	//    counted, so fall back to 1.
+	const hitBearing = adjudications.filter(
+		(a) => (a.hits ?? 1) >= 1 && a.cached !== true && !CLASSIFIER_FREE_VERDICTS.has(a.verdict) && a.cause !== "no-model",
+	);
 	const timeouts = adjudications.filter((a) => a.cause === "timeout");
 
 	// 3. Added latency: the classify call plus the queue wait. A cached verdict made no call,
@@ -385,8 +418,10 @@ Paths default to $HOME/.pi/agent/sessions.
   --sample <n>      secret verdicts to print for labelling (default ${THRESHOLDS.minSample})
   --gate            exit 1 unless every criterion passed. That includes failing on an
                     unmeasured, under-sampled or no-data criterion -- a rate nobody
-                    measured is not a rate that passed -- and on fewer than
-                    ${THRESHOLDS.minSessions} sessions with detector data.
+                    measured is not a rate that passed -- on fewer than
+                    ${THRESHOLDS.minSessions} sessions with detector data, and on any
+                    malformed session line: a line that could not be parsed may be the
+                    entry a criterion needed to see.
   -h, --help        this text
 `;
 
@@ -483,8 +518,12 @@ export function main(argv = process.argv.slice(2)) {
 		const failing = [c.falsePositiveRate, c.timeoutRate, c.latencyP95Ms, c.vetoSuppression].filter(
 			(row) => row.status === "fail" || row.status === "insufficient sample" || row.status === "unmeasured" || row.status === "no data",
 		);
-		if (!summary.sessions.enough || failing.length > 0) {
+		const malformed = summary.sessions.malformedLines;
+		if (malformed > 0 || !summary.sessions.enough || failing.length > 0) {
 			const reasons = [];
+			// A truncated line may be the veto entry criterion 4 needed to see, so a read set that lost
+			// one is not a population the gate can pass over.
+			if (malformed > 0) reasons.push(`${malformed} malformed session ${malformed === 1 ? "line" : "lines"} skipped`);
 			if (!summary.sessions.enough) reasons.push(`${summary.sessions.withDetectorData} of ${THRESHOLDS.minSessions} sessions with detector data`);
 			for (const row of failing) reasons.push(`${row.name ?? "criterion"} = ${row.status}`);
 			console.error(`gate: FAIL - ${reasons.join("; ")}`);

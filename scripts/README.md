@@ -87,11 +87,21 @@ human judgement about a `verdict: "secret"` adjudication, so an unlabelled sampl
 review — newest first, with the signal that tripped the prefilter and the provider the result
 would have gone to — and the keys to label them by.
 
-Two things the report deliberately does not treat as a pass. `--gate` fails closed: an
+Three things the report deliberately does not treat as a pass. `--gate` fails closed: an
 `unmeasured`, `insufficient sample` or `no data` criterion exits 1, because a rate nobody measured
-is not a rate that passed. And a secret verdict answered from the verdict memo is not a second
-observation — re-reading one file four times is one judgement, so cached verdicts are excluded
-from the false-positive denominator and from the sample, and reported separately.
+is not a rate that passed; so does a malformed session line, because the line that could not be
+parsed may be the vetoed scan criterion 4 needed to see. And a secret verdict answered from the
+verdict memo is not a second observation — re-reading one file four times is one judgement, so
+cached verdicts are excluded from the false-positive denominator and from the sample, and reported
+separately. Identical content read in **separate sessions** still counts again: the memo is per
+session and no content digest is logged.
+
+Criterion 4 counts the six named credential signals (`private-key`, `age-key`, `aws-key-id`,
+`github-token`, `slack-token`, `k3s-token`). Assignment-shaped names (`password-assignment`,
+`token-assignment`, `secret-assignment`, `passwd`, `api-key`), `authorization-header` and
+`bearer-token` (they match prose as readily as a key), `ssh-public-key` (a public key carries no
+secret) and bare `high-entropy` runs (every sops ciphertext run) are not counted — a veto that
+discards only those reports `pass`, which is §2b row 4's stated blind spot.
 
 Design doc: `docs/superpowers/specs/2026-12-10-pi-classifier-taint-routing-design.md`, §2b.
 Its writer↔reader contract is under test in `pi-secret-guard-tests.mjs`.
