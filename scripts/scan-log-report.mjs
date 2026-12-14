@@ -229,7 +229,7 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 	//    withholds the result, and on the fail-closed catch that withholds a local read whose taint
 	//    could not be recorded, so on a local dispatch a budget decision (which withholds nothing by
 	//    design) sets no `withheld` at all. Deriving the budget count from `withheld` therefore
-	//    reported zero on every local dispatch -- the case on the host that opts in today -- and left
+	//    reported zero on every local dispatch -- the case on the hosts that opt in today -- and left
 	//    the decision visible nowhere. The population is the verdict string, independent of the
 	//    dispatch, and `budgetWithholds` keeps it visible beside criterion 1.
 	const secretVerdicts = adjudications.filter((a) => a.verdict === "secret" && a.cached !== true);

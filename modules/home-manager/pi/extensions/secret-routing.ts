@@ -670,7 +670,7 @@ export default function (pi: ExtensionAPI) {
 			// `withheld` marks a result whose bytes were kept from the model. It is set when a non-local
 			// dispatch withholds the result, and on the catch when that withholds a local read whose
 			// taint could not be recorded -- so on a local dispatch whose taint was recorded it is absent,
-			// which is the case on the one host that opts in today. §2b's false-positive rate is computed
+			// which is the case on the hosts that opt in today. §2b's false-positive rate is computed
 			// over `verdict: "secret"`, not over this field, and the field is not a subset of that
 			// population either: a budget decision carries a different verdict string and spends no
 			// classifier call.

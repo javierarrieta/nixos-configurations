@@ -2870,7 +2870,7 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 
 	// A laptop on a self-hosted model: `willWithhold = secret && !local`, so a secret verdict
 	// carries no `withheld` field at all. Criterion 1 used to divide by withheld and so reported
-	// "unmeasured" here forever -- on the one host that opts in today.
+	// "unmeasured" here forever -- on the hosts that opt in today.
 	const localH = detectorHarness(LOCAL);
 	await localH.start("startup", [{ message: { role: "assistant", content: [], provider: LOCAL.provider, model: LOCAL.id } }]);
 	localH.setClassifier(CLASSIFIER, classifiedSecret());
