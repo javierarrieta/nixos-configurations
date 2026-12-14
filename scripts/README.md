@@ -75,15 +75,36 @@ to every session; this reads them and prints the five criteria with their thresh
 
 ```sh
 ./scan-log-report.mjs                      # defaults to $HOME/.pi/agent/sessions
-./scan-log-report.mjs --gate path/to/dir   # exit 1 if a criterion is over threshold
+./scan-log-report.mjs --gate path/to/dir   # exit 1 unless every criterion passed
+./scan-log-report.mjs --gate --allow-malformed path/to/dir  # forgive a corrupted line, naming it
 ./scan-log-report.mjs --json               # machine-readable
 ./scan-log-report.mjs --labels labels.json # feed back the false-positive verdicts
 ```
 
-`labels.json` is a JSON object mapping an adjudicate entry id to `"fp"` or `"tp"`. The
-withholding false-positive rate is a human judgement about a withheld result, so an unlabelled
-sample is reported as **unmeasured, never as zero**. Run without `--labels` first: it prints the
-withheld sample to review, with the ids to key the labels by.
+`labels.json` is a JSON object mapping `"<session path>#<entry id>"` (or a bare entry id, where
+ids do not collide across the sessions read) to `"fp"` or `"tp"`. The false-positive rate is a
+human judgement about a `verdict: "secret"` adjudication, so an unlabelled sample is reported as
+**unmeasured, never as zero**. Run without `--labels` first: it prints the secret verdicts to
+review — newest first, with the signal that tripped the prefilter and the provider the result
+would have gone to — and the keys to label them by.
+
+Three things the report deliberately does not treat as a pass. `--gate` fails closed: an
+`unmeasured`, `insufficient sample` or `no data` criterion exits 1, because a rate nobody measured
+is not a rate that passed; so does a malformed session line, because the line that could not be
+parsed may be the vetoed scan criterion 4 needed to see; and so does a session file that could not
+be read. `--allow-malformed` forgives a malformed line — naming the file on stderr — for a log
+that cannot be repaired, and does not forgive a read error. And a secret verdict answered from the
+verdict memo is not a second observation — re-reading one file four times is one judgement, so
+cached verdicts are excluded from the false-positive denominator and from the sample, and reported
+separately. Identical content read in **separate sessions** still counts again: the memo is per
+session and no content digest is logged.
+
+Criterion 4 counts the six named credential signals (`private-key`, `age-key`, `aws-key-id`,
+`github-token`, `slack-token`, `k3s-token`). Assignment-shaped names (`password-assignment`,
+`token-assignment`, `secret-assignment`, `passwd`, `api-key`), `authorization-header` and
+`bearer-token` (they match prose as readily as a key), `ssh-public-key` (a public key carries no
+secret) and bare `high-entropy` runs (every sops ciphertext run) are not counted — a veto that
+discards only those reports `pass`, which is §2b row 4's stated blind spot.
 
 Design doc: `docs/superpowers/specs/2026-12-10-pi-classifier-taint-routing-design.md`, §2b.
 Its writer↔reader contract is under test in `pi-secret-guard-tests.mjs`.

@@ -64,9 +64,10 @@ sets nothing else: the per-tool breakdown from phase 1's scan log (§2b) is what
 API (`POST /v1/systemone`: a `state` plus typed `bool`/`choice`/`score` questions,
 returning probabilities, no generated text). It is self-hosted, costs nothing per
 call, and answers in 28-130 ms of CPU per single-question call on **titan**
-(measured 2026-12-10) — which is **not** what a client waits. The measured round trips,
-with the host class each was taken from, are recorded once in §10 P6 and cited from there;
-that figure is the number that decides `TIMEOUT_MS` (§9 bullet 13). It shares no accelerator with
+(measured 2026-12-10) — which is **not** what a client waits. The measured round trips are
+recorded once in §10 P6 and cited from there, each with its host class named except the laptop
+observation, which records its endpoint but not whether the route was the mesh or the public
+internet; that figure is the number that decides `TIMEOUT_MS` (§9 bullet 13). It shares no accelerator with
 any chat model, so adjudication can neither starve halogen nor be starved by it. pi
 supports the API natively: `typesafe` is a
 built-in provider whose `jev-latest` model uses `api: "typesafe-system-one"`,
@@ -150,19 +151,27 @@ ship.
 **They ship as of 2026-12-12**, together with the reader that computes them:
 `scripts/scan-log-report.mjs` reads the session JSONL (default `~/.pi/agent/sessions`), prints
 all five criteria with their thresholds, and takes the false-positive verdicts back through
-`--labels`, because that one is a human judgement about a withheld result and no log can supply
+`--labels`, because that one is a human judgement about a secret verdict and no log can supply
 it. An unlabelled sample is reported as **unmeasured, never as zero** — reading an unreviewed
 sample as a pass would be the most expensive error the gate could make. `--gate` makes the exit
-status mean the verdict, so the gate can be run rather than remembered.
+status mean the verdict, so the gate can be run rather than remembered, and it **fails closed**:
+`unmeasured`, `insufficient sample` and `no data` each fail it, because a criterion nobody
+measured is not a criterion that passed, and so does a malformed session line: a line that could
+not be parsed may be the entry a criterion needed to see. `--allow-malformed` forgives that line
+for a log that cannot be repaired, naming the file on stderr before evaluating the criteria; a
+session file that could not be read is never forgiven, because an I/O failure is not a corrupted
+log. Label keys are `"<session path>#<entry id>`, or a bare
+entry id where ids do not collide — pi mints entry ids unique within a session, not across
+sessions, so a bare-id map over a fleet-wide read can apply one verdict to two entries.
 
 **Phase 1 is accepted when, over at least 20 sessions on the hosts that opt in:**
 
 | Criterion | Threshold | Measured from (new fields marked **+**) |
 |---|---|---|
-| Withholding false-positive rate | a labelled weekly sample of ≥ 20 withheld results is reviewed; **≤ 5% false positives** | **+** `withheld: true` and the dispatched provider on the adjudicate entry, plus the sampled verdicts. A clear-follows-withhold ratio is **not** this measure: one clear covers every prior withhold, and the design's recommended response — the pin — writes no clear, so an operator doing the right thing would score zero |
-| Timeout rate | ≤ 1% of hit-bearing results end in a timeout | **+** `cause: "timeout"` on the adjudicate entry, over results with ≥ 1 hit. Today a timeout, a 5xx, an unresolvable model and a wrong-shaped answer all collapse into `unavailable`, and the throw path logs nothing |
+| False-positive rate among secret verdicts | a labelled weekly sample of ≥ 20 **non-cached** `verdict: "secret"` adjudications is reviewed; **≤ 5% false positives** | **+** the dispatched provider on the adjudicate entry, plus the sampled verdicts. **The denominator changed 2026-12-13:** it was withheld results, but `willWithhold = secret && !local`, so a host whose dispatched provider is self-hosted — which is the case on the hosts that opt in today (both MacBooks and the titan workspace) — records zero withheld however many false positives it produces, and this row could never leave *unmeasured*. **Two corrections the same day.** (a) The cached-verdict exclusion is load-bearing: the verdict memo answers a re-read of the same bytes with the same verdict and no request, and the handler logs it anyway, so one file read four times was four `secret` entries and one judgement — 20 labels over 20 cached copies of one text satisfied the ≥ 20 sample and produced a verdict computed from n=1. Cached verdicts are now excluded here, as they already were from the timeout and latency rows. Identical content read in **separate** sessions still counts again — the memo is per session and no content digest is logged — so the sample is non-cached, not distinct content. (b) `withheld` is reported but is **not** a subset of this population, and a budget verdict is not a subset of `withheld` either: it carries the verdict string `budget exceeded` or `turn budget exceeded` (`outcome` is the handler's in-memory field and is never logged), and on a local dispatch it sets no `withheld` at all. It is counted beside this row as `budgetWithholds`, from the verdict string rather than from `withheld`, deliberately outside the classifier's false-positive rate, because it is a prefilter-volume decision no classifier judgement could explain. A clear-follows-withhold ratio is **not** this measure: one clear covers every prior withhold, and the design's recommended response — the pin — writes no clear, so an operator doing the right thing would score zero |
+| Timeout rate | ≤ 1% of the hit-bearing results the classifier was asked about end in a timeout | **+** `cause: "timeout"` on the adjudicate entry, over results with ≥ 1 hit that reached a call. A budget verdict carries `hits` but returns before `classify()`, and a `no-model` entry never resolved a model, so neither can time out: including them let a budget-only log report `0.00% pass` over adjudications with no call behind them, and let one timeout beside 99 budget verdicts read as 1% under the 1% bar while the only call made had timed out (measured 2026-12-13). The fail-closed catch writes its own entry with `cause: "throw"` and is excluded too: `classify()` does not throw, so a throw is the detector failing around the call rather than a call observation, and counting it made a throw before a call look like one and a throw after a verdict count the same call twice. Today a timeout, a 5xx, an unresolvable model and a wrong-shaped answer all collapse into `unavailable`; the timeout/error split is a string match on the failure, not a measurement |
 | Added latency | p95 of adjudicated results ≤ 1.0 s | **+** `adjudicateMs` + `queueMs` on the adjudicate entry. Prefilter `ms` is sub-millisecond and would pass this gate vacuously while the WAN round trip and the `MAX_CONCURRENT` queue wait go unrecorded |
-| Veto rate | ≤ 2% of gated results vetoed, with the suppressed hit count logged on each | `veto`, **+** suppressed `hits` and `suppressedSignals` |
+| Credential signals discarded by a veto | **zero.** Any of the six named credential-shaped signals appearing in a veto's `suppressedSignals` fails the gate | **+** suppressed `hits` and `suppressedSignals` on the scan entry. **This replaced a rate 2026-12-13, twice over.** It began as "veto rate", which scored 16.67% on one no-op veto out of six results; it became suppressed-hits-over-signals-seen, and that was wrong too, because the unit is match *occurrences* and sops ciphertext is a dense pile of high-entropy runs — one read of this repo's own `secrets.yaml` records **117 suppressed matches**, so the ratio is dominated by content the veto was right to drop while a veto that discarded a real private key dilutes into a pass — one credential among those 117 matches is below 1% before any seen hit joins the denominator, under a 2% bar. Kind, not count, is the question: discarding `high-entropy` inside ciphertext is the veto doing its job; discarding `private-key`, `age-key`, `aws-key-id`, `github-token`, `slack-token` or `k3s-token` is the leak §9 bullet 18 accepts on the condition that it stays measurable. The per-result ratio and the match count are still printed, as context. A vetoed scan predating the `suppressed` field cannot be attributed and makes this row `no data`, which fails the gate; so does a read set with no signal-bearing result at all, because nothing to judge is `no data` rather than a pass — the same answer criteria 2 and 3 give an empty denominator. **The six names are the whole scope, and the exclusions are decisions:** `password-assignment`, `passwd`, `token-assignment`, `secret-assignment` and `api-key` are assignment- and prose-shaped (they fire on `token = ENC[...]` and on documentation about keys); `authorization-header` and `bearer-token` match prose as readily as a key; `ssh-public-key` carries no secret; and the `high-entropy` pseudo-signal fires on every sops ciphertext run. A veto that discards only those reports `pass` — the blind spot §9 bullet 18's "stays measurable" condition does not cover — and the test suite pins the exclusion list so a new writer signal has to be classified |
 | Per-tool hit rate | recorded per tool and reported before `CONFIDENCE` is changed | `tool`, `hit` |
 
 **The first row is expected to fail, and that is worth stating before phase 1 runs.** §1 and
@@ -172,9 +181,10 @@ that is ~100% negative withholds ≈ 0.127 × 0.204 ≈ **2.6% of reads, nearly 
 wrong** — a false-positive share near 100%, not ≤ 5%, unless `CONFIDENCE = 0.8` buys far
 more specificity than 79.6% implies. §3 and §9 bullet 25 both disclaim that figure's
 transfer to this call shape, so the honest reading is that this criterion is a bet on
-specificity nobody has measured. Sampling withheld results is what measures it.
+specificity nobody has measured. Sampling secret verdicts is what measures it — on a
+self-hosted-model host there is nothing else to sample.
 
-**A first measurement of the mechanism, 2026-12-12 (§6.3).** Three of nine clean fixtures scored
+**A first measurement of the mechanism, 2026-12-12 (§6.2).** Three of nine clean fixtures scored
 0.934–0.953, and sweeping `CONFIDENCE` from 0.5 to 0.9 changed none of them. The false positives
 were an x509 certificate PEM, a file of credential *names* with no values, and documentation about
 where to paste a key — i.e. the classifier fires on **text about** credentials, not on credential
@@ -464,7 +474,7 @@ Two shippable halves, in this order, because the second changes what the first i
 worth:
 
 **Status on this branch, as of 2026-12-12: phase 1 has landed to spec.** `secret-routing.ts`
-exists (671 lines); the guard carries the two-armed derivation,
+exists; the guard carries the two-armed derivation,
 `dispatchedProvider`, the pin entry type, its reader and the footer that renders it — but
 **nothing creates a pin in phase 1.** No code path appends `secret-routing.pin`, so the reader
 (`sops-routing-guard.ts:829`) and the footer are inert until the command that writes one
@@ -778,7 +788,51 @@ Honest limits on that sample: n = 9 clean / 7 secret, labelled by the agent that
 synthetic fixtures, and each fixture was sent whole. The detector sends a ±512-byte window
 around a prefilter hit, which is different text and can change an answer. This is directional
 evidence about a failure mode, **not** a measured false-positive rate — §2b's ≤ 5% still has
-to come from the withheld sample of real sessions.
+to come from the labelled sample of secret verdicts in real sessions.
+
+**The first real run, 2026-12-13, corrected the paragraph above.** The probe called `classify()`
+directly on whole files, which bypassed the prefilter. In the pipeline two of those three never
+reach a classifier: the x509 PEM is vetoed by `CERTIFICATE && !PRIVATE_KEY` before any call, and
+`export GITHUB_TOKEN_ENV=GITHUB_TOKEN` produces no hit at all, because `_` is a word character so
+`\btoken\s*=` finds no boundary before `TOKEN`. Only the `<YOUR_API_KEY>` documentation case
+survives the prefilter, and whether it reaches the operator's transcript as a withhold depends
+entirely on where the turn was dispatched — on a self-hosted-model host it is adjudicated, logged
+`secret`, and shown unchanged. The veto layer is doing more work than this section gave it credit
+for, and the exposure is narrower.
+
+It is also not the same set of false positives. End to end on a laptop, three fixtures in one
+session: 6 scans, 2 adjudications, **both wrong** — the README at 0.9361 on `api-key`, and an
+`ssh-rsa AAAA…` public key at 0.9256 on `ssh-public-key`. The probe's ssh fixture was
+`ssh-ed25519` and scored 0.287, so what the classifier is keying on is the key-type string, not
+anything about secrecy. Two consequences the probe could not show:
+
+- **A false positive writes a taint, and taint is monotonic.** That session was gated for its
+  remaining life because it read a README. The cost of this mode is the sticky taint, not the
+  withhold — the withhold never fired, because the dispatched provider was local.
+- **The laptop's round trip is ~1 s.** 1042 ms and 1012 ms, both with `queueMs: 0`, which rules
+  out the `MAX_CONCURRENT` wait only: the rest is request, server inference and response, not
+  transport alone. The host is `macbookpro`, which sets no `pi.classifier.baseUrl`, so the
+  endpoint is the default `https://jev.titan.arrieta.eu/v1`
+  (`modules/home-manager/pi/default.nix`). What the measurement did not record is the **route** —
+  whether that round trip took the mesh or the public internet — so it is assigned to neither of
+  §10 P6's classes (LAN, mesh, public internet). It is above §2b's 1.0 s latency gate either way,
+  which leaves `TIMEOUT_MS = 1500` about 50% headroom over the median. §2b's latency row and
+  `TIMEOUT_MS` both need to be revisited against it.
+
+**Open, deliberately not decided here:** whether to veto ssh public keys the way certificates are
+already vetoed. The consistent argument is that a bare public key carries no secret and
+`CLASSIFIER_CRITERIA.false` already says so. The hazard is that a veto suppresses **every** hit in
+that result, so a file holding both a public key and a real secret would go unadjudicated. The
+certificate veto already takes one step against that hazard and no more: its condition is
+`CERTIFICATE && !PRIVATE_KEY` (`secret-routing.ts`), so a result holding a certificate and no
+private key is dropped whole, whatever other hits it carries, while a result that also holds a
+private key is not vetoed by this branch. (Another veto can still claim that result: `VETO_SIGNALS`
+are tested first, so an `ENC[` blob next to a private key is vetoed as ciphertext and never
+adjudicated.) The ssh
+equivalent needs the same condition generalised from "no private key" to "no other HIT signal
+fired", and the certificate veto would want that generalisation for the same reason: today a file
+holding a certificate and an `aws-key-id` goes unadjudicated. That is a recall decision for the
+operator, not a bug fix.
 
 **Two defences, because a throw is fail-open.** `maxRetries: 0` bounds attempts and
 `timeoutMs` bounds the wait, so the worst case added per gated result is one request of
@@ -867,13 +921,20 @@ It is repeated in the notify, which is where the human reads it.
 signal names) and `veto` — and every adjudication appends its probability, verdict and
 window count **plus the four fields §2b's gate is computed from**: `adjudicateMs` and
 `queueMs` (the wall time of the `classify()` call and the wait for a concurrency slot —
-prefilter `ms` is sub-millisecond and would pass the latency gate vacuously), `withheld:
-true` with the dispatched provider (nothing else records that a result was withheld, and
-without it the false-positive rate has no numerator), and `cause: "timeout" | "error" |
+prefilter `ms` is sub-millisecond and would pass the latency gate vacuously), `withheld: true`
+with the dispatched provider (nothing else records that a result actually changed the
+transcript: `withheld` marks a result whose bytes were kept from the model — set when a non-local
+dispatch withholds the result, and on the fail-closed catch when that withholds a local read whose
+taint could not be recorded, so it is absent on a local dispatch whose taint was recorded, which
+is the case on the hosts that opt in today — and the false-positive rate is computed over
+`verdict: "secret"`, not over this field), and `cause: "timeout" | "error" |
 "no-model" | "shape"` on every `unavailable`, so a timeout is separable from an auth error,
-an unresolvable model and a wrong-shaped answer. **The failure path appends one entry per
-gated result**: a throw that writes nothing would leave the denominator and the numerator in
-different logs. **On a vetoed result the suppressed hit list is
+an unresolvable model and a wrong-shaped answer; the fail-closed catch writes its own entry with
+`cause: "throw"`, which a reader keeps out of criterion 2's denominator. **The failure path
+appends one entry per gated result**: a throw that writes nothing would leave the denominator and the numerator in
+different logs. That entry carries `taintEntryWritten: false` when the taint entry could not be
+recorded, so a reader can tell "the ledger does not know" from "the withhold did not happen".
+**On a vetoed result the suppressed hit list is
 still recorded** (count and signal names; no adjudication, no taint), because §9 bullet
 18's accepted trade cannot be measured from a log that discards it: a veto returns before
 hit evaluation, so without this field the log reads "no evidence of a problem" at every
@@ -1617,14 +1678,17 @@ route to the home LAN is the mesh (`192.168.0.29 via 10.62.0.1`) and which reach
 at its public address (`jev.titan.arrieta.eu` → `37.187.159.156`). That is the public-internet class
 P6 asked to be named separately. **The spread is the finding, not the number:** the same script,
 same host, same endpoint returned a p95 of 965 ms and a p95 of 495 ms, so §2b's **p95 ≤ 1000 ms**
-gate has anywhere from **35 ms to 505 ms** of margin depending on when it is measured, and a
+gate has anywhere from **35 ms to 505 ms** of margin on this path depending on when it is
+measured, and a
 single-sample claim of "965 ms" overstates the precision available. What can be said is that the
 gate is not comfortably clear of the observed range, and that `TIMEOUT_MS = 1500` sits only 535 ms
 above the worst p95 seen. The 0.40–0.42 s figure above is roughly half this one, so the two are
 different network
 positions and neither supersedes the other; the constant must be set from the slowest class, not the
-nearest one. No laptop-over-public-internet figure exists yet, and §9 bullet 7 says
-that is a real route for two hosts. The 28-130 ms figure in §1 is server CPU, not client wait — the
+nearest one. A laptop observation exists (§6.2: 1042/1012 ms, above the gate on its own) against
+the default titan endpoint, but the route it took — mesh or public internet — was not recorded, so
+it is assigned to no class here and is not in the margin above; §9 bullet 7 says a laptop over the
+public internet is a real route for two hosts, and that figure is still missing. The 28-130 ms figure in §1 is server CPU, not client wait — the
 difference is the network, and it is an order of magnitude. That puts `TIMEOUT_MS = 1500` at
 roughly 2.6x the slower of the two samples — **n = 2 per path**, which is not the support a
 two-decimal ratio implies, and §9 bullet 13 says the ratio is not the trigger anyway: the
@@ -1761,6 +1825,20 @@ Assertions:
 35. when the classifier is unavailable, the notify and the status line name each other: the
     footer does not read "remote" alone (§9 bullet 20). Executable — the harness captures
     `ui.notify`
+36. a secret verdict answered from the verdict memo is **not** a second observation: over a
+    session where one file is read twice, criterion 1 counts one secret verdict, reports the
+    cached copy separately, and does not offer it for labelling. Executable — the harness reads
+    the same bytes twice and the reader is run over what it appended (§2b row 1)
+37. a withhold that came from a budget, not from the classifier, is counted beside criterion 1
+    and not inside it. Executable — a nine-hit result trips `MAX_WINDOWS` on a remote dispatch
+    and the reader reports `budgetWithholds: 1`, `secretVerdicts: 0`, and on a local dispatch,
+    where nothing is withheld, `budgetWithholds: 1` with `withheld: 0` (§2b row 1)
+38. a veto that discards a credential-shaped signal fails the gate on **kind**, whatever the
+    ratio around it, and a veto over ciphertext entropy alone passes however many matches it
+    discarded. Executable — the harness reads a generated sops file of realistic size (the toy
+    `data:abc` fixture is what let the previous metric fail in production while passing here),
+    and a second fixture carries the `AGE-SECRET-KEY-` signal name inside a `ENC[` result
+    (§2b row 4)
 
 ## 11. Files touched
 
@@ -1768,17 +1846,17 @@ Assertions:
 |---|---|
 | `modules/home-manager/pi/default.nix` | `pi.classifier.baseUrl` and `pi.classifier.apiKey`; the `typesafe` override inside `lib.optionalAttrs`; `route/auto` in `enabledModels` under the same condition; the `enabledModels` filter; `piExtensionNames` |
 | `modules/home-manager/pi/extensions/local-models.ts` | **new file, not yet created**: `localChatModels(ctx)` and `probeCredentials(models)`, extracted from the candidate logic duplicated in `compaction-summarizer.ts`. Imported by the router and the summarizer; **not** by the guard, and not added to `piExtensionNames` — it is a library, not a registered extension |
-| `scripts/scan-log-report.mjs` | **landed 2026-12-12**: the reader that computes §2b's five criteria over session JSONL. Without an owner and a script, a rate-based gate is a rate nobody computes. Its contract with the detector is under test — the test feeds it entries a live harness appended, rather than a fixture that would pass even if the two disagreed |
-| `modules/home-manager/pi/extensions/secret-routing.ts` | **landed (671 lines)** — detector, to spec. The router half is pending: `registerVirtualModel`, `route()`, `/route-pin`. The verdict memo keys on `hash(windows ‖ served model ‖ prompt ‖ CONFIDENCE)`, a vetoed result logs its suppressed hits, and the adjudicate entry carries §2b's fields: `adjudicateMs`, `queueMs`, `withheld`, the dispatched provider, and `cause` on every `unavailable` |
+| `scripts/scan-log-report.mjs` | **landed 2026-12-12, criteria re-cut 2026-12-13**: the reader that computes §2b's five criteria over session JSONL. Without an owner and a script, a rate-based gate is a rate nobody computes. Criterion 1 divides by non-cached `verdict: "secret"` adjudications with cached re-reads excluded and budget withholds reported beside them; criterion 4 is a kind gate on `suppressedSignals`, not a rate; `--gate` fails closed on `unmeasured` / `insufficient sample` / `no data`; label keys are `<session>#<id>`. Its contract with the detector is under test — the test feeds it entries a live harness appended, rather than a fixture that would pass even if the two disagreed |
+| `modules/home-manager/pi/extensions/secret-routing.ts` | **landed** — detector, to spec. The router half is pending: `registerVirtualModel`, `route()`, `/route-pin`. The verdict memo keys on `hash(windows ‖ served model ‖ prompt ‖ CONFIDENCE)`, a vetoed result logs its suppressed hits, and the adjudicate entry carries §2b's fields: `adjudicateMs`, `queueMs`, `withheld`, the dispatched provider, the prefilter `signal` that got the result adjudicated (the labelling sample prints it, and the content is deliberately never logged, so without it the operator judges "secret or not" blind), and `cause` on every `unavailable` |
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts` | `dispatchedProvider`; the two-armed derivation — `taintFromTranscript` (conservative, ignores clears) plus `sessionTaint` (branch fold over the three routing customTypes only, no shape replay, reset-aware, memoised incrementally on the `{leaf, index, lastId}` key canonicalised in §3, returns `{ tainted, trigger?, from? }`); one-time heal at `session_start` **by ordering — the last routing entry of either kind predating the shape match, and only when the conservative trigger came from a shape replay** (landed 2026-12-12); three live readers changed to `sessionTaint`; the G6 scope-vs-`piZdrRemoteModels` notify at `session_start` (assertion 33); **`sessionTaintedWithSecrets`, `taintReason` and `taintedFromModel` deleted**, with the taint entry carrying `{ reason, from }`; the clear appends a `secret-routing.clear` entry **and its confirm text, its two notifies and the module header comment are updated** (they currently say the clear cannot survive a restart); `model_select`'s routable target and `previousModel ?? from` revert; `updateStatus` renders the pin as well as the taint; chat-filtered, route-aware `localHint()`. `secretReasonForToolCall` is unchanged, `replay: boolean` and all |
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts`, `readLocalProviders` | **not changed, and the coupling is deliberate**: it is the function that makes `typesafe` "local" (§9 bullet 11). Listed so the next reader finds it |
 | `modules/home-manager/pi/extensions/compaction-summarizer.ts` | **not modified, and that is load-bearing**: it keeps calling `taintFromTranscript`, whose conservative arm ignores `secret-routing.clear`, so a clear cannot un-gate remote compaction. Its `providerIsLocal(ctx.model?.provider)` site is left alone because it asks which provider serves the summarisation call, not which provider the router would select — which under `route/auto` means the summarizer always reads `"route"` as remote. That is recorded in §9 bullet 12, not fixed here. Note also that `localSummarizers()` filters by declared-local provider only, so `typesafe/jev-latest` becomes a summarizer candidate that is **not filtered by model type** (`localSummarizers()` filters on provider membership only). Whether it sorts last on `contextWindow` is **unmeasured**: if it does not, a clean-session compaction sends a transcript digest to the classifier endpoint, which contradicts §9 bullet 7's "holds no chat context". Filter by model type in the phase-2 step or measure it. On a host whose only declared provider is `typesafe` it would be the only candidate, so compaction tries a classifier, fails, and cancels — still the safe direction, since a tainted session's candidate list never contains a remote |
 | `modules/home-manager/pi/AGENTS.md` | the monotonic rule, the two hatches, and the withheld-result behaviour |
 | `scripts/pi-secret-guard-tests.mjs` | §10 assertions, plus the virtual-model seam assertions 5-8, 11, 17-18 need (capture `registerVirtualModel`; fake `ctx.scopedModels` **landed 2026-12-12** and `ctx.modelRegistry`) |
 | `scripts/pi-secret-guard-tests.sh` | **landed**: it exports three extension paths (`GUARD`, `COMPACTION`, `SECRET_ROUTING`, `:16-18`), existence-checks each, and passes all three to the `.mjs`. §10's load smoke test asserts the detector registered |
-| harness seams | `pi-secret-guard-tests.mjs` has **two** fake contexts — the guard harness's `ctx` and the summarizer section's local `mkCtx`. **Inventory, verified against the shipped file:** `sessionManager.getBranch` `:184`, `getLeafId` `:188`, `modelRegistry.classify` stub with recorded `(model, context, options)` `:199`, `findOfType` with recorded arguments `:195`, `appendEntry` `:239`, `registerEntryRenderer` `:247`, `registerCommand` `:232`, `registerVirtualModel` capture `:248`, `on("input")` `:309`, and a **`ui.notify` capture** `:205` and `:1301` that existing assertions already read. **One gap remains: there is no fake `ctx.scopedModels`**, and assertions 6, 24 and 28 depend on it. **Closed 2026-12-12** — the harness now exposes `ctx.scopedModels` with pi's own shape (`readonly ScopedModel[]` of `{ model, thinkingLevel? }`, frozen on read, empty meaning unscoped rather than forbidden) and a `setScopedModels` setter that accepts bare models or pinned-thinking entries; seven checks pin it. Assertions 6, 24 and 28 stay red, but for the remaining reason: no router is registered. An earlier revision of this row claimed the router seams, the notify capture and the third loader were missing — they are not, and repeating that claim would have an implementer rebuild four existing seams and skip the notify assertions as untestable. One claim this row made is **unverified and should not be repeated without checking**: that `modelRegistry.find` is blanket-truthy so assertion 17 cannot fail; the `find` stub found on inspection is a catalog lookup returning `undefined` on miss |
+| harness seams | `pi-secret-guard-tests.mjs` has **two** fake contexts — the guard harness's `ctx` and the summarizer section's local `mkCtx`. **Inventory, by symbol** (the line numbers this row used to quote had drifted by 14-61 and are dropped rather than re-pinned): `sessionManager.getBranch`, `getLeafId`, the `modelRegistry.classify` stub with recorded `(model, context, options)`, `findOfType` with recorded arguments, `appendEntry`, `registerEntryRenderer`, `registerCommand`, the `registerVirtualModel` capture, `on("input")`, and two **`ui.notify` captures** that existing assertions already read. **One gap remains: there is no fake `ctx.scopedModels`**, and assertions 6, 24 and 28 depend on it. **Closed 2026-12-12** — the harness now exposes `ctx.scopedModels` with pi's own shape (`readonly ScopedModel[]` of `{ model, thinkingLevel? }`, frozen on read, empty meaning unscoped rather than forbidden) and a `setScopedModels` setter that accepts bare models or pinned-thinking entries; seven checks pin it. Assertions 6, 24 and 28 stay red, but for the remaining reason: no router is registered. An earlier revision of this row claimed the router seams, the notify capture and the third loader were missing — they are not, and repeating that claim would have an implementer rebuild four existing seams and skip the notify assertions as untestable. One claim this row made is **unverified and should not be repeated without checking**: that `modelRegistry.find` is blanket-truthy so assertion 17 cannot fail; the `find` stub found on inspection is a catalog lookup returning `undefined` on miss |
 | `npm:pi-secret-guard@1.2.15` | **audit item, not a change**: installed on every host (`default.nix`, the `piExtensionPackages`-style npm entry), registers a `tool_result` handler rewriting `content` over 150 KB, third-party, handles secrets, absent from this design's inventory until round 4. §7 row, §9 bullet 24 |
-| `home/hosts/*/userOptions.nix` (the host option files) | opt-in per host, and the key `!command`. **As of 2026-12-12 exactly one host has opted in: `macbookpro`**, with `pi.classifier.apiKey = "!security find-generic-password -a javier -s jev-classifier -w"` — the same keychain idiom as `pi.publicApiKey`, so the key is created by hand on that machine and is not in Nix. `coder-workspace-titan` was deliberately left off: it is the operator's daily driver, and the §6.3 false-positive mode (text *about* credentials scoring 0.93+) would cost an agent a confused turn mid-task there. The cost of that choice is that §2b's sample only grows when the laptop runs pi, so the gate becomes measurable later than it would on the busy host |
+| `home/hosts/*/userOptions.nix` (the host option files) | opt-in per host, and the key `!command`. **As of 2026-12-14 three hosts opt in: `macbookpro`, `macbookair` and the `coder-workspace-titan` workspace**, with `pi.classifier.apiKey = "!security find-generic-password -a javier -s jev-classifier -w"` — the same keychain idiom as `pi.publicApiKey`, so the key is created by hand on each machine and is not in Nix. `coder-workspace-titan` was added on 2026-12-14 rather than left off: it is the operator's daily driver, so the §6.3 false-positive mode (text *about* credentials scoring 0.93+) can cost a confused turn mid-task there, but it is also the host on which jev is reached in-cluster rather than over the WAN, so it is the only opted-in host where §2b's 1 s latency row has a chance. Its key is a file in the workspace's persistent home (`~/.config/jev/classifier-key`, created per workspace, not in Nix) and `pi.classifier.baseUrl` points at `http://jev.apps.svc.cluster.local/v1`; a missing file fails open rather than disabling the detector. The cost of the two laptops is that §2b's sample grows only when they run pi, so the gate there becomes measurable later than on the busy host |
 | `docs/superpowers/specs/2026-12-10-pi-classifier-taint-routing-design.md` | this document |
 
 ## 12. Review outcome and open follow-ups
@@ -1895,7 +1973,7 @@ Open questions:
    tool results, half containing live-shaped secrets — sets `CONFIDENCE`, and phase 1's
    scan log sets the window and per-turn budgets from measured hit and false-positive
    rates. **Added 2026-12-12, after P1b: the operator should decide this knowing a
-   threshold may not be the lever at all.** On a first labelled sample (§6.3), three of
+   threshold may not be the lever at all.** On a first labelled sample (§6.2), three of
    nine clean fixtures scored 0.934–0.953 and no value in 0.5–0.9 moved a single verdict.
    If real sessions reproduce that mode, the decision is a criteria-text or prefilter
    change, and `CONFIDENCE` becomes a knob that trades misses against a false-positive

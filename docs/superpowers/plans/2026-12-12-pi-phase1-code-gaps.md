@@ -14,7 +14,7 @@ not scheduled by this document.
 
 - Work in a fresh worktree off `origin/main`, not in the primary checkout.
 - Tests: `scripts/pi-secret-guard-tests.mjs`, run through `scripts/pi-secret-guard-tests.sh`.
-  No assertion may touch the network; `modelRegistry.classify` is the stub point (`:199`).
+  No assertion may touch the network; `modelRegistry.classify` is the stub point.
 - Each task is one commit, with the assertion it turns green named in the message.
 - Do not push without explicit operator confirmation (repo AGENTS.md).
 
@@ -144,8 +144,11 @@ from. Add to the adjudication entry:
 - `adjudicateMs` — wall time of the `classify()` call.
 - `queueMs` — wait for a `MAX_CONCURRENT` slot. (Prefilter `ms` is sub-millisecond; it
   passes the latency gate vacuously.)
-- `withheld: true` plus the dispatched provider — the numerator of the false-positive rate.
-- `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`.
+- `withheld: true` plus the dispatched provider — the denominator of the false-positive rate.
+  **Superseded 2026-12-13**; see the addendum. The fields shipped as written; what they *mean*
+  changed.
+- `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`, and
+  `cause: "throw"` on the fail-closed catch entry (not a classify observation).
 
 The failure path appends one entry per gated result; a throw that writes nothing puts the
 denominator and the numerator in different logs.
@@ -165,10 +168,11 @@ What shipped:
   up in a different log from the denominator. `provider` is on every entry, not only a withheld
   one, so the false-positive sample is reviewable per destination.
 - `cause: "timeout" | "error" | "no-model" | "shape"` on every `unavailable`.
-- the **throw path writes an adjudicate entry too** (`cause: "error"`, `why: "detector threw
-  before a verdict"`). Before this, the results that never reached a verdict were absent from the
-  same log their denominator lives in, and every rate was computed over a population with the
-  failures quietly removed.
+- the **throw path writes an adjudicate entry too** (`cause: "throw"`, `why: "detector threw
+  before a verdict"`; `throw` so criterion 2 does not count it as a call, and so a taint-append
+  failure after a verdict does not count the same call twice). Before this, the results that never
+  reached a verdict were absent from the same log their denominator lives in, and every rate was
+  computed over a population with the failures quietly removed.
 
 **One inference, recorded where it can be found.** `ClassifierResult` has no field distinguishing
 a timeout from another error, so `cause` is derived: `aborted` is attributed to the one deadline
@@ -176,14 +180,17 @@ this call sets (`timeoutMs`), and an `error` counts as a timeout only when its m
 Probe P6 would replace the inference with a measurement; until then a laptop on a hotel wifi and
 a dead endpoint are separated by a string match.
 
-The reader computes all five criteria, prints the withheld sample for labelling, and takes
+The reader computes all five criteria, prints the secret-verdict sample for labelling, and takes
 verdicts back through `--labels`. An unlabelled sample is **unmeasured, never zero**. `--gate`
 makes the exit status mean the verdict.
 
 Nine checks added; **eight fail against the previous body** (stashed: 305 passed, 8 failed).
 Suite with the fix: 322 passed, 0 failed. The reader's test feeds it entries a live harness
-appended, not a hand-written fixture — the point is the writer↔reader contract, and a fixture
-would pass even if the two disagreed.
+appended rather than a hand-written fixture — the point is the writer↔reader contract, and a
+fixture would pass even if the two disagreed. **That claim was only half true when written**: the
+remote-dispatch fixture was harness-built, but the local-dispatch and veto fixtures were typed by
+hand, which is what let two of the criteria below be wrong while the suite was green. Corrected
+in the addendum.
 
 ## Task 6 — evidence the design ships without
 
@@ -235,6 +242,97 @@ Carried in spec §9 and §12; each needs an operator call, not an implementation
    `.sort()`, now throws in the test instead of reordering the session's scope for every later
    reader. Seven checks pin the shape; assertions 6, 24 and 28 stay red for the remaining reason —
    no router is registered.
+
+## Addendum — 2026-12-13: two of the criteria this plan defined did not measure what they claimed
+
+A review of the landed reader found three defects, each of which could have been reported as a
+pass on a gate that had not been measured. They are recorded here rather than quietly edited out of
+Task 5, because Task 5 is what shipped them.
+
+1. **Criterion 1 divided by a population that included repeats of one judgement.** The verdict memo
+   answers a re-read of the same bytes with the same verdict and no request, and the handler logs
+   it anyway. Four reads of one file were four `secret` entries and one classifier call, so the
+   ≥ 20-label sample could be satisfied by 20 copies of the same text and the rate computed from
+   n = 1. Cached verdicts are now excluded from the denominator, the timeout and latency rows
+   already excluded them, and the count is reported as `cachedSecrets`. The sample is
+   **non-cached**, not distinct content: the memo is per session and no content digest is logged,
+   so identical content read in separate sessions still counts again.
+2. **`withheld` is not a subset of `verdict: "secret"`, and a budget verdict is not a subset of
+   `withheld`.** A budget verdict carries the verdict string
+   `budget exceeded` or `turn budget exceeded` (`outcome` is the handler's in-memory field, never
+   logged) — a prefilter-volume decision, not a classifier
+   judgement — and on a local dispatch it sets no `withheld` at all. It is reported beside
+   criterion 1 as `budgetWithholds`, from the verdict string, and kept out of the classifier's
+   false-positive rate.
+3. **Criterion 4's unit was match occurrences, and ciphertext is mostly matches.** One read of this
+   repo's own `secrets.yaml` records **117 suppressed matches**, so a suppressed-over-seen ratio is
+   dominated by content the veto was right to drop: a veto that discarded a real private key
+   diluted below 1% in that population — one credential among 117 suppressed matches, before the
+   seen hits join the denominator — and passed a 2% bar. The criterion is now a **kind** gate —
+   any credential-shaped signal in `suppressedSignals` fails, one event is enough — with the ratio
+   and the match count printed as context. A vetoed scan predating the `suppressed` field is `no
+   data`, and `--gate` now fails closed on `no data` / `unmeasured` / `insufficient sample`.
+
+The fixtures were the root cause, not a side issue: the sops fixture was `ENC[AES256_GCM,data:abc,
+iv:def]`, which produces zero high-entropy runs, so the test could not see the multiplicity that
+broke the metric. The block now generates ciphertext-shaped blobs and asserts the writer records
+≥ 6 suppressed matches on it. Suite after the corrections, the round-2 fixes and the second
+review round: 390 passed, 0 failed.
+
+## Addendum — 2026-12-13, second review round: what the corrections still missed
+
+A fresh review of the pushed head found these, and one more commit fixes them. Recorded here for
+the same reason as the addendum above.
+
+- **Criterion 2's denominator was every hit-bearing adjudication, including the classifier-free
+  budget verdicts and `no-model` entries.** They carry `hits` but return before `classify()`, so
+  they cannot time out: a budget-only log reported `0.00% pass` over adjudications with no call
+  behind them, and one timeout beside 99 budget verdicts read as 1% under the 1% bar while the
+  only call made had timed out. The population is now the calls, and §2b row 2 says so.
+- **`--gate`'s `fail` and `insufficient sample` arms had no test** — deleting `fail` from the
+  failing filter left the suite green — the reader's `"turn budget exceeded"` string had no
+  fixture, and the newest-first sample test bypassed `readSession`, so dropping the parsed
+  `timestamp` was silent.
+- **The credential-set test was one-directional.** Deleting one member from `CREDENTIAL_SIGNALS`,
+  or adding a signal to the writer, changed no assertion. It now classifies every name in
+  `HIT_SIGNALS` against the set or an explicit exclusion list, and §2b row 4 states the blind
+  spot: assignment-shaped names, the two header signals, the public key and the entropy
+  pseudo-signal are not counted, so a veto that discards only those reports `pass`.
+- **Malformed session lines never failed the gate**, and the session walk followed symlinks
+  despite its docstring and could count one file twice against the 20-session floor. The gate now
+  fails on a malformed line; the walk uses `lstatSync`, skips links and de-duplicates.
+- Doc corrections: the §6.2 laptop latency figure is recorded as an unclassified observation
+  (§10 P6's "No laptop-over-public-internet figure exists yet" now says exactly what is missing),
+  the addendum no longer calls `outcome` a log field, and §11's drifted line numbers and stale
+  line count are gone.
+
+Suite after this round: **390 passed, 0 failed.**
+
+## Addendum — 2026-12-13, targeted review of those fixes: the gate's arms and the walk
+
+A focused review of the pushed head found the fixes still short in four places. One more commit
+fixes them; the suite is **396 passed, 0 failed.**
+
+- **`findSessionFiles` skipped a symlinked target**, so `--gate ~/.pi/agent/sessions` on a host
+  where that path is a link reported zero files and a normal-looking "no data". Targets are now
+  resolved with `realpathSync`; links *inside* the tree are still skipped, for the loop and
+  duplicate reasons the docstring gives.
+- **The malformed-line gate was unattributed, unbounded and miscounted read errors.** It failed on
+  any bad line without naming the file, reported an unreadable session as a malformed line, and
+  had no remedy for an append-only log. It now names the offending files, counts unreadable files
+  under their own reason, and takes `--allow-malformed`, which prints the files it forgave and
+  evaluates the criteria anyway — an unreadable file is never forgiven.
+- **Criterion 2 still counted the catch entry.** `classify()` does not throw, so a throw before
+  the call was not a call observation, and a throw after a verdict counted the same call twice.
+  The catch entry now carries `cause: "throw"` and the denominator excludes it.
+- Docs: §6.2 and §10 P6 now say the laptop endpoint is the default titan URL and that the
+  unrecorded fact is the route, `queueMs: 0` no longer reads as "pure transport", row 2's "the
+  throw path logs nothing" clause is replaced by the string-match caveat, and the stale `:199`
+  reference in this plan is gone.
+
+The gate's own arms are now tested: a `fail` criterion, an `insufficient sample`, an all-pass run,
+and a malformed line inside the all-pass fixture, whose removal of the malformed arm would
+otherwise leave the suite green.
 
 ## Explicitly not in this plan
 

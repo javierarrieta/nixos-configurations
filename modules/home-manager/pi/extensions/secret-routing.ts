@@ -205,7 +205,9 @@ type Verdict = {
 	/**
 	 * Why an `unavailable` is unavailable (§2b). A timeout, a 5xx, an unresolvable model and a
 	 * wrong-shaped answer all used to collapse into one `unavailable`, and the timeout gate is
-	 * a rate over timeouts specifically.
+	 * a rate over timeouts specifically. The fail-closed catch writes its own entry with
+	 * `cause: "throw"` rather than one of these: `classify()` does not throw, so a throw is the
+	 * detector failing around the call and is not a call observation for the timeout rate.
 	 */
 	cause?: "timeout" | "error" | "no-model" | "shape";
 	/** Wall time of the `classify()` call, and the wait for a `MAX_CONCURRENT` slot (§2b). */
@@ -623,6 +625,11 @@ export default function (pi: ExtensionAPI) {
 		// Hoisted out of the `try` so the catch can report how far the scan got. A `const` inside
 		// the block is not in scope in the handler that has to log the failure.
 		let hitsSeen = 0;
+		// Set once an entry has claimed this result's withhold. The catch below writes a second entry
+		// for the same result when a later step throws, and that entry must not claim a withhold the
+		// first one already claimed: `withheld` counts results, not log lines. An entry is not enough
+		// -- a local verdict entry never claims the withhold the catch may still have to perform.
+		let withholdRecorded = false;
 		try {
 			const text = textOf(event.content);
 			const started = performance.now();
@@ -655,10 +662,18 @@ export default function (pi: ExtensionAPI) {
 			if (scan.veto !== undefined || scan.hits.length === 0) return undefined;
 
 			const verdict = await adjudicate(ctx, text, scan.hits);
-			// The withhold is decided here, before the entry is written, because §2b's
-			// false-positive rate is a rate over withheld results and the entry is the only place
-			// it is recorded. Writing the entry first and the outcome later is how the numerator
-			// ends up in a different log from the denominator.
+			// The withhold is decided here, before the entry is written, because the entry is the only
+			// place a withhold is recorded at all: log it after the outcome and the record of what
+			// changed the transcript ends up in a different log from the decision that changed it.
+			// (The fail-closed catch below is the one other place, and it logs `withheld` too.)
+			// §2b's false-positive rate is computed over `verdict: "secret"`, not over this field --
+			// `withheld` marks a result whose bytes were kept from the model. It is set when a non-local
+			// dispatch withholds the result, and on the catch when that withholds a local read whose
+			// taint could not be recorded -- so on a local dispatch whose taint was recorded it is absent,
+			// which is the case on the hosts that opt in today. §2b's false-positive rate is computed
+			// over `verdict: "secret"`, not over this field, and the field is not a subset of that
+			// population either: a budget decision carries a different verdict string and spends no
+			// classifier call.
 			const willWithhold = verdict.outcome === "secret" && !local;
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, {
@@ -666,6 +681,11 @@ export default function (pi: ExtensionAPI) {
 					windows: verdict.windows,
 					verdict: verdict.verdict,
 					probability: verdict.probability ?? null,
+					// The prefilter signal that got this result adjudicated. The adjudicate entry is
+					// what the labelling sample prints, and without the signal the operator is asked to
+					// judge "secret or not" with no pointer to what tripped the prefilter -- the content
+					// is deliberately never logged, so this is the only clue available.
+					signal: scan.hit ?? null,
 					// The provider this result would have gone to. On every entry, not only a
 					// withheld one: the false-positive sample has to be reviewable per destination.
 					provider: dispatched?.provider ?? null,
@@ -677,6 +697,7 @@ export default function (pi: ExtensionAPI) {
 					...(verdict.adjudicateMs !== undefined ? { adjudicateMs: verdict.adjudicateMs } : {}),
 					...(verdict.queueMs !== undefined ? { queueMs: verdict.queueMs } : {}),
 				});
+				withholdRecorded = willWithhold;
 			} catch {
 				// Same rule as the scan entry: logging is best effort.
 			}
@@ -750,9 +771,19 @@ export default function (pi: ExtensionAPI) {
 					verdict: "unavailable",
 					probability: null,
 					provider: dispatched?.provider ?? null,
-					cause: "error",
+					// Not `error`: `error` is a classify result, and criterion 2 measures timeouts over
+					// calls. `throw` says this entry is the detector failing around the call, so the reader
+					// leaves it out of that denominator.
+					cause: "throw",
 					why: "detector threw before a verdict",
 					...(hitsSeen > 0 ? { hits: hitsSeen } : {}),
+					// The withhold this path is about to perform, recorded on the entry that documents it --
+					// unless an earlier entry already claimed it. `!local || !recorded` is exactly the
+					// condition the return below withholds on; `withholdRecorded` says whether the verdict
+					// entry above already carried the field, which a local dispatch never does. Claiming it
+					// twice would make `withheld` an entry count; not claiming it here when nothing else did
+					// would leave a withheld read counted as zero.
+					...(!withholdRecorded && (!local || !recorded) ? { withheld: true } : {}),
 					...(recorded ? {} : { taintEntryWritten: false }),
 				});
 			} catch {

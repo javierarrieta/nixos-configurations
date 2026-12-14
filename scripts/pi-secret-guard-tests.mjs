@@ -14,7 +14,7 @@
 //
 // Design doc: docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
 
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync, chmodSync, copyFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, symlinkSync, chmodSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1891,8 +1891,10 @@ console.log("\ndetector: the §2b gate fields — adjudicateMs, queueMs, withhel
 		);
 	}
 
-	// The false-positive rate is a rate over withheld results, so a withhold has to be findable
-	// in the log and attributable to the provider it protected.
+	// A withhold has to be findable in the log and attributable to the provider it protected.
+	// It is no longer criterion 1's denominator -- that is `verdict: "secret"`, because `withheld`
+	// is absent on every local dispatch -- but it is still reported, and still the only record of
+	// a result that actually changed the transcript.
 	const w = detectorHarness(REMOTE);
 	// An assistant message naming the remote model, so `dispatchedProvider` resolves rather than
 	// returning unknown -- the field under test is which provider the entry names.
@@ -2405,7 +2407,7 @@ console.log("\ndetector: a later handler cannot restore what was withheld (asser
 	);
 	check(
 		"and the ledger records the failure",
-		entriesOf(failing, "secret-routing.adjudicate").some((e) => e.data.verdict === "unavailable" && e.data.cause === "error") &&
+		entriesOf(failing, "secret-routing.adjudicate").some((e) => e.data.verdict === "unavailable" && e.data.cause === "throw") &&
 			entriesOf(failing, "secret-routing.adjudicate").length === 1 &&
 			entriesOf(failing, "secret-routing.taint").length === 1,
 		JSON.stringify(failing.appended().map((e) => e.customType)),
@@ -2477,6 +2479,12 @@ console.log("\ndetector: a later handler cannot restore what was withheld (asser
 		"and nothing was recorded to contradict that",
 		entriesOf(unrecorded, "secret-routing.taint").length === 0,
 		JSON.stringify(unrecorded.appended().map((e) => e.customType)),
+	);
+	check(
+		"and the entry for that withheld local read says it was withheld",
+		entriesOf(unrecorded, "secret-routing.adjudicate").length === 1 &&
+			entriesOf(unrecorded, "secret-routing.adjudicate")[0].data.withheld === true,
+		JSON.stringify(entriesOf(unrecorded, "secret-routing.adjudicate").map((e) => e.data)),
 	);
 
 	// The mirror: the same failure on a local dispatch whose taint WAS recorded still lets
@@ -2708,7 +2716,67 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 	// falsifiable if the script reads the fields the extension actually appends. A hand-written
 	// fixture would pass even if the two disagreed, which is how a rate-based gate becomes a rate
 	// nobody computes.
-	const { summarise, readSession } = await import("./scan-log-report.mjs");
+	const { summarise, readSession, secretSample, findSessionFiles, main: reportMain, CREDENTIAL_SIGNALS } = await import("./scan-log-report.mjs");
+
+	// The reader's criterion-4 gate is a set of signal NAMES, and a name that drifts from the
+	// writer's would empty the gate in silence -- a credential signal renamed on one side simply
+	// stops being counted. So the set is checked against the writer source, not against a copy.
+	const writerSource = readFileSync(process.env.SECRET_ROUTING_PATH, "utf8");
+	// Only the HIT_SIGNALS block. `signal: "<name>"` also appears in VETO_SIGNALS and on the
+	// synthetic entropy hit, so a whole-file search accepts a name the prefilter never reports as
+	// a hit -- and `suppressedSignals` only ever carries hit names, so such a member sits inert in
+	// the gate while the suite stays green.
+	const hitBlock = writerSource.match(/const HIT_SIGNALS[^=]*= \[([\s\S]*?)\n\];/);
+	if (!hitBlock) throw new Error("could not find HIT_SIGNALS in the detector source");
+	const hitSignals = new Set([...hitBlock[1].matchAll(/signal: "([^"]+)"/g)].map((match) => match[1]));
+	// The classification of every writer signal, as a decision recorded here rather than inferred
+	// from the reader's set: the set alone cannot tell "this is not a credential" from "someone
+	// deleted the member". A new signal in `HIT_SIGNALS` fails the loop below until it is added to
+	// one side or the other, and a member removed from `CREDENTIAL_SIGNALS` fails because it is in
+	// neither.
+	const NON_CREDENTIAL_SIGNALS = {
+		"password-assignment": "assignment-shaped: fires on `password = ENC[...]` and on prose",
+		passwd: "matches prose such as /etc/passwd and password-policy text",
+		"token-assignment": "assignment-shaped: fires on `token = ENC[...]` and on prose",
+		"secret-assignment": "assignment-shaped: fires on `secret = ENC[...]` and on prose",
+		"api-key": "matches a key *name* in prose (the <YOUR_API_KEY> README case), not a value",
+		"authorization-header": "matches `Authorization:` in prose, documentation and ciphertext values",
+		"bearer-token": "matches `Bearer <token>` in prose as readily as a live token",
+		"ssh-public-key": "a public key carries no secret (§9 bullet 18)",
+	};
+	for (const signal of CREDENTIAL_SIGNALS) {
+		check(
+			`criterion 4's credential set names a signal the writer can emit: ${signal}`,
+			hitSignals.has(signal),
+			`${signal} not in HIT_SIGNALS [${[...hitSignals].join(", ")}]`,
+		);
+	}
+	for (const signal of hitSignals) {
+		check(
+			`and every writer signal is classified, not silently ignored: ${signal}`,
+			CREDENTIAL_SIGNALS.has(signal) || Object.hasOwn(NON_CREDENTIAL_SIGNALS, signal),
+			`${signal}: add it to CREDENTIAL_SIGNALS or to NON_CREDENTIAL_SIGNALS with a reason`,
+		);
+	}
+	for (const [signal, reason] of Object.entries(NON_CREDENTIAL_SIGNALS)) {
+		check(
+			`a signal the gate leaves out is one the writer still emits: ${signal} (${reason})`,
+			hitSignals.has(signal) && !CREDENTIAL_SIGNALS.has(signal),
+			`${signal} in HIT_SIGNALS=${hitSignals.has(signal)} in CREDENTIAL_SIGNALS=${CREDENTIAL_SIGNALS.has(signal)}`,
+		);
+	}
+	check(
+		"and it leaves out the entropy pseudo-signal, which is not a credential name",
+		!CREDENTIAL_SIGNALS.has("high-entropy"),
+		[...CREDENTIAL_SIGNALS].join(","),
+	);
+
+	// A sops file of realistic size, with the blobs GENERATED rather than written as literals: the
+	// point is that ciphertext is a dense pile of high-entropy runs, and the previous fixture
+	// (`data:abc,iv:def`) produced zero of them. That toy is how this block passed while the metric
+	// it pinned failed on the repo's own secrets.yaml, which records 117 suppressed matches.
+	const sopsBlob = (seed, bytes) => Buffer.from(Array.from({ length: bytes }, (_, i) => (i * 37 + seed * 11 + 7) % 251)).toString("base64");
+	const SOPS_TEXT = ["secrets.yaml:", ...[1, 2, 3, 4].map((n) => `  key${n}: ENC[AES256_GCM,data:${sopsBlob(n, 160)},iv:${sopsBlob(n + 9, 33)},tag:${sopsBlob(n + 20, 16)},type:str]`)].join("\n");
 
 	const h = detectorHarness(REMOTE);
 	await h.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
@@ -2718,7 +2786,7 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 	await h.input();
 	await h.result("read", textBlock('api_key = "a7"'));
 	await h.input();
-	await h.result("read", textBlock("secrets.yaml: ENC[AES256_GCM,data:abc,iv:def]"));
+	await h.result("read", textBlock(SOPS_TEXT));
 
 	const dir = mkdtempSync(join(tmpdir(), "scan-log-"));
 	const file = join(dir, "session.jsonl");
@@ -2738,14 +2806,26 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 		JSON.stringify({ scans: s.scans, adj: s.adjudications }),
 	);
 	check(
-		"the veto rate is one result in three",
-		Math.abs(s.criteria.vetoRate.value - 1 / 3) < 1e-9 && s.criteria.vetoRate.suppressedHits >= 0,
-		JSON.stringify(s.criteria.vetoRate),
+		"a veto over real ciphertext discards many matches and no credential, and passes",
+		s.criteria.vetoSuppression.discardedMatches >= 6 &&
+			s.criteria.vetoSuppression.discardedCredentialCount === 0 &&
+			s.criteria.vetoSuppression.status === "pass",
+		JSON.stringify(s.criteria.vetoSuppression),
 	);
 	check(
-		"the withheld result is found, with its provider",
-		s.criteria.falsePositiveRate.withheld === 1,
+		"the ciphertext veto is counted per result, not per match",
+		s.criteria.vetoSuppression.discardedResults === 1 && s.criteria.vetoSuppression.signalBearingResults === 3,
+		JSON.stringify({ d: s.criteria.vetoSuppression.discardedResults, s: s.criteria.vetoSuppression.signalBearingResults }),
+	);
+	check(
+		"secret verdicts are the denominator, withheld reported beside them",
+		s.criteria.falsePositiveRate.secretVerdicts === 1 && s.criteria.falsePositiveRate.withheld === 1,
 		JSON.stringify(s.criteria.falsePositiveRate),
+	);
+	check(
+		"the secret verdict is attributable to the provider it protected",
+		s.criteria.falsePositiveRate.providers.includes(REMOTE.provider),
+		JSON.stringify(s.criteria.falsePositiveRate.providers),
 	);
 	check(
 		"an unlabelled sample is unmeasured, never zero",
@@ -2764,14 +2844,589 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 		JSON.stringify(s.criteria.perToolHitRate.tools),
 	);
 
-	// Labelling one withheld result as a false positive must move the number -- and must not be
+	// Labelling one secret verdict as a false positive must move the number -- and must not be
 	// read as a pass on a sample of one.
-	const labelled = summarise([session], { ...Object.fromEntries(rows.filter((r) => r.data.withheld).map((r) => [r.id, "fp"])) });
+	const labelled = summarise([session], { ...Object.fromEntries(rows.filter((r) => r.data.verdict === "secret").map((r) => [r.id, "fp"])) });
 	check(
 		"a labelled false positive is a rate of 100%, not a pass",
 		labelled.criteria.falsePositiveRate.value === 1 && labelled.criteria.falsePositiveRate.status === "insufficient sample",
 		JSON.stringify(labelled.criteria.falsePositiveRate),
 	);
+
+	// --- the local-dispatch case, from the writer, not from a hand-typed fixture ----------
+	// The block's own rule: a hand-written fixture passes even if the writer and reader disagree.
+	// The previous version of this test typed `verdict`/`provider`/`adjudicateMs` by hand, so
+	// renaming any of them on the writer would have zeroed criterion 1 and still passed here.
+	// Everything below is entries the detector actually appended.
+	const serialize = (runner, name) => {
+		const file = join(dir, name);
+		const lines = runner
+			.appended()
+			.filter((e) => e.customType === "secret-routing.scan" || e.customType === "secret-routing.adjudicate")
+			.map((e, i) => JSON.stringify({ type: "custom", customType: e.customType, id: `x${i}`, timestamp: `2026-12-13T10:0${i}:00.000Z`, data: e.data }));
+		writeFileSync(file, lines.join("\n"));
+		return readSession(file);
+	};
+
+	// A laptop on a self-hosted model: `willWithhold = secret && !local`, so a secret verdict
+	// carries no `withheld` field at all. Criterion 1 used to divide by withheld and so reported
+	// "unmeasured" here forever -- on the hosts that opt in today.
+	const localH = detectorHarness(LOCAL);
+	await localH.start("startup", [{ message: { role: "assistant", content: [], provider: LOCAL.provider, model: LOCAL.id } }]);
+	localH.setClassifier(CLASSIFIER, classifiedSecret());
+	await localH.result("read", textBlock(SECRET_TEXT));
+	// Re-read the same bytes: the memo answers with the same verdict and no request, and the
+	// handler logs it anyway. One judgement, two entries.
+	await localH.input();
+	await localH.result("read", textBlock(SECRET_TEXT));
+	const localSession = serialize(localH, "local.jsonl");
+	const localUnlabelled = summarise([localSession]);
+	check(
+		"a local dispatch's secret verdict is counted even with nothing withheld",
+		localUnlabelled.criteria.falsePositiveRate.secretVerdicts === 1 && localUnlabelled.criteria.falsePositiveRate.withheld === 0,
+		JSON.stringify(localUnlabelled.criteria.falsePositiveRate),
+	);
+	check(
+		"and it is labelable: a false positive on a local model is a rate, not 'unmeasured'",
+		(() => {
+			const id = localSession.entries.find((e) => e.kind === "secret-routing.adjudicate" && e.data.verdict === "secret").id;
+			const labelled = summarise([localSession], { [id]: "fp" });
+			return labelled.criteria.falsePositiveRate.value === 1 && labelled.criteria.falsePositiveRate.labelled === 1;
+		})(),
+	);
+	check(
+		"a cached re-read is not a second observation: counted, excluded, and not offered for labelling",
+		localUnlabelled.criteria.falsePositiveRate.cachedSecrets === 1 &&
+			localUnlabelled.criteria.falsePositiveRate.secretVerdicts === 1 &&
+			secretSample(localSession.entries.filter((e) => e.kind === "secret-routing.adjudicate").map((e) => ({ ...e.data, id: e.id })), 20).length === 1,
+		JSON.stringify(localUnlabelled.criteria.falsePositiveRate),
+	);
+	check(
+		"a qualified <session>#<id> label key is honoured",
+		(() => {
+			const entry = localSession.entries.find((e) => e.kind === "secret-routing.adjudicate" && e.data.verdict === "secret");
+			const labelled = summarise([localSession], { [`${localSession.file}#${entry.id}`]: "tp" });
+			return labelled.criteria.falsePositiveRate.labelled === 1 && labelled.criteria.falsePositiveRate.value === 0;
+		})(),
+	);
+	check(
+		"the sample carries the signal that tripped the prefilter, so it can actually be judged",
+		(() => {
+			const sample = secretSample(
+				localSession.entries.filter((e) => e.kind === "secret-routing.adjudicate").map((e) => ({ ...e.data, id: e.id })),
+				20,
+			);
+			return sample.length === 1 && typeof sample[0].signal === "string" && sample[0].signal.length > 0;
+		})(),
+	);
+
+	// --- a budget withhold: it changes the transcript without a classifier judgement -------
+	// Nine hits is over MAX_WINDOWS, so the detector withholds on a remote dispatch and the entry
+	// reads `verdict: "budget exceeded"`. Under the old denominator this was inside criterion 1;
+	// now it is counted beside it, and it must not be silently invisible.
+	const budgetH = detectorHarness(REMOTE);
+	await budgetH.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	budgetH.setClassifier(CLASSIFIER, classifiedSecret());
+	await budgetH.result("read", textBlock(Array.from({ length: 9 }, (_, i) => `token = t${i}`).join("\n")));
+	const budgetSession = serialize(budgetH, "budget.jsonl");
+	const budget = summarise([budgetSession]);
+	check(
+		"a budget withhold is reported beside criterion 1, not inside it",
+		budget.criteria.falsePositiveRate.budgetWithholds === 1 &&
+			budget.criteria.falsePositiveRate.secretVerdicts === 0 &&
+			budget.criteria.falsePositiveRate.withheld === 1,
+		JSON.stringify(budget.criteria.falsePositiveRate),
+	);
+
+	// The same budget decision on a local dispatch: `willWithhold` is false there, so no entry
+	// carries `withheld` at all. Deriving the budget population from `withheld` therefore reported
+	// zero -- on the one kind of session the opted-in host actually produces.
+	const budgetLocalH = detectorHarness(LOCAL);
+	await budgetLocalH.start("startup", [{ message: { role: "assistant", content: [], provider: LOCAL.provider, model: LOCAL.id } }]);
+	budgetLocalH.setClassifier(CLASSIFIER, classifiedSecret());
+	await budgetLocalH.result("read", textBlock(Array.from({ length: 9 }, (_, i) => `token = t${i}`).join("\n")));
+	const budgetLocal = summarise([serialize(budgetLocalH, "budget-local.jsonl")]);
+	check(
+		"a budget verdict on a local dispatch is reported even though nothing was withheld",
+		budgetLocal.criteria.falsePositiveRate.budgetWithholds === 1 &&
+			budgetLocal.criteria.falsePositiveRate.secretVerdicts === 0 &&
+			budgetLocal.criteria.falsePositiveRate.withheld === 0,
+		JSON.stringify(budgetLocal.criteria.falsePositiveRate),
+	);
+
+	// The other classifier-free string, from the writer: thirteen hit-bearing reads in one turn, so
+	// the thirteenth is over `MAX_PER_TURN` and reads `verdict: "turn budget exceeded"`. Without a
+	// fixture for it a typo in the reader's second string folded these into criterion 1's
+	// denominator and under-reported `budgetWithholds` -- silently, on the shape a sweep produces.
+	const turnH = detectorHarness(REMOTE);
+	await turnH.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	turnH.setClassifier(CLASSIFIER, classifiedClean());
+	for (let i = 0; i < 13; i++) await turnH.result("read", textBlock(`api_key = "sk-${i}"`));
+	const turnBudgets = entriesOf(turnH, "secret-routing.adjudicate").filter((e) => e.data.verdict === "turn budget exceeded");
+	const turnSummary = summarise([serialize(turnH, "turn-budget.jsonl")]);
+	check(
+		"the turn-budget verdict string is counted beside criterion 1 too",
+		turnBudgets.length === 1 &&
+			turnSummary.criteria.falsePositiveRate.budgetWithholds === 1 &&
+			turnSummary.criteria.falsePositiveRate.secretVerdicts === 0,
+		JSON.stringify({ entries: entriesOf(turnH, "secret-routing.adjudicate").map((e) => e.data.verdict), fp: turnSummary.criteria.falsePositiveRate }),
+	);
+
+	// --- criterion 2's population is the calls, not the hit-bearing entries ------------------
+	// A budget verdict carries `hits: n` but returns before `classify()`, so it can never time
+	// out. Counting it made the denominator a measure of sweep size: 99 budget verdicts beside
+	// one timeout read as 1/100 = 1% and passed the 1% bar while the only call made had timed out
+	// (measured 2026-12-13). The rows are hand-built here because the writer's strings are pinned
+	// by the harness cases above; this pins the arithmetic the population feeds.
+	const adjudicationRow = (id, data) => ({ kind: "secret-routing.adjudicate", id, data });
+	const dilution = summarise([
+		{
+			file: "dilution.jsonl",
+			malformed: 0,
+			entries: [
+				...Array.from({ length: 99 }, (_, i) =>
+					adjudicationRow(`b${i}`, { tool: "read", windows: 0, verdict: "budget exceeded", probability: null, hits: 9, provider: REMOTE.provider }),
+				),
+				adjudicationRow("t0", {
+					tool: "read",
+					windows: 1,
+					verdict: "unavailable",
+					probability: null,
+					cause: "timeout",
+					adjudicateMs: 1500,
+					queueMs: 0,
+					provider: REMOTE.provider,
+				}),
+			],
+		},
+	]);
+	check(
+		"a budget verdict cannot dilute one timeout under the 1% bar",
+		dilution.criteria.timeoutRate.over === 1 && dilution.criteria.timeoutRate.value === 1 && dilution.criteria.timeoutRate.status === "fail",
+		JSON.stringify(dilution.criteria.timeoutRate),
+	);
+	const budgetOnly = summarise([
+		{
+			file: "budget-only.jsonl",
+			malformed: 0,
+			entries: Array.from({ length: 20 }, (_, i) =>
+				adjudicationRow(`c${i}`, { tool: "read", windows: 0, verdict: "turn budget exceeded", probability: null, hits: 3, provider: REMOTE.provider }),
+			),
+		},
+	]);
+	check(
+		"a log with no classifier call is no data for the timeout rate, not a pass over zero",
+		budgetOnly.criteria.timeoutRate.over === 0 && budgetOnly.criteria.timeoutRate.status === "no data",
+		JSON.stringify(budgetOnly.criteria.timeoutRate),
+	);
+	check(
+		"and a no-model entry never reached a call to time out",
+		summarise([
+			{
+				file: "no-model.jsonl",
+				malformed: 0,
+				entries: [adjudicationRow("n0", { tool: "read", windows: 1, verdict: "unavailable", cause: "no-model", provider: REMOTE.provider })],
+			},
+		]).criteria.timeoutRate.status === "no data",
+		"a no-model entry was counted as a call",
+	);
+
+	// --- the veto that discards a credential: the leak the veto set risks ------------------
+	// Real writer output again. `AGE-SECRET-KEY-` with nothing after it is the signal name, not
+	// key material, so it is safe to keep in the tree; `ENC[` vetoes the whole result, so the
+	// age-key hit is discarded unadjudicated. One such event must fail the gate no matter how many
+	// benign results dilute it -- a ratio over match counts, with a hundred-odd ciphertext runs as
+	// the denominator, let one discarded credential read as a pass.
+	const leakH = detectorHarness(REMOTE);
+	await leakH.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	leakH.setClassifier(CLASSIFIER, classifiedClean());
+	await leakH.result("read", textBlock(`${SOPS_TEXT}\n# age keys look like AGE-SECRET-KEY- with nothing after it\n`));
+	const leak = summarise([serialize(leakH, "leak.jsonl")]);
+	check(
+		"a veto that discarded a credential-class signal fails on kind, whatever the ratio",
+		leak.criteria.vetoSuppression.discardedCredentialCount >= 1 &&
+			leak.criteria.vetoSuppression.discardedCredentials["age-key"] >= 1 &&
+			leak.criteria.vetoSuppression.status === "fail",
+		JSON.stringify(leak.criteria.vetoSuppression),
+	);
+
+	// A vetoed scan from before the writer recorded what it discarded cannot be attributed, and
+	// must not score as a clean zero.
+	const prefield = summarise([
+		{ file: "old.jsonl", malformed: 0, entries: [{ kind: "secret-routing.scan", id: "v0", data: { tool: "read", hits: 0, hit: null, veto: "sops-ciphertext" } }] },
+	]);
+	check(
+		"a veto predating the suppressed field is no data, not a silent zero",
+		prefield.criteria.vetoSuppression.status === "no data" && prefield.criteria.vetoSuppression.vetoesUnattributed === 1,
+		JSON.stringify(prefield.criteria.vetoSuppression),
+	);
+
+	// Nothing to measure is not a pass. Criteria 2 and 3 answer an empty denominator with "no
+	// data"; criterion 4 used to print `pass` over 0 of 0 here.
+	const emptyLog = summarise([]);
+	const cleanScans = summarise([
+		{
+			file: "clean.jsonl",
+			malformed: 0,
+			entries: [{ kind: "secret-routing.scan", id: "c0", data: { tool: "read", hits: 0, hit: null, veto: null, suppressed: 0, suppressedSignals: [] } }],
+		},
+	]);
+	check(
+		"a session with no scans reports criterion 4 as no data",
+		emptyLog.criteria.vetoSuppression.status === "no data",
+		JSON.stringify(emptyLog.criteria.vetoSuppression),
+	);
+	check(
+		"and a scan carrying no signal is no data, not a pass on zero of zero",
+		cleanScans.criteria.vetoSuppression.signalBearingResults === 0 && cleanScans.criteria.vetoSuppression.status === "no data",
+		JSON.stringify(cleanScans.criteria.vetoSuppression),
+	);
+
+	// The sample is what an operator labels from, and the documented order is newest first. The
+	// limit is below the entry count on purpose: a truncation that kept the oldest n returned the
+	// same order over three entries and passed. The entries go through `readSession`, because the
+	// field the order sorts on is the envelope `timestamp` the parser has to carry -- a unit test
+	// over hand-built objects cannot see it being dropped.
+	const orderFile = join(dir, "order.jsonl");
+	writeFileSync(
+		orderFile,
+		[
+			{ id: "old", timestamp: "2026-12-13T09:00:00.000Z" },
+			{ id: "new", timestamp: "2026-12-13T11:00:00.000Z" },
+			{ id: "mid", timestamp: "2026-12-13T10:00:00.000Z" },
+		]
+			.map(({ id, timestamp }) =>
+				JSON.stringify({ type: "custom", customType: "secret-routing.adjudicate", id, timestamp, data: { verdict: "secret", provider: REMOTE.provider } }),
+			)
+			.join("\n"),
+	);
+	const parsedJudge = readSession(orderFile).entries.map((entry) => ({ ...entry.data, id: entry.id, timestamp: entry.timestamp }));
+	const sampleOrder = secretSample(parsedJudge, 2).map((entry) => entry.id);
+	check(
+		"the labelling sample is newest first, truncates from the old end, and keeps the parsed timestamp",
+		sampleOrder.join(",") === "new,mid" &&
+			secretSample(parsedJudge, 20).every((entry) => typeof entry.timestamp === "string" && entry.timestamp !== ""),
+		JSON.stringify({ order: sampleOrder, parsed: parsedJudge.map((entry) => entry.timestamp) }),
+	);
+
+	// Session files are the denominator `--gate` compares against twenty, so the walk has to count a
+	// symlink or a repeated path once, not twice -- and must not follow a link into a cycle. A link
+	// *inside* the tree is skipped; a link that is the argument is resolved, because the documented
+	// invocation is a path an operator may have relocated, and reporting zero files for it is a
+	// false "no data" verdict rather than a safe one.
+	const walkDir = join(dir, "walk");
+	mkdirSync(walkDir);
+	const realFile = join(walkDir, "real.jsonl");
+	writeFileSync(realFile, "");
+	symlinkSync(realFile, join(walkDir, "link.jsonl"));
+	const unlistable = join(walkDir, "unlistable");
+	mkdirSync(unlistable);
+	writeFileSync(join(unlistable, "hidden.jsonl"), "");
+	chmodSync(unlistable, 0o000);
+	const linkedDir = join(dir, "walk-linked");
+	mkdirSync(linkedDir);
+	symlinkSync(walkDir, join(linkedDir, "nested"));
+	const targetLink = join(dir, "walk-target-link");
+	symlinkSync(walkDir, targetLink);
+	check(
+		"the walk skips symlinks inside the tree, tolerates an unlistable child, and returns each path once",
+		findSessionFiles([walkDir, walkDir, linkedDir]).join(",") === realFile,
+		JSON.stringify(findSessionFiles([walkDir, walkDir, linkedDir])),
+	);
+	check(
+		"and a symlinked target is resolved, not reported as an empty tree",
+		findSessionFiles([targetLink]).join(",") === realFile,
+		JSON.stringify(findSessionFiles([targetLink])),
+	);
+	chmodSync(unlistable, 0o755);
+
+	// --- the fail-closed throw path -------------------------------------------------------
+	// `classify()` throwing is the failure the handler's catch exists for, and this path withholds
+	// on remote or unrecorded. The entry it writes is the only record of that withhold, so it has
+	// to carry the field -- otherwise the highest-severity withhold is absent from what §2b counts.
+	const thrownH = detectorHarness(REMOTE);
+	await thrownH.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	thrownH.setClassifier(CLASSIFIER, () => {
+		throw new Error("stub: classify exploded");
+	});
+	await thrownH.result("read", textBlock(SECRET_TEXT));
+	const thrownSession = serialize(thrownH, "thrown.jsonl");
+	const thrownEntry = thrownSession.entries.find((e) => e.kind === "secret-routing.adjudicate");
+	check(
+		"the fail-closed throw path logs the withhold it performed",
+		thrownEntry?.data.verdict === "unavailable" &&
+			thrownEntry?.data.withheld === true &&
+			summarise([thrownSession]).criteria.falsePositiveRate.withheld === 1,
+		JSON.stringify({ entry: thrownEntry?.data, fp: summarise([thrownSession]).criteria.falsePositiveRate }),
+	);
+	// `classify()` does not throw, so this entry is the detector failing around the call. Counting it
+	// made a throw before the call look like a call observation for the timeout rate.
+	check(
+		"and a throw before any verdict is not a call observation",
+		thrownEntry?.data.cause === "throw" &&
+			summarise([thrownSession]).criteria.timeoutRate.over === 0 &&
+			summarise([thrownSession]).criteria.timeoutRate.status === "no data",
+		JSON.stringify({ entry: thrownEntry?.data, timeout: summarise([thrownSession]).criteria.timeoutRate }),
+	);
+
+	// On a local dispatch with the taint recorded the same throw passes the result, so the entry
+	// must not claim a withhold that did not happen.
+	const thrownLocalH = detectorHarness(LOCAL);
+	await thrownLocalH.start("startup", [{ message: { role: "assistant", content: [], provider: LOCAL.provider, model: LOCAL.id } }]);
+	thrownLocalH.setClassifier(CLASSIFIER, () => {
+		throw new Error("stub: classify exploded");
+	});
+	await thrownLocalH.result("read", textBlock(SECRET_TEXT));
+	const thrownLocalEntry = serialize(thrownLocalH, "thrown-local.jsonl").entries.find((e) => e.kind === "secret-routing.adjudicate");
+	check(
+		"a local throw with the taint recorded withholds nothing, and the entry says so",
+		thrownLocalEntry?.data.verdict === "unavailable" && thrownLocalEntry?.data.withheld === undefined,
+		JSON.stringify(thrownLocalEntry?.data),
+	);
+
+	// The normal entry is written before `appendTaint`, and that call is outside the nested try, so
+	// a taint append that throws lands in the outer catch with an adjudication entry already on
+	// record. The catch entry documents the failure; it must not claim a second withhold for the
+	// same result -- `withheld` counts results, not entries.
+	const taintFailedH = detectorHarness(REMOTE);
+	await taintFailedH.start("startup", [{ message: { role: "assistant", content: [], provider: REMOTE.provider, model: REMOTE.id } }]);
+	taintFailedH.setClassifier(CLASSIFIER, classifiedSecret());
+	taintFailedH.failAppend((customType) => customType === "secret-routing.taint");
+	await taintFailedH.result("read", textBlock(SECRET_TEXT));
+	const taintFailedSession = serialize(taintFailedH, "taint-failed.jsonl");
+	const taintFailedEntries = taintFailedSession.entries.filter((e) => e.kind === "secret-routing.adjudicate");
+	check(
+		"a taint append that throws after the verdict is one withhold, not two",
+		taintFailedEntries.length === 2 &&
+			taintFailedEntries.filter((e) => e.data.withheld === true).length === 1 &&
+			summarise([taintFailedSession]).criteria.falsePositiveRate.withheld === 1,
+		JSON.stringify(taintFailedEntries.map((e) => e.data)),
+	);
+	// The same result is one call, so criterion 2 must not count the verdict entry and the catch
+	// entry as two observations.
+	check(
+		"a throw after the verdict does not count the same call twice in the timeout denominator",
+		summarise([taintFailedSession]).criteria.timeoutRate.over === 1 &&
+			taintFailedEntries.filter((e) => e.data.cause === "throw").length === 1,
+		JSON.stringify({ timeout: summarise([taintFailedSession]).criteria.timeoutRate, causes: taintFailedEntries.map((e) => e.data.cause) }),
+	);
+
+	// The mirror case. On a local dispatch the verdict entry never claims the withhold -- nothing was
+	// withheld when it was written -- so when the taint append then fails, the catch is the only
+	// place the withhold can be recorded. Keying the field on "an entry exists" lost exactly this
+	// case: the bytes were withheld and the log said `withheld: 0`.
+	const taintFailedLocalH = detectorHarness(LOCAL);
+	await taintFailedLocalH.start("startup", [{ message: { role: "assistant", content: [], provider: LOCAL.provider, model: LOCAL.id } }]);
+	taintFailedLocalH.setClassifier(CLASSIFIER, classifiedSecret());
+	taintFailedLocalH.failAppend((customType) => customType === "secret-routing.taint");
+	await taintFailedLocalH.result("read", textBlock(SECRET_TEXT));
+	const taintFailedLocalSession = serialize(taintFailedLocalH, "taint-failed-local.jsonl");
+	const taintFailedLocalEntries = taintFailedLocalSession.entries.filter((e) => e.kind === "secret-routing.adjudicate");
+	const taintFailedLocalCatch = taintFailedLocalEntries.filter((e) => e.data.verdict === "unavailable" && e.data.taintEntryWritten === false);
+	check(
+		"a local read withheld because its taint could not be recorded is one withhold, on the catch entry",
+		taintFailedLocalEntries.length === 2 &&
+			taintFailedLocalEntries.filter((e) => e.data.withheld === true).length === 1 &&
+			taintFailedLocalCatch.length === 1 &&
+			taintFailedLocalCatch[0].data.withheld === true &&
+			summarise([taintFailedLocalSession]).criteria.falsePositiveRate.withheld === 1,
+		JSON.stringify({ entries: taintFailedLocalEntries.map((e) => e.data), fp: summarise([taintFailedLocalSession]).criteria.falsePositiveRate }),
+	);
+
+	// --- the gate itself -----------------------------------------------------------------
+	// The renamed field once made `--gate` throw a TypeError on every run, and nothing covered it
+	// because the path only fires when someone reaches for the gate. A single session is below
+	// `minSessions` on its own, so that case proves only that the exit status is a number --
+	// the two cases below are the ones that can see the criteria.
+	const capture = (fn) => {
+		const stdout = [];
+		const stderr = [];
+		const log = console.log;
+		const error = console.error;
+		console.log = (...args) => stdout.push(args.join(" "));
+		console.error = (...args) => stderr.push(args.join(" "));
+		try {
+			return { ...fn(), stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+		} finally {
+			console.log = log;
+			console.error = error;
+		}
+	};
+	const short = capture(() => {
+		try {
+			return { code: reportMain(["--gate", file]), threw: false };
+		} catch (error) {
+			return { code: null, threw: true, error: String(error && error.message) };
+		}
+	});
+	check("--gate returns a verdict instead of throwing", !short.threw && typeof short.code === "number", JSON.stringify({ code: short.code, threw: short.threw }));
+	check("and a short sample fails closed", short.code === 1, JSON.stringify(short));
+
+	// 20 sessions with no signal at all: enough sessions, but criteria 1-4 have nothing to
+	// measure. The printed reason must name the criterion, which is what fails if `no data`
+	// leaves the failing filter -- `!sessions.enough` alone cannot see it.
+	const gateDir = join(dir, "gate");
+	mkdirSync(gateDir);
+	for (let i = 0; i < 20; i++) {
+		const rows = [
+			{
+				type: "custom",
+				customType: "secret-routing.scan",
+				id: `g${i}`,
+				data: { tool: "read", bytes: 8, ms: 0.1, hit: null, hits: 0, veto: null, suppressed: 0, suppressedSignals: [] },
+			},
+		];
+		writeFileSync(join(gateDir, `s${String(i).padStart(2, "0")}.jsonl`), rows.map((row) => JSON.stringify(row)).join("\n"));
+	}
+	const noData = capture(() => ({ code: reportMain(["--gate", gateDir]) }));
+	check(
+		"--gate fails closed on a criterion that measured nothing",
+		noData.code === 1 && /credential signals discarded by a veto = no data/.test(noData.stderr),
+		JSON.stringify({ code: noData.code, stderr: noData.stderr }),
+	);
+
+	// An all-pass log: 20 sessions with data, 20 labelled secret verdicts, latencies under the
+	// gate. Exit 0, the PASS verdict on stderr, and `--json` stdout still one JSON document --
+	// which it was not while the PASS line went to stdout. The same shape one field away is the
+	// fail case, so criterion 3's `fail` arm and criterion 1's `insufficient sample` arm are
+	// exercised by the same builder: without those, deleting `fail` from the failing filter left
+	// the suite green while the gate exited 0 over a criterion over threshold.
+	const gateFixture = (name, { adjudicateMs = 200, labelled = 20 } = {}) => {
+		const fixtureDir = join(dir, name);
+		mkdirSync(fixtureDir);
+		const fixtureLabels = {};
+		for (let i = 0; i < 20; i++) {
+			const id = `${name.replace(/[^a-z]/g, "")}${i}`;
+			const path = join(fixtureDir, `s${String(i).padStart(2, "0")}.jsonl`);
+			writeFileSync(
+				path,
+				[
+					{
+						type: "custom",
+						customType: "secret-routing.scan",
+						id: `scan${i}`,
+						data: { tool: "read", bytes: 40, ms: 0.1, hit: "token-assignment", hits: 1, veto: null, suppressed: 0, suppressedSignals: [] },
+					},
+					{
+						type: "custom",
+						customType: "secret-routing.adjudicate",
+						id,
+						timestamp: "2026-12-13T10:00:00.000Z",
+						data: {
+							tool: "read",
+							windows: 1,
+							verdict: "secret",
+							probability: 0.97,
+							signal: "token-assignment",
+							provider: REMOTE.provider,
+							adjudicateMs,
+							queueMs: 0,
+						},
+					},
+				]
+					.map((row) => JSON.stringify(row))
+					.join("\n"),
+			);
+			if (i < labelled) fixtureLabels[`${path}#${id}`] = "tp";
+		}
+		const labelsPath = join(dir, `${name}-labels.json`);
+		writeFileSync(labelsPath, JSON.stringify(fixtureLabels));
+		return { dir: fixtureDir, labels: labelsPath };
+	};
+	const passFixture = gateFixture("pass");
+	const passing = capture(() => ({ code: reportMain(["--gate", "--json", passFixture.dir, "--labels", passFixture.labels]) }));
+	check(
+		"--gate passes only when every criterion is measured, and says so on stderr",
+		passing.code === 0 && /gate: PASS/.test(passing.stderr),
+		JSON.stringify({ code: passing.code, stderr: passing.stderr }),
+	);
+	check(
+		"--json --gate still leaves one JSON document on stdout",
+		(() => {
+			try {
+				const parsed = JSON.parse(passing.stdout);
+				return parsed.sessions.withDetectorData === 20 && parsed.criteria.falsePositiveRate.status === "pass";
+			} catch {
+				return false;
+			}
+		})(),
+		passing.stdout.slice(0, 120),
+	);
+
+	// Criterion 3 over threshold: the same 20 sessions and 20 labels, each call 2 s. Exit 1 and the
+	// reason has to name the latency row -- `!sessions.enough` cannot see it.
+	const slowFixture = gateFixture("slow", { adjudicateMs: 2000 });
+	const slow = capture(() => ({ code: reportMain(["--gate", slowFixture.dir, "--labels", slowFixture.labels]) }));
+	check(
+		"--gate fails a criterion over threshold, not only an unmeasured one",
+		slow.code === 1 && /added latency p95 = fail/.test(slow.stderr),
+		JSON.stringify({ code: slow.code, stderr: slow.stderr }),
+	);
+
+	// Criterion 1 under-sampled: 20 sections with data, 20 secret verdicts, one label. The short
+	// sample has to be the reason, not the session floor.
+	const underLabelled = gateFixture("under-labelled", { labelled: 1 });
+	const shortSample = capture(() => ({ code: reportMain(["--gate", underLabelled.dir, "--labels", underLabelled.labels]) }));
+	check(
+		"and it fails an insufficient sample as `insufficient sample`, not as unmeasured",
+		shortSample.code === 1 && /false-positive rate among secret verdicts = insufficient sample/.test(shortSample.stderr),
+		JSON.stringify({ code: shortSample.code, stderr: shortSample.stderr }),
+	);
+
+	// A truncated line is not a session the gate can pass over: it may be the veto entry criterion
+	// 4 needed to see. The fixture is the all-pass one, so no other reason can force the exit
+	// status -- with a one-file fixture the session floor fails the gate anyway, and removing the
+	// malformed arm leaves the assertion as green as it was.
+	const truncated = gateFixture("truncated");
+	writeFileSync(join(truncated.dir, "truncated.jsonl"), '{"type":"custom","customType":"secret-routing.scan","id":"m1","data":{"tool":"re');
+	const malformed = capture(() => ({ code: reportMain(["--gate", truncated.dir, "--labels", truncated.labels]) }));
+	check(
+		"--gate fails on a malformed session line and names the file",
+		malformed.code === 1 && /1 malformed session line in .*truncated\.jsonl/.test(malformed.stderr),
+		JSON.stringify({ code: malformed.code, stderr: malformed.stderr }),
+	);
+	// The remedy for a line that cannot be repaired, without giving up the fail-closed default.
+	const forgiven = capture(() => ({
+		code: reportMain(["--gate", "--json", "--allow-malformed", truncated.dir, "--labels", truncated.labels]),
+	}));
+	check(
+		"--allow-malformed forgives the line, names it, and leaves --json one document",
+		forgiven.code === 0 &&
+			/gate: forgiven 1 malformed session line in .*truncated\.jsonl/.test(forgiven.stderr) &&
+			(() => {
+				try {
+					JSON.parse(forgiven.stdout);
+					return true;
+				} catch {
+					return false;
+				}
+			})(),
+		JSON.stringify({ code: forgiven.code, stderr: forgiven.stderr, stdout: forgiven.stdout.slice(0, 120) }),
+	);
+
+	// A file that cannot be read is not a malformed line: the operator must not be sent looking for a
+	// bad line in a file that has none, and no flag forgives an I/O failure.
+	const unreadableFixture = gateFixture("unreadable");
+	const lockedPath = join(unreadableFixture.dir, "locked.jsonl");
+	writeFileSync(lockedPath, "");
+	chmodSync(lockedPath, 0o000);
+	const unreadable = capture(() => ({ code: reportMain(["--gate", unreadableFixture.dir, "--labels", unreadableFixture.labels]) }));
+	check(
+		"an unreadable session file fails the gate under its own reason, with the path",
+		unreadable.code === 1 &&
+			/1 session file could not be read: .*locked\.jsonl/.test(unreadable.stderr) &&
+			!/malformed/.test(unreadable.stderr),
+		JSON.stringify({ code: unreadable.code, stderr: unreadable.stderr }),
+	);
+	const unreadableAllowed = capture(() => ({
+		code: reportMain(["--gate", "--allow-malformed", unreadableFixture.dir, "--labels", unreadableFixture.labels]),
+	}));
+	check(
+		"and --allow-malformed does not forgive a read error",
+		unreadableAllowed.code === 1 && /could not be read/.test(unreadableAllowed.stderr),
+		JSON.stringify({ code: unreadableAllowed.code, stderr: unreadableAllowed.stderr }),
+	);
+	chmodSync(lockedPath, 0o644);
 	rmSync(dir, { recursive: true, force: true });
 }
 
