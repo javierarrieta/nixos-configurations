@@ -307,6 +307,61 @@ let
           }
         ];
       };
+
+      # A second llama.cpp-style router on the LAN (the server calls itself
+      # `strata` in /v1/models `owned_by`). Declared in the shared catalog rather
+      # than in one host's `pi.extraProviders` because its address is a LAN
+      # address like llm01's -- every host on the LAN or the mesh can reach it.
+      #
+      # All of this was measured against the live endpoint on 2026-12-14, not
+      # copied from the halogen entry above:
+      #   * /v1/models: one model, qwen4-35b-a3b-compact, n_ctx 131072,
+      #     input_modalities text+image (a 1x1 image was answered correctly).
+      #   * Chat returns reasoning_content, so `reasoning = true`.
+      #   * reasoning_effort accepts off|low|high|xhigh (an invalid value is
+      #     rejected with exactly that list). `none` also works and zeroes the
+      #     reasoning tokens, but `off` is the server's own documented name.
+      #   * An oversized max_tokens (300000) is accepted and clamped server-side,
+      #     so maxTokens here is a pi-side default, not a server limit.
+      #
+      # thinkingLevelMap: pi passes unmapped levels through as its own names, and
+      # this server rejects "minimal" and "medium" -- they are folded into the
+      # nearest accepted value instead of hidden. `max` is deliberately absent:
+      # the server rejects it, and pi only offers it when the map names it.
+      # `off = "off"` is load-bearing, the same trap the halogen entry above
+      # documents: pi sends no reasoning_effort when the level is off, and this
+      # server thinks by default (measured: no reasoning_effort -> 20 reasoning
+      # tokens; reasoning_effort=off -> 0). Without the mapping, "off" would
+      # still think.
+      strata = {
+        baseUrl = "http://192.168.0.71:47832/v1";
+        api = "openai-completions";
+        # Unauthenticated LAN endpoint; pi requires the field to be present.
+        apiKey = "dummy";
+        compat = {
+          supportsDeveloperRole = false;
+          supportsReasoningEffort = true;
+        };
+        models = [
+          {
+            id = "qwen4-35b-a3b-compact";
+            name = "Qwen4-35B-A3B-Compact (strata, .71)";
+            contextWindow = 131072;
+            maxTokens = 32768;
+            reasoning = true;
+            thinkingLevelMap = {
+              off = "off";
+              minimal = "low";
+              medium = "high";
+              xhigh = "xhigh";
+            };
+            input = [
+              "text"
+              "image"
+            ];
+          }
+        ];
+      };
     }
     # Opt-in second route to the same endpoint, for a machine that is neither on llm01's LAN nor on
     # the WireGuard mesh -- the two MacBooks. Declared by setting `pi.publicApiKey` in that host's
