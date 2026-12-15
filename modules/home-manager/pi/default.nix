@@ -88,7 +88,10 @@ let
     defaultModel = "halogen-qwen3.8-flash-next";
     compaction = {
       enabled = true;
-      reserveTokens = 65536;
+      # Compaction triggers at contextWindow - reserveTokens. 26214 reserves 10%
+      # of the halogen model's 262144-token window, so compaction starts at 90%.
+      # The old 65536 (25% of that window) started compaction at 75%.
+      reserveTokens = 26214;
     };
     # Model whitelist: every self-hosted provider this flake declares, plus the
     # ZDR remote models above. Everything else pi can reach leaves the /model
