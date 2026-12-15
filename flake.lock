@@ -285,11 +285,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796116875,
-        "narHash": "sha256-BEOh3ZLKv3zAOsyu+OIg5U7XH//Y+aA2T8haJd5YaTw=",
+        "lastModified": 1797327529,
+        "narHash": "sha256-ZSMRYy10lUvQVwnVDHoNWFxOBbstZmATBoSeukw0nE8=",
         "owner": "javierarrieta",
         "repo": "halogen-flash-flake",
-        "rev": "e5f5b85626b50490448111233bb935461663f107",
+        "rev": "8314ba7bc326fd4488b1e6092e5dbef2699cfaff",
         "type": "github"
       },
       "original": {
