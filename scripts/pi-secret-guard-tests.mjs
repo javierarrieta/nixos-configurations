@@ -37,6 +37,12 @@ const { sessionTaint } = guardModule;
 // models.json when a test invokes it -- which is how one file can be tested both
 // opted-in and not.
 const detector = (await import(SECRET_ROUTING)).default;
+// The adjudication deadline the detector actually passes to `classify()`, parsed from its
+// source rather than restated here: the suite asserting a literal 1500 meant retuning the
+// constant failed CI for a value change alone (2026-12-15, 1500 -> 4000). The test still
+// proves the call carries *the* deadline; it just stops dictating which number it is.
+const TIMEOUT_MS = Number(readFileSync(SECRET_ROUTING, "utf8").match(/const TIMEOUT_MS = (\d+)/)?.[1]);
+if (!Number.isFinite(TIMEOUT_MS) || TIMEOUT_MS <= 0) throw new Error("could not parse TIMEOUT_MS from the detector source");
 
 /**
  * Load a copy of the summarizer whose `compact` is a stub.
@@ -2126,7 +2132,7 @@ console.log("\ndetector: the withhold (assertion 3)");
 	check(
 		"one call, with a deadline, no retries, and the context's abort signal",
 		h.classifierCalls().length === 1 &&
-			h.classifierCalls()[0].options?.timeoutMs === 1500 &&
+			h.classifierCalls()[0].options?.timeoutMs === TIMEOUT_MS &&
 			h.classifierCalls()[0].options?.maxRetries === 0 &&
 			h.classifierCalls()[0].options?.signal === h.ctx.signal,
 		JSON.stringify(h.classifierCalls()[0]?.options),
