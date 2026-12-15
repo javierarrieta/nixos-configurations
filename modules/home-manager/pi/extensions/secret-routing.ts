@@ -713,7 +713,16 @@ export default function (pi: ExtensionAPI) {
 				// Decision 8: content passes, one notify per session, logged. Fail-open is the
 				// accepted trade recorded in §9 bullet 1 -- and a fired deadline is silent
 				// coverage loss, which is why the scan log carries the adjudication too.
-				notifyUnavailableOnce(ctx, verdict.why ?? verdict.verdict);
+				// The notice names the failure the way the ledger does, not the raw
+				// `stopReason`: the harness reports a fired deadline as `stopReason: "error"`,
+				// so "did not answer (error)" read as a broken endpoint when it was a timeout
+				// (2026-12-15: the operator had to grep the ledger's `cause` field to learn
+				// which). `classifyCause` already made the call; the notice should say so.
+				const why =
+					verdict.cause === "timeout"
+						? `timeout after ${TIMEOUT_MS} ms`
+						: (verdict.why ?? verdict.verdict);
+				notifyUnavailableOnce(ctx, why);
 				return undefined;
 			}
 			if (verdict.outcome === "clean") return undefined;
