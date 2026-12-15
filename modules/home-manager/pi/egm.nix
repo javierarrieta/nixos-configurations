@@ -65,10 +65,10 @@ let
   # registers as `egm-design`).
   #
   # `extraTools` is the whole difference between a reviewer and a producer. The
-  # seven reviewers get nothing beyond the read-only default: their own text
-  # mandates it ("Strict Read-Only Protocol"), and on pi the tool list is the only
-  # thing that enforces it -- a reviewer that can edit the document it is auditing
-  # is not a Goldfish.
+  # reviewers get nothing beyond the read-only default: their own text mandates it
+  # ("Strict Read-Only Protocol"), and on pi the tool list is the only thing that
+  # enforces it -- a reviewer that can edit the document it is auditing is not a
+  # Goldfish.
   #
   # The two producers are different animals, and were wrong until 2026-10-30: they
   # shipped with the reviewer default, which left `egm-synthesizer` unable to write
@@ -77,7 +77,7 @@ let
   # also gets `bash` because the bootstrap workflow tells it to use the shell for
   # directory discovery and for the optional markdown formatter.
   #
-  # `advertise` stays false: nine always-present descriptions in every pi system
+  # `advertise` stays false: ten always-present descriptions in every pi system
   # prompt on every host, for a workflow that is opt-in by slash command, is the
   # wrong trade. The names are in context when they matter instead --
   # `piNotes` lists them inside each skill.
@@ -107,6 +107,10 @@ let
     {
       file = "implementation_readiness.md";
       name = "egm-implementation-readiness";
+    }
+    {
+      file = "inventive_catalyst.md";
+      name = "egm-inventive-catalyst";
     }
     {
       file = "structural.md";
@@ -151,13 +155,13 @@ let
           and the review prompt as the task.
         * Registered personas: egm-zoom-out, egm-design, egm-structural, egm-style,
           egm-comprehension, egm-codebase-details, egm-implementation-readiness,
-          egm-synthesizer, egm-bootstrap-orchestrator. They are registered
-          unadvertised, so name them explicitly; they are not in the parent's system
-          prompt.
+          egm-inventive-catalyst, egm-synthesizer, egm-bootstrap-orchestrator. They
+          are registered unadvertised, so name them explicitly; they are not in the
+          parent's system prompt.
         * Goldfish isolation is enforced by those agent definitions (fresh context,
-          no inherited project or skill context). The seven reviewers are read-only;
-          only `egm-synthesizer` and `egm-bootstrap-orchestrator` write, and only
-          their own artifacts. Do not substitute a forked-context or
+          no inherited project or skill context). The reviewers are read-only; only
+          `egm-synthesizer` and `egm-bootstrap-orchestrator` write, and only their own
+          artifacts. Do not substitute a forked-context or
           general-purpose subagent -- that is not a Goldfish review, and the skill is
           right to refuse it.
         * `agents/<file>.md` and `resources/document_standards/<file>.md` resolve
