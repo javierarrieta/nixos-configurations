@@ -100,13 +100,20 @@ const CLASSIFIER_CRITERIA = {
 		"ordinary source, config, hashes, sops ciphertext, certificates and " +
 		"public keys, logs, or documentation",
 };
-const TIMEOUT_MS = 1500; // one request (maxRetries is 0 -- the two are a pair). Measured
-// round trip 0.40-0.42 s from the workspace and 0.55-0.59 s from a second host. Remeasured
-// 2026-12-12 from a third position -- a Coder workspace reaching the endpoint at its public
-// address -- p95 495-965 ms and median 403-797 ms across three runs of the same 16 calls. The
-// spread is the point: §2b's p95 <= 1000 ms gate has 35-505 ms of margin depending on when it is
-// measured, and 1500 sits only 535 ms above the worst p95 seen, not the 2.5x the stale comment
-// claimed. P6's laptop figure still decides whether this stays.
+const TIMEOUT_MS = 4000; // one request (maxRetries is 0 -- the two are a pair). Was 1500,
+// raised 2026-12-15 after the session ledger showed the deadline slicing the latency
+// distribution instead of bounding its tail: 118 of 169 adjudications from a Coder workspace
+// hit the wall (all `cause: "timeout"`, adjudicateMs 1510-1530), and the *answered* calls
+// alone ran p50 1019 ms / p90 1450 / max 1498 -- the whole distribution had moved past 1500,
+// so the budget was paying its latency on every hit and getting no judgement for it. The
+// earlier figures below are superseded, not wrong: 2026-12-12 measured p95 495-965 ms and
+// median 403-797 ms from the same position, so jev's inference latency roughly doubled in
+// three days; if it drifts again, 4000 will show the same pileup at its edge. The operator
+// accepted up to 4 s of stall on a hit-bearing result against LLM conversation latency --
+// the fail-open path already paid 1.5 s for an `unavailable`, so the extra 2.5 s buys the
+// verdict. §2b's p95 <= 1000 ms gate is now known to be unmeetable from this position; the
+// gate, not just the constant, needs P6's laptop figure before either is settled again.
+// Historical: round trip 0.40-0.42 s from the workspace and 0.55-0.59 s from a second host.
 const WINDOW_BYTES = 512; // half-width: the window is +/- this around a hit
 const MAX_WINDOWS = 8; // hits per result, and windows per adjudication
 const MAX_PER_TURN = 12; // adjudications admitted per user message
