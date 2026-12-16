@@ -26,7 +26,13 @@ if (!COMPACTION) throw new Error("COMPACTION_PATH must point at compaction-summa
 const SECRET_ROUTING = process.env.SECRET_ROUTING_PATH;
 if (!SECRET_ROUTING) throw new Error("SECRET_ROUTING_PATH must point at secret-routing.ts");
 
-const { isToolCallEventType, discoverAndLoadExtensions } = await import(PI_MODULE);
+const { isToolCallEventType, discoverAndLoadExtensions, serializeConversation, convertToLlm } = await import(PI_MODULE);
+// The summarizer's chunking sizes its chunks with pi's own serialization helpers.
+// The stub package below forwards these from the real module, so the shadowed copy
+// measures the fit exactly the way real pi does. Both are pure string transforms --
+// forwarding them keeps the stub's "no test can make a network call" property.
+globalThis.__piRealSerializeConversation = serializeConversation;
+globalThis.__piRealConvertToLlm = convertToLlm;
 // The guard's namespace, not only its factory: the detector writes taints the guard's own
 // fold must see, so a test that asked the detector what it wrote would be asking the
 // wrong module. `sessionTaint` is that shared fold.
@@ -67,7 +73,11 @@ async function loadSummarizer() {
 	);
 	writeFileSync(
 		join(pkg, "index.js"),
-		"export const compact = (...args) => globalThis.__piCompactStub(...args);\n",
+		[
+			"export const compact = (...args) => globalThis.__piCompactStub(...args);",
+			"export const serializeConversation = (...args) => globalThis.__piRealSerializeConversation(...args);",
+			"export const convertToLlm = (...args) => globalThis.__piRealConvertToLlm(...args);",
+		].join("\n") + "\n",
 	);
 	copyFileSync(GUARD, join(dir, "sops-routing-guard.ts"));
 	copyFileSync(COMPACTION, join(dir, "compaction-summarizer.ts"));
@@ -1645,6 +1655,354 @@ console.log("\ncompaction summarizer is taint-aware");
 		const cleanEmpty = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: [HAL] });
 		const rEmpty = await handlers.session_before_compact(event, cleanEmpty.ctx);
 		check("a summarizer that returns no summary does not produce a compaction", rEmpty === undefined && compactCalls.length === 1, JSON.stringify({ rEmpty, compactCalls }));
+
+		// Chunked local summarization. A tainted session selected on a 1M remote model
+		// can produce a summarization input larger than the local candidate's window
+		// (measured 2026-12-15: a 957k-token context serialized to 318,313 tokens
+		// against halogen's 262,144). Handing that to the candidate is a guaranteed 400,
+		// so the candidate must be called once per chunk, each chunk's summary chained
+		// as the next chunk's previousSummary, and the file list appended once.
+		// HAL's fit budget is 262144 - 16384 - 4096 - 4096 - max(8192, 262144/4) =
+		// 172032 tokens; ten messages of ~100k chars are ~25k tokens each, so six fit
+		// in chunk one and the last four open chunk two.
+		const bigPrep = () => ({
+			firstKeptEntryId: "keep-me",
+			messagesToSummarize: Array.from({ length: 10 }, (_, i) => ({ role: "user", content: `m${i}:` + "x".repeat(100_000) })),
+			turnPrefixMessages: [],
+			isSplitTurn: false,
+			tokensBefore: 1_000_010,
+			fileOps: { read: new Set(["read.md"]), written: new Set(["w.md"]), edited: new Set(["e.md"]) },
+			settings: { enabled: true, reserveTokens: 26214, keepRecentTokens: 20000 },
+		});
+		const bigEvent = { ...event, preparation: bigPrep() };
+		const chunkPreps = [];
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return {
+				summary: `S${chunkPreps.length}`,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 12 },
+			};
+		});
+		const chunked = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		const rChunked = await handlers.session_before_compact(bigEvent, chunked.ctx);
+		check(
+			"an input too big for the local candidate is summarized in chunks",
+			compactCalls.length === 2 && rChunked?.compaction?.summary === "S2",
+			JSON.stringify({ calls: compactCalls.length, summary: rChunked?.compaction?.summary }),
+		);
+		check(
+			"and each chunk's summary is the next chunk's previousSummary",
+			chunkPreps.length === 2 && chunkPreps[0].previousSummary === undefined && chunkPreps[1].previousSummary === "S1",
+			JSON.stringify(chunkPreps.map((p) => p.previousSummary)),
+		);
+		check(
+			"and only the last chunk carries the file operations",
+			chunkPreps.length === 2 &&
+				chunkPreps[0].fileOps.read.size === 0 && chunkPreps[0].fileOps.written.size === 0 && chunkPreps[0].fileOps.edited.size === 0 &&
+				chunkPreps[1].fileOps.read.has("read.md") && chunkPreps[1].fileOps.written.has("w.md") && chunkPreps[1].fileOps.edited.has("e.md"),
+			JSON.stringify(chunkPreps.map((p) => [...p.fileOps.read, ...p.fileOps.written, ...p.fileOps.edited])),
+		);
+		check(
+			"and the chunks partition the messages in order",
+			chunkPreps.length === 2 &&
+				JSON.stringify(chunkPreps[0].messagesToSummarize.map((m) => m.content.slice(0, 2))) === JSON.stringify(["m0", "m1", "m2", "m3", "m4", "m5"]) &&
+				JSON.stringify(chunkPreps[1].messagesToSummarize.map((m) => m.content.slice(0, 2))) === JSON.stringify(["m6", "m7", "m8", "m9"]),
+			JSON.stringify(chunkPreps.map((p) => p.messagesToSummarize.map((m) => m.content.slice(0, 2)))),
+		);
+		check(
+			"and the compaction keeps the preparation's boundary",
+			rChunked?.compaction?.firstKeptEntryId === "keep-me" && rChunked?.compaction?.tokensBefore === 1_000_010,
+			JSON.stringify(rChunked?.compaction),
+		);
+		check(
+			"and usage is summed across the chunks",
+			rChunked?.compaction?.usage?.input === 20 && rChunked?.compaction?.usage?.totalTokens === 24,
+			JSON.stringify(rChunked?.compaction?.usage),
+		);
+		check(
+			"and the operator is told it is chunking",
+			chunked.notes.some((n) => /chunks/.test(n.message)),
+			messages(chunked),
+		);
+
+		// The other side: a preparation that fits goes in one call, untouched -- the
+		// chunking must not re-cut what already fits.
+		const smallPrep = { ...bigPrep(), messagesToSummarize: [{ role: "user", content: "short" }, { role: "user", content: "brief" }] };
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: "whole", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const small = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		const rSmall = await handlers.session_before_compact({ ...event, preparation: smallPrep }, small.ctx);
+		check(
+			"a preparation that fits is summarized in one call",
+			compactCalls.length === 1 && rSmall?.compaction?.summary === "whole" && chunkPreps.length === 1 && chunkPreps[0].messagesToSummarize.length === 2 &&
+				!small.notes.some((n) => /chunks/.test(n.message)),
+			JSON.stringify({ calls: compactCalls.length, preps: chunkPreps.length }),
+		);
+
+		// A tainted session whose SELECTED model is local but cannot hold the input:
+		// handing that back to Pi would be handing back the same 400, so the extension
+		// chunks across the selected model instead of returning undefined.
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: `L${chunkPreps.length}`, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const localOversized = mkCtx(transcriptWithSecret, { model: HAL });
+		const rLocalOversized = await handlers.session_before_compact(bigEvent, localOversized.ctx);
+		check(
+			"a tainted session with an oversized local selection is chunked, not handed back to Pi",
+			rLocalOversized?.compaction?.summary === "L2" && compactCalls.length === 2,
+			JSON.stringify({ summary: rLocalOversized?.compaction?.summary, calls: compactCalls }),
+		);
+
+		// A chunk that does not answer fails the whole candidate -- and on a tainted
+		// remote session that means cancel, not a partial compaction carried onward.
+		let chunkNo = 0;
+		compactWith(async () => {
+			chunkNo += 1;
+			return chunkNo === 1
+				? { summary: "S1", firstKeptEntryId: "keep-me", tokensBefore: 1 }
+				: { summary: "   ", firstKeptEntryId: "keep-me", tokensBefore: 1 };
+		});
+		const chunkFail = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		const rChunkFail = await handlers.session_before_compact(bigEvent, chunkFail.ctx);
+		check(
+			"a chunk that returns no summary fails the candidate and cancels a tainted compaction",
+			rChunkFail?.cancel === true && chunkFail.notes.some((n) => /nothing is summarized/.test(n.message)),
+			JSON.stringify({ r: rChunkFail, notes: chunkFail.notes.map((n) => n.message) }),
+		);
+
+		// When the chunked attempt against the LOCAL selection fails, the cancel
+		// wording must not claim the selected model is remote -- the selection is
+		// exactly local, and the cancel is because nothing can hold the input.
+		compactWith(async () => {
+			throw new Error("stub: endpoint down");
+		});
+		const localDown = mkCtx(transcriptWithSecret, { model: HAL });
+		const rLocalDown = await handlers.session_before_compact(bigEvent, localDown.ctx);
+		check(
+			"a failed chunked attempt on a local selection cancels with honest wording",
+			rLocalDown?.cancel === true &&
+				localDown.notes.some((n) => /does not fit .* and the chunked summarizer did not answer/.test(n.message)) &&
+				!localDown.notes.some((n) => /is remote/.test(n.message)),
+			JSON.stringify(localDown.notes.map((n) => n.message)),
+		);
+
+		// The oversized selection is not the only local chance: once chunking makes
+		// any local candidate viable for the input, the host's other local models
+		// must be tried before cancelling. HAL and HAL2 share the window and rank;
+		// the selection (q < s by key) leads, HAL2 follows.
+		const HAL2 = { provider: "llm01-halogen", id: "halogen-second", baseUrl: "http://192.168.0.29:8731/v1", contextWindow: 262144 };
+		let fallNo = 0;
+		compactWith(async (preparation) => {
+			fallNo += 1;
+			if (fallNo === 1) throw new Error("stub: selection down");
+			return { summary: `F${fallNo}`, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const multiLocal = mkCtx(transcriptWithSecret, { model: HAL, catalog: [HAL, HAL2] });
+		const rMulti = await handlers.session_before_compact(bigEvent, multiLocal.ctx);
+		check(
+			"a failed chunked selection falls through to the host's other local models",
+			rMulti?.compaction?.summary === "F3" && compactCalls.length === 3,
+			JSON.stringify({ summary: rMulti?.compaction?.summary, calls: compactCalls }),
+		);
+
+		// The combined usage is persisted into the compaction entry, and pi's
+		// addUsageToTotals dereferences usage.cost.total unconditionally on every
+		// footer render -- a combined usage without the required cost object
+		// crash-loops the session for the rest of its life. The stub must therefore
+		// carry a realistic pi usage, and the sum must keep and sum cost.
+		const costUsage = (n) => ({ input: 10 * n, output: 2 * n, cacheRead: 0, cacheWrite: 0, totalTokens: 12 * n, cost: { input: n, output: 2 * n, cacheRead: 0, cacheWrite: 0, total: 3 * n, totalFromProvider: true } });
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return {
+				summary: `C${chunkPreps.length}`,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				usage: costUsage(chunkPreps.length),
+				details: { readFiles: [], modifiedFiles: ["w.md"] },
+			};
+		});
+		const costCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		const rCost = await handlers.session_before_compact(bigEvent, costCtx.ctx);
+		check(
+			"the combined usage keeps and sums the required cost object",
+			rCost?.compaction?.usage?.cost?.total === 9 && rCost?.compaction?.usage?.cost?.totalFromProvider === true &&
+				rCost?.compaction?.usage?.cost?.input === 3 && rCost?.compaction?.usage?.input === 30,
+			JSON.stringify(rCost?.compaction?.usage),
+		);
+		check(
+			"and the last chunk's details survive the chunking",
+			JSON.stringify(rCost?.compaction?.details) === JSON.stringify({ readFiles: [], modifiedFiles: ["w.md"] }),
+			JSON.stringify(rCost?.compaction?.details),
+		);
+
+		// A previous compaction's summary must chain into chunk 1 -- dropping it would
+		// silently amnesiate everything an earlier /compact had already summarized.
+		const priorPrep = { ...bigPrep(), previousSummary: "PRIOR-SUMMARY" };
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: `P${chunkPreps.length}`, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const priorCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		await handlers.session_before_compact({ ...event, preparation: priorPrep }, priorCtx.ctx);
+		check(
+			"a previous compaction's summary chains into the first chunk",
+			chunkPreps.length === 2 && chunkPreps[0].previousSummary === "PRIOR-SUMMARY" && chunkPreps[1].previousSummary === "P1",
+			JSON.stringify(chunkPreps.map((p) => p.previousSummary)),
+		);
+
+		// An abort between chunks stops the chunking; on a tainted session the answer
+		// is still cancel, never a partial compaction carried onward.
+		const abortController = new AbortController();
+		let abortChunkNo = 0;
+		compactWith(async () => {
+			abortChunkNo += 1;
+			if (abortChunkNo === 1) abortController.abort();
+			return { summary: "A1", firstKeptEntryId: "keep-me", tokensBefore: 1 };
+		});
+		const abortCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		const rAbort = await handlers.session_before_compact({ ...event, preparation: bigPrep(), signal: abortController.signal }, abortCtx.ctx);
+		check(
+			"an abort between chunks stops the chunking and cancels",
+			rAbort?.cancel === true && compactCalls.length === 1,
+			JSON.stringify({ r: rAbort, calls: compactCalls.length }),
+		);
+
+		// A candidate that declares no contextWindow cannot be sized, so it is never
+		// chunked -- it gets the single call it got before chunking existed.
+		const HAL_NOWIN = { provider: "llm01-halogen", id: "halogen-nowin", baseUrl: "http://192.168.0.29:8731/v1" };
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: "W1", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const nowinCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE, catalog: [HAL_NOWIN] });
+		const rNowin = await handlers.session_before_compact(bigEvent, nowinCtx.ctx);
+		check(
+			"a candidate with no declared window is never chunked",
+			compactCalls.length === 1 && rNowin?.compaction?.summary === "W1" && !nowinCtx.notes.some((n) => /chunks/.test(n.message)),
+			JSON.stringify({ calls: compactCalls.length, notes: nowinCtx.notes.map((n) => n.message) }),
+		);
+
+		// A window too small to leave a positive budget after the reserves (30000 -
+		// 24576 - 8192 < 0) must not be packed one-doomed-call-per-message: that
+		// multiplies the per-call timeout bound for nothing and can cancel a
+		// compaction Pi would have won in one call.
+		const HAL_TINY = { provider: "llm01-halogen", id: "halogen-tiny", baseUrl: "http://192.168.0.29:8731/v1", contextWindow: 30000 };
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: "T1", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const tinyCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE, catalog: [HAL_TINY] });
+		const rTiny = await handlers.session_before_compact(bigEvent, tinyCtx.ctx);
+		check(
+			"a window too small to chunk gets one call, not a per-message storm",
+			compactCalls.length === 1 && rTiny?.compaction?.summary === "T1" && !tinyCtx.notes.some((n) => /chunks/.test(n.message)),
+			JSON.stringify({ calls: compactCalls.length, notes: tinyCtx.notes.map((n) => n.message) }),
+		);
+		noCompact();
+		const tinyLocal = mkCtx(transcriptWithSecret, { model: HAL_TINY, catalog: [HAL_TINY] });
+		const rTinyLocal = await handlers.session_before_compact(bigEvent, tinyLocal.ctx);
+		check(
+			"an oversized input on an unchunkably small local selection is left to Pi",
+			rTinyLocal === undefined && compactCalls.length === 0,
+			JSON.stringify({ r: rTinyLocal, calls: compactCalls.length }),
+		);
+
+		// A split-turn preparation: the prefix is chronologically after the history,
+		// so it folds into the chunk stream (last chunk) and no chunk is ever sent as
+		// a prefix. The cost is that pi's "Turn Context (split turn)" marker is lost;
+		// the content is kept.
+		const splitPrep = { ...bigPrep(), isSplitTurn: true, turnPrefixMessages: [{ role: "user", content: "prefix:" + "p".repeat(100_000) }] };
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: `R${chunkPreps.length}`, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const splitCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		await handlers.session_before_compact({ ...event, preparation: splitPrep }, splitCtx.ctx);
+		check(
+			"a split-turn prefix folds into the chunk stream, never sent as a prefix",
+			chunkPreps.length === 2 &&
+				chunkPreps.every((p) => p.turnPrefixMessages.length === 0 && p.isSplitTurn === false) &&
+				chunkPreps[chunkPreps.length - 1].messagesToSummarize.some((m) => m.content.startsWith("prefix:")),
+			JSON.stringify(chunkPreps.map((p) => p.messagesToSummarize.length)),
+		);
+
+		// A single message bigger than the budget cannot be split further: it becomes
+		// a chunk of one and the candidate decides whether it fits.
+		const hugePrep = { ...bigPrep(), messagesToSummarize: [{ role: "user", content: "h".repeat(900_000) }, { role: "user", content: "s" }] };
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: `H${chunkPreps.length}`, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const hugeCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		await handlers.session_before_compact({ ...event, preparation: hugePrep }, hugeCtx.ctx);
+		check(
+			"a single message bigger than the budget becomes a chunk of one",
+			chunkPreps.length === 2 && chunkPreps[0].messagesToSummarize.length === 1 && chunkPreps[1].messagesToSummarize.length === 1,
+			JSON.stringify(chunkPreps.map((p) => p.messagesToSummarize.length)),
+		);
+
+		// Operator custom instructions must reach every chunk call, not just the first.
+		const seenInstructions = [];
+		compactWith(async (preparation, model, apiKey, headers, customInstructions) => {
+			seenInstructions.push(customInstructions);
+			return { summary: `I${seenInstructions.length}`, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const instrCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		await handlers.session_before_compact({ ...event, preparation: bigPrep(), customInstructions: "focus on Nix" }, instrCtx.ctx);
+		check(
+			"custom instructions reach every chunk",
+			seenInstructions.length === 2 && seenInstructions.every((c) => c === "focus on Nix"),
+			JSON.stringify(seenInstructions),
+		);
+
+		// The UPDATE prompt embeds the previous chunk's summary whole; the static plan
+		// reserved only 4k tokens for it. A summary bigger than that reserve must
+		// re-pack the remaining messages for the reduced budget, or the next chunk
+		// arrives as the 400 the chunking exists to avoid. Twelve ~25k messages plan
+		// 6/6; a 200k-char (50k-token) summary shrinks the effective budget to
+		// 172032+4096-50000=126128, so the remaining six re-pack to 5/1.
+		const growPrep = { ...bigPrep(), messagesToSummarize: Array.from({ length: 12 }, (_, i) => ({ role: "user", content: `m${i}:` + "x".repeat(100_000) })) };
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: "g".repeat(200_000), firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const growCtx = mkCtx(transcriptWithSecret, { model: SUM_REMOTE });
+		await handlers.session_before_compact({ ...event, preparation: growPrep }, growCtx.ctx);
+		check(
+			"a chunk summary bigger than the summary reserve re-packs the later chunks",
+			JSON.stringify(chunkPreps.map((p) => p.messagesToSummarize.length)) === JSON.stringify([6, 5, 1]),
+			JSON.stringify(chunkPreps.map((p) => p.messagesToSummarize.length)),
+		);
+
+		// A clean session gets the same chunking on its local fallback -- the chunked
+		// path is a sizing mechanism, not a taint mechanism. The SUMMARIZERS are not in
+		// this catalog, so the local candidate is reached the ordinary way.
+		chunkPreps.length = 0;
+		compactWith(async (preparation) => {
+			chunkPreps.push(preparation);
+			return { summary: `K${chunkPreps.length}`, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
+		});
+		const cleanChunked = mkCtx(transcriptClean, { model: SUM_REMOTE, catalog: [HAL] });
+		const rCleanChunked = await handlers.session_before_compact(bigEvent, cleanChunked.ctx);
+		check(
+			"a clean session chunks across the local fallback too",
+			rCleanChunked?.compaction?.summary === "K2" && compactCalls.length === 2 && cleanChunked.notes.some((n) => /chunks/.test(n.message)),
+			JSON.stringify({ summary: rCleanChunked?.compaction?.summary, calls: compactCalls.length }),
+		);
 	} finally {
 		process.env.PI_CODING_AGENT_DIR = savedPiDir;
 	}

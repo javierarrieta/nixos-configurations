@@ -250,13 +250,45 @@ Which local model goes first is not cosmetic. The set is every provider
 `models.json` declares -- the guard's trust boundary is that declaration, not this
 file's opinion about the endpoint -- but the *order* decides which route a tainted
 summary traverses: largest declared `contextWindow` first, because the preparation was
-sized for the model that was selected and one that cannot hold it cannot summarize it;
-then by how far the endpoint stays inside this host's own network (loopback, then
-RFC1918, then `.local`, then anything else). A plain name sort cannot do that job --
-measured, `"llm01-halogen/x".localeCompare("llm01-halogen-public/x")` is `1`, so the
+sized for the model that was selected and the largest window needs the fewest
+summarization calls (an input too big for a candidate's window is chunked across it,
+below); then by how far the endpoint stays inside this host's own network (loopback,
+then RFC1918, then `.local`, then anything else). A plain name sort cannot do that job
+-- measured, `"llm01-halogen/x".localeCompare("llm01-halogen-public/x")` is `1`, so the
 alphabetical rule picked the public WAN route ahead of the LAN route and ahead of
 loopback `local-omlx`. Every declared local model is offered rather than one, so the
 rule does not rest on a single endpoint being up.
+
+A window smaller than the preparation is no longer fatal. Measured 2026-12-15: a
+tainted session selected on a 1M-context remote model serialized to 318,313 tokens
+against halogen's native 262,144, so the only local summarizer 400'd before reading a
+message, the cancel rule refused correctly, and the session was stuck -- `/compact`
+could never succeed while the context kept growing. So when the serialized input does
+not fit a candidate's fit budget -- its window minus the output, prompt, and summary
+reserves and a safety margin that scales with the window (a quarter of it, floored at
+8k, because chars/4 underestimates code and CJK in proportion to their share of the
+chunk) -- that candidate is called once per chunk: pi's own `compact()` per chunk
+with a synthesized preparation, each chunk's summary fed back as the next chunk's
+`previousSummary`, so the merge is pi's UPDATE prompt and pi's summary format rather
+than an invention here. The fit estimate uses pi's own
+`serializeConversation(convertToLlm(...))` -- the same serialization `compact()`
+sends, tool-result truncation included -- because `preparation.tokensBefore` is the
+raw context and can be 3x the serialized size. Intermediate chunks carry empty
+`fileOps` so the merged summary gets exactly one file list, usage is summed the way
+pi's own `combineUsage` sums (the `cost` object is required on a persisted usage),
+and the timeout bound restarts per chunk. Three sizing rules keep the estimate from
+becoming the 400 the chunking exists to avoid: a chunk summary bigger than the
+summary reserve re-packs the remaining messages before the next call (the UPDATE
+prompt embeds it whole); a candidate that declares no window is never chunked; and a
+window too small to leave a positive budget after the reserves is not chunkable at
+all -- one doomed call per message would multiply the timeout bound for nothing. A
+chunk killed by the extension's own timeout is rejected even when it returned text,
+so a silent partial never persists as a success. The same chunking applies when the
+selected model is local but cannot hold the input: handing that back to Pi would be
+handing back the same 400, so the selection is chunked first and the host's other
+local models follow -- once chunking makes any local candidate viable, refusing to
+try them would be a refusal with no rationale. Folding a split-turn prefix into the
+chunk stream keeps its content but loses pi's "Turn Context (split turn)" marker.
 
 A clean session gets the same local models at the *end* of the candidate list, and
 that is what makes the remote list survivable. The candidates can all be dead at
@@ -613,7 +645,7 @@ was missing from the first version's host list.
 | File | Change |
 |---|---|
 | `modules/home-manager/pi/extensions/sops-routing-guard.ts` | the gate |
-| `modules/home-manager/pi/extensions/compaction-summarizer.ts` | taint-aware compaction, local summarizers in order; attributes the intervention or the cancellation to the trigger (2026-12-06) |
+| `modules/home-manager/pi/extensions/compaction-summarizer.ts` | taint-aware compaction, local summarizers in order; attributes the intervention or the cancellation to the trigger (2026-12-06); inputs too big for a candidate's window are chunked through pi's own `compact()` (2026-12-15) |
 | `modules/home-manager/pi/default.nix` | `piZdrRemoteModels`, `enabledModels`, extension declaration, `pi-secret-guard` pin |
 | `scripts/pi-secret-guard-tests.mjs` | the behavioural suite |
 | `scripts/pi-secret-guard-tests.sh` | its entry point (finds bun and pi; pins the bare package specifier for the run) |
