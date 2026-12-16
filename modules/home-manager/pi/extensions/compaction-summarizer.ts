@@ -130,7 +130,30 @@
  * timeout and the declared LAN endpoints have no failover by design (see default.nix:
  * an off-network laptop asking for 192.168.0.29 hangs rather than erroring), and
  * because `runner.js` awaits this handler -- an unbounded attempt here blocks the
- * agent turn.
+ * agent turn. On the chunked path the bound applies per chunk, not per candidate:
+ * its job is to kill a connect hang, and one bound across the whole candidate would
+ * instead kill a legitimate multi-chunk run on a slow local prefill.
+ *
+ * CHUNKED LOCAL SUMMARIZATION. A tainted session selected on a 1M-context remote
+ * model can leave a summarization input larger than any local candidate's window.
+ * Measured 2026-12-15: a 957k-token context serialized to 318,313 tokens -- halogen's
+ * native window is 262,144 -- so the only local summarizer 400'd before reading a
+ * message, the taint rule cancelled (correctly), and the session was stuck: /compact
+ * could never succeed while the context kept growing. So when the serialized input
+ * does not fit a candidate's window, that candidate is called once per chunk. Each
+ * chunk goes through pi's own `compact()` with a synthesized preparation, and each
+ * chunk's summary is fed back as the next chunk's `previousSummary` -- the same
+ * iterative-update path pi uses across repeated compactions, so the merge is pi's
+ * prompt and pi's summary format, not an invention here. Intermediate chunks carry
+ * empty fileOps so the merged summary gets exactly one file list (the last chunk's);
+ * the returned result is the last chunk's, with usage summed across all of them. The
+ * fit estimate uses pi's own `serializeConversation(convertToLlm(...))` -- the same
+ * serialization `compact()` sends, tool-result truncation included -- because
+ * `preparation.tokensBefore` is the raw context size and can be 3x the serialized
+ * one; sizing chunks from it would chunk preparations that already fit. The same
+ * chunking applies when the selected model is local but cannot hold the input:
+ * handing that case back to Pi would be handing back the same 400, so the extension
+ * chunks across the selected model itself.
  *
  * ZDR is not the guard's bar -- "secrets never reach a remote provider" is -- so
  * the remote summarizers above only ever see untainted sessions. Compaction fires
@@ -147,7 +170,7 @@
  * Branch summaries (/tree) are not routed here; they use the selected model,
  * which the guard's model_select gate already covers.
  */
-import { compact } from "@earendil-works/pi-coding-agent";
+import { compact, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 // Sibling import, and it only resolves because home-manager installs both files
 // from ONE store directory (piExtensionStoreDir in default.nix): pi realpaths an
@@ -159,6 +182,10 @@ import { localProviderInfo, providerIsLocal, taintFromTranscript } from "./sops-
 
 /** How the loop addresses a summarizer, whether it came from the list above or from this host. */
 type Candidate = { provider: string; id: string };
+
+type Preparation = Parameters<typeof compact>[0];
+type SummarizeMessage = Preparation["messagesToSummarize"][number];
+type UsageLike = NonNullable<Awaited<ReturnType<typeof compact>>["usage"]>;
 
 /** What this handler may hand back: a summary of its own, a refusal, or no decision. */
 type Outcome = { compaction: Awaited<ReturnType<typeof compact>> } | { cancel: true } | undefined;
@@ -195,6 +222,22 @@ const THINKING = "off" as const;
  * timeout, and the LAN/mesh endpoints this host declares have no failover.
  */
 const CANDIDATE_TIMEOUT_MS = 180_000;
+
+/**
+ * What a chunked summarization call subtracts from the candidate's context window
+ * before it packs messages, so a chunk cannot arrive as a 400:
+ *  - output: the summary this chunk generates (pi sends no max_tokens; the model's
+ *    own output limit governs, and a structured summary stays well under this).
+ *  - prompt: the summarization prompt, the <conversation>/<previous-summary> tags,
+ *    and any operator custom instructions.
+ *  - summary: the previous chunk's summary, which the UPDATE prompt embeds whole.
+ *  - safety: chars/4 overestimates English and underestimates CJK and code; this is
+ *    what keeps an underestimate from becoming the 400 the chunking exists to avoid.
+ */
+const CHUNK_OUTPUT_RESERVE_TOKENS = 16_384;
+const CHUNK_PROMPT_OVERHEAD_TOKENS = 4_096;
+const CHUNK_SUMMARY_RESERVE_TOKENS = 4_096;
+const CHUNK_SAFETY_TOKENS = 8_192;
 
 /** Per-entry and per-message caps for the final notify, so the tail is not what gets cut. */
 const FAILURE_DETAIL_CHARS = 110;
@@ -300,6 +343,147 @@ function selectedName(ctx: ExtensionContext): string {
 }
 
 /**
+ * How big the summarization prompt actually is, measured the way pi measures it:
+ * the serialized conversation `compact()` will send (convertToLlm +
+ * serializeConversation, tool-result truncation included) at the same chars/4
+ * heuristic pi's own estimateTokens uses. Returns 0 for a preparation with no
+ * messages or an unserializable one -- an unestimable preparation takes the
+ * single-call path, which is the behaviour that predates the chunking.
+ */
+function serializedInputTokens(preparation: Preparation): number {
+	const messages = [...(preparation.messagesToSummarize ?? []), ...(preparation.turnPrefixMessages ?? [])];
+	if (messages.length === 0) return 0;
+	try {
+		return Math.ceil(serializeConversation(convertToLlm(messages)).length / 4);
+	} catch {
+		return 0;
+	}
+}
+
+/** Serialized tokens a candidate can be handed in one call. No declared window means no opinion. */
+function chunkFitBudgetTokens(model: { contextWindow?: number }): number {
+	const window = model.contextWindow ?? 0;
+	if (window <= 0) return Number.POSITIVE_INFINITY;
+	return (
+		window -
+		CHUNK_OUTPUT_RESERVE_TOKENS -
+		CHUNK_PROMPT_OVERHEAD_TOKENS -
+		CHUNK_SUMMARY_RESERVE_TOKENS -
+		CHUNK_SAFETY_TOKENS
+	);
+}
+
+/**
+ * Mirror of pi's createFileOps() (core/compaction/utils.ts), which the package root
+ * does not export. Intermediate chunks get this so compact() appends no file list to
+ * them; only the last chunk carries the real fileOps, so the merged summary gets
+ * exactly one list. The shape is pinned by the test suite -- a drifted Set name here
+ * would silently drop the file tracking from every chunked compaction.
+ */
+function emptyFileOps(): Preparation["fileOps"] {
+	return { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() };
+}
+
+/** Sum usage across chunk calls; totalTokens is only summed when every call reported it. */
+function combineUsage(a: UsageLike | undefined, b: UsageLike | undefined): UsageLike | undefined {
+	if (!a) return b;
+	if (!b) return a;
+	const sum = (x: number | undefined, y: number | undefined) => (x ?? 0) + (y ?? 0);
+	const out = {
+		input: sum(a.input, b.input),
+		output: sum(a.output, b.output),
+		cacheRead: sum(a.cacheRead, b.cacheRead),
+		cacheWrite: sum(a.cacheWrite, b.cacheWrite),
+	} as UsageLike;
+	if (a.totalTokens != null && b.totalTokens != null) out.totalTokens = sum(a.totalTokens, b.totalTokens);
+	return out;
+}
+
+/**
+ * Greedy oldest-first packing of the summarization input into per-call chunks.
+ * Chronological order is kept (pi's own split-turn prefix, when present, is
+ * chronologically after the history, so appending it is the right order), because
+ * each chunk's summary becomes the next chunk's previous-summary. A single message
+ * bigger than the budget becomes a chunk of one -- it cannot be split further, and
+ * whether the candidate accepts it is the candidate's problem.
+ */
+function planChunks(preparation: Preparation, budgetTokens: number): SummarizeMessage[][] {
+	const messages = [...(preparation.messagesToSummarize ?? []), ...(preparation.turnPrefixMessages ?? [])];
+	const chunks: SummarizeMessage[][] = [];
+	let current: SummarizeMessage[] = [];
+	let used = 0;
+	for (const message of messages) {
+		let size = 0;
+		try {
+			size = Math.ceil(serializeConversation(convertToLlm([message])).length / 4);
+		} catch {
+			size = 0;
+		}
+		if (current.length > 0 && used + size > budgetTokens) {
+			chunks.push(current);
+			current = [];
+			used = 0;
+		}
+		current.push(message);
+		used += size;
+	}
+	if (current.length > 0) chunks.push(current);
+	return chunks;
+}
+
+/**
+ * Summarize a preparation too large for the candidate in one call, by calling pi's
+ * compact() once per chunk and chaining the results: each chunk's summary is the
+ * next chunk's previousSummary, so pi's UPDATE prompt does the merging, and the
+ * last chunk's result -- merged summary, file list, firstKeptEntryId, tokensBefore --
+ * is the compaction. A chunk that returns no summary throws: it is a candidate
+ * failure like any other, and tryCandidate's catch moves to the next candidate.
+ */
+async function compactChunked(
+	preparation: Preparation,
+	model: Parameters<typeof compact>[1],
+	apiKey: string | undefined,
+	headers: Record<string, string> | undefined,
+	env: Record<string, string> | undefined,
+	customInstructions: string | undefined,
+	chunks: SummarizeMessage[][],
+	signal: AbortSignal,
+): Promise<Awaited<ReturnType<typeof compact>>> {
+	let previousSummary = preparation.previousSummary;
+	let combined: UsageLike | undefined;
+	let last: Awaited<ReturnType<typeof compact>> | undefined;
+	for (let i = 0; i < chunks.length; i++) {
+		if (signal.aborted) throw new Error("compaction aborted between chunks");
+		const attempt = AbortSignal.any([signal, AbortSignal.timeout(CANDIDATE_TIMEOUT_MS)]);
+		last = await compact(
+			{
+				...preparation,
+				messagesToSummarize: chunks[i],
+				// The split-turn prefix was folded into the chunk stream by planChunks.
+				turnPrefixMessages: [],
+				isSplitTurn: false,
+				previousSummary,
+				fileOps: i === chunks.length - 1 ? preparation.fileOps : emptyFileOps(),
+			},
+			model,
+			apiKey,
+			headers,
+			customInstructions,
+			attempt,
+			THINKING,
+			undefined,
+			env,
+		);
+		if (!last || typeof last.summary !== "string" || last.summary.trim() === "") {
+			throw new Error(`chunk ${i + 1}/${chunks.length} returned no summary (timed out or aborted)`);
+		}
+		previousSummary = last.summary;
+		combined = combineUsage(combined, last.usage);
+	}
+	return { ...last!, usage: combined };
+}
+
+/**
  * One attempt at one candidate. Returns a compaction, or undefined after recording
  * why this candidate did not answer.
  */
@@ -335,22 +519,38 @@ async function tryCandidate(
 		"info",
 	);
 
-	// Bounded per candidate, and the caller's own abort still wins: pi awaits this
-	// handler, so an attempt that never returns blocks the turn.
-	const attempt = AbortSignal.any([signal, AbortSignal.timeout(CANDIDATE_TIMEOUT_MS)]);
+	// Does the serialized input fit one call? If not, the candidate is called once per
+	// chunk instead of being handed a prompt the server will 400 unread.
+	const estTokens = serializedInputTokens(preparation);
+	const fitBudget = chunkFitBudgetTokens(model);
+	const chunks = estTokens > fitBudget ? planChunks(preparation, fitBudget) : [];
+	const chunked = chunks.length > 1;
+	if (chunked) {
+		ctx.ui.notify(
+			`compaction: ${model.provider}/${model.id} cannot hold ~${estTokens.toLocaleString()} serialized tokens ` +
+				`(fit budget ${Math.floor(fitBudget).toLocaleString()}); summarizing in ${chunks.length} chunks`,
+			"info",
+		);
+	}
+
+	// Bounded per call, and the caller's own abort still wins: pi awaits this
+	// handler, so an attempt that never returns blocks the turn. On the chunked path
+	// the bound restarts for every chunk (see compactChunked).
 	try {
 		// Pi's real compaction: same prompt, same summary format, same file tracking.
-		const result = await compact(
-			preparation,
-			model,
-			auth.apiKey,
-			headers,
-			customInstructions,
-			attempt,
-			THINKING,
-			undefined,
-			auth.env,
-		);
+		const result = chunked
+			? await compactChunked(preparation, model, auth.apiKey, headers, auth.env, customInstructions, chunks, signal)
+			: await compact(
+					preparation,
+					model,
+					auth.apiKey,
+					headers,
+					customInstructions,
+					AbortSignal.any([signal, AbortSignal.timeout(CANDIDATE_TIMEOUT_MS)]),
+					THINKING,
+					undefined,
+					auth.env,
+				);
 		// A summarization that comes back aborted does NOT throw -- pi only turns
 		// stopReason "error" and "length" into exceptions (core/compaction/
 		// compaction.js getSummarizationFailure). The empty-summary check below rejects
@@ -389,8 +589,40 @@ async function summarize(
 	// TAINT RULE in the header.
 	if (tainted) {
 		if (providerIsLocal(ctx.model?.provider)) {
-			safeNotify(ctx, `compaction: secrets in context (${taintReason}), summarizing with the selected local model`, "info");
-			return undefined;
+			// The selected local model can hold the preparation: Pi's own summarizer is
+			// the right tool and this handler stays out of the way.
+			if (!ctx.model || serializedInputTokens(preparation) <= chunkFitBudgetTokens(ctx.model)) {
+				safeNotify(ctx, `compaction: secrets in context (${taintReason}), summarizing with the selected local model`, "info");
+				return undefined;
+			}
+			// It cannot. Handing this back to Pi would be handing back the same 400 the
+			// remote candidates got -- the session is stuck at the threshold with no way
+			// forward -- so chunk across the selected model instead of returning a
+			// guaranteed failure.
+			safeNotify(
+				ctx,
+				`compaction: secrets in context (${taintReason}); the input does not fit the selected local model, ` +
+					`chunking it across ${selectedName(ctx)}`,
+				"info",
+			);
+			const selectedFailures: string[] = [];
+			const selectedOutcome = await tryCandidate(
+				{ provider: ctx.model.provider, id: ctx.model.id },
+				ctx,
+				preparation,
+				customInstructions,
+				signal,
+				selectedFailures,
+			);
+			if (selectedOutcome !== undefined) return selectedOutcome;
+			if (signal.aborted) return undefined;
+			safeNotify(
+				ctx,
+				`compaction: the chunked summarizer on ${selectedName(ctx)} did not answer ` +
+					`[${formatFailures(selectedFailures)}], so nothing is summarized.`,
+				"error",
+			);
+			return { cancel: true };
 		}
 		if (local.length === 0) {
 			const why = info.readable
