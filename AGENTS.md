@@ -384,6 +384,43 @@ needs a console path that does not depend on SSH -- titan now has a break-glass 
 while `ssh.passwordAuthentication` stays false so the password is unreachable over the
 network.
 
+### Titan break-glass password — drift and diagnosis (2026-12-17)
+
+A "my password stopped working" report on titan cost a long investigation because the
+logs were misread. Measured facts, so the next one starts here:
+
+- **Scope of the password.** `users/javier_password_hash_titan` in `secrets/titan.yaml`
+  is deliberately **not** the fleet password (`users/javier_password_hash` in
+  `secrets.yaml`) -- see `modules/nixos/sops-base.nix`, whose whole point is that titan's
+  loss must not open every other machine. It is valid for the OVH IP-KVM console and for
+  `sudo` only (titan force-enables `security.sudo.wheelNeedsPassword` via `lib.mkForce`,
+  overriding the fleet's passwordless default). It will **never** work at an SSH password
+  prompt --
+  `PasswordAuthentication = false` there is by design, not a regression.
+- **PAM log interpretation.** `auth could not identify password for [javier]` is logged
+  by `pam_unix_auth.c` when `pam_get_authtok` never received a password from the
+  conversation (`sudo -n`, or an interrupted prompt) -- **before** shadow is read. It is
+  NOT evidence of a missing hash. A missing/`!` hash and a wrong password both log only
+  `authentication failure; logname=...` (Linux-PAM `passverify.c`), so syslog alone
+  cannot distinguish them.
+- **Test a candidate without touching the host.** Decrypt and compare locally:
+  `crypt.crypt(candidate, stored_hash) == stored_hash`. This is what proved the drift:
+  the password-manager entry did not match the repo hash, while the repo hash was
+  unchanged since `ccb4752` and Loki showed sudo working through 2026-11-10. The host
+  was healthy the whole time; the credential drifted.
+- **Reset procedure** (hash is one-way; a lost password means a new hash, not recovery):
+  ```sh
+  python3 -c 'import crypt,getpass; print(crypt.crypt(getpass.getpass(), crypt.mksalt(crypt.METHOD_SHA512)))'
+  sops set secrets/titan.yaml '["users"]["javier_password_hash_titan"]' '"<hash>"'  # value must be JSON-quoted
+  ```
+  PR it; comin re-provisions `/etc/shadow` on the next switch (`neededForUsers = true`
+  forces the hash into user activation). Verify with a `sudo` attempt, and confirm from
+  Loki: `{hostname="titan",application="sudo"} |~ "session opened"`.
+- **Loki has titan's syslog** (`{hostname="titan",application="sudo"}`), and sudo session
+  lines prove when the password last actually worked -- that is what bounded the drift
+  window. Note every syslog line arrives **twice** (rsyslog UDP+TCP); dedupe before
+  counting.
+
 ### Longhorn iSCSI Disk Medium Errors (2026-08-26)
 
 **Observed**: During `nixos-rebuild switch` on k8s-node03 (and node02), kernel logged critical medium errors on iSCSI devices (sdy, sdz - Longhorn volumes from TrueNAS):
