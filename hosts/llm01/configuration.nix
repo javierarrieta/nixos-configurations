@@ -8,6 +8,38 @@
   halogen-flash,
   ...
 }:
+let
+  # Both models stay defined; switch `activeHalogenProfile` to toggle. Only the
+  # selected profile is instantiated, so one container owns port 8731 and GTT.
+  halogenProfiles = {
+    qwen3 = {
+      modelsDir = "/opt/llm/models/halogen";
+      # Omit repo/revision on purpose: inherit the flake's Qwen3.8 defaults.
+      download = {
+        enable = true;
+      };
+      enableVision = true;
+      environment = {
+        HALOGEN_KV_POOL_POSITIONS = "786432";
+        HALOGEN_CACHE_BRANCHES = "3";
+      };
+    };
+    qwen4 = {
+      modelsDir = "/opt/llm/models/halogen-qwen4";
+      download = {
+        enable = true;
+        repo = "peonist-ai/halogen-qwen4-35b-a3b-ht4";
+        revision = "fd1c9c83f45e645564ea18b8c151ad33f199d89d";
+      };
+      enableVision = true;
+      # No HALOGEN_KV_SLOTS override: upstream default (8).
+      environment = { };
+    };
+  };
+
+  activeHalogenProfile = "qwen3";
+  halogen = halogenProfiles.${activeHalogenProfile};
+in
 {
   imports = [
     # Hardware
@@ -200,9 +232,10 @@
   # journald keeps the last one.
   base.journald.systemMaxUse = "500M";
 
-  # halogen-flash-server (Strix Halo, Qwen3.8-Flash-Next, ROCm) is the
-  # serving stack on this host. It owns the iGPU's ~112-120 GiB GTT pool, so
-  # nothing else configured here may claim it.
+  # halogen-flash-server (Strix Halo, ROCm) is the serving stack on this host;
+  # it owns the iGPU's ~112-120 GiB GTT pool, so nothing else configured here
+  # may claim it. Two model profiles are defined above (Qwen3.8-Flash-Next and
+  # Qwen4-35B-A3B); the activeHalogenProfile selector instantiates only one.
   #
   # The llama.cpp stack that used to sit here is gone (2026-09-30): the
   # service was already disabled and halogen-flash replaced it. Note that
@@ -228,14 +261,15 @@
     # service never uses. Do not chase 993; do not resolve the mismatch by
     # dropping the pin.
     user = "ollama";
-    podmanHome = "/opt/llm/halogen"; # ollama's podman storage + unit $HOME (image layers live here)
     mode = "all";
-    modelsDir = "/opt/llm/models/halogen"; # ~130 GiB of headroom needed
-    download.enable = true;
-    # No `download.revision` here on purpose: it comes from the flake's
+    image = "ghcr.io/peonist-ai/halogen-flash-server:0.23.6@sha256:983091a58b0f25682ee8d2cea63addfdd5469c5c0dba62723a108a51a0a1bd54";
+    podmanHome = "/opt/llm/halogen"; # ollama's podman storage + unit $HOME (image layers live here)
+    modelsDir = halogen.modelsDir; # qwen3 ~130 GiB; qwen4 ~41 GiB
+    download = halogen.download;
+    # qwen3 omits repo/revision on purpose: they come from the flake's
     # `defaultWeightsRevision`, so the image and the model version it is
     # known-good with live together and move together in one reviewed PR.
-    # Overriding it here would split that pair across two repos again.
+    # qwen4 overrides both because the flake defaults belong to Qwen3.8.
     # Pull the pinned image at service start, as `user` — rootless podman
     # stores images per-user, so a root `podman pull` would be invisible to
     # this unit. Safe to leave on because the module pins `image` by digest:
@@ -248,7 +282,7 @@
     # HALOGEN_VISION_TOWER=1, the upstream shorthand for "find the sidecar
     # beside the checkpoint inside the /models mount". The pre-bump module
     # passed a host absolute path that does not exist inside the container.
-    enableVision = true;
+    enableVision = halogen.enableVision;
     # KV sizing: how many conversations stay resident, not how fast they run.
     # Read from the live server on 2026-10-20 (/health, /cache, /metrics):
     # nothing queued (queue_waited_total 0, requests_deferred 0) but the pool
@@ -290,10 +324,7 @@
     # parent re-reads its history next turn. Costs ~0.8 GiB (32 entries, was
     # 24). HALOGEN_KV_SLOTS stays at 4: eight admits more clients at ~10 tok/s
     # each against ~19, and nothing is queueing.
-    environment = {
-      HALOGEN_KV_POOL_POSITIONS = "786432";
-      HALOGEN_CACHE_BRANCHES = "3";
-    };
+    environment = halogen.environment;
     # Weight exclusions (skip the unused w4b/ht43 checkpoints so a future bump
     # fits /opt/llm) come from the module's `download.exclude` default, which
     # lives beside defaultRepo/defaultWeightsRevision in halogen-flash-flake.
