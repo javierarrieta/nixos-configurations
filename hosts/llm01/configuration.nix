@@ -232,15 +232,10 @@
     podmanHome = "/opt/llm/halogen"; # ollama's podman storage + unit $HOME (image layers live here)
     mode = "all";
     # Profile pins repo/revision/exclude in halogen-flash-flake, and the flake
-    # defaults image to the digest-pinned 0.23.6 release. Toggle models here.
+    # defaults image to the digest-pinned 0.23.6 release. Toggle models here;
+    # the effective weight cache is /opt/llm/models/<modelProfile>.
     modelProfile = "qwen38-flash-next"; # or "qwen4-35b-a3b-ht4"
-    # Explicit modelsDir is the EFFECTIVE path for both profiles, so map each
-    # to its own cache to keep the weight trees separate on /opt/llm.
-    modelsDir =
-      if config.services.halogenFlash.modelProfile == "qwen4-35b-a3b-ht4" then
-        "/opt/llm/models/halogen-qwen4"
-      else
-        "/opt/llm/models/halogen";
+    modelsBaseDir = "/opt/llm/models";
     download.enable = true;
     # Pull the pinned image at service start, as `user` — rootless podman
     # stores images per-user, so a root `podman pull` would be invisible to
