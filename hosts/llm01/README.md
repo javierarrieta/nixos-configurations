@@ -193,10 +193,10 @@ and `llm-alerts.yaml` in `k8s-casa` work unchanged. Do not "clean those up".
 `HALOGEN_MODEL_ID` as an advertised label, not the only accepted routing key:
 
 - `/v1/models`, `/health`, and completion responses report `halogen-current`.
-- The loaded profile's canonical ID is still accepted. While `qwen38-flash-next`
-  is loaded, requests naming `halogen-qwen3.8-flash-next` work.
+- The loaded profile's canonical ID is still accepted. While `qwen4-35b-a3b-ht4`
+  is loaded, requests naming `halogen-qwen4-35b-a3b` work.
 - A request naming another known halogen model that is not loaded — for example
-  `halogen-qwen4-35b-a3b` while Qwen3.8 is loaded — gets `404 model_not_found`.
+  `halogen-qwen3.8-flash-next` while Qwen4 is loaded — gets `404 model_not_found`.
 - An arbitrary unknown model name is still answered.
 
 The practical consequence: a client left on a profile's canonical ID keeps
