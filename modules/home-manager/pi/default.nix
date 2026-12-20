@@ -86,6 +86,8 @@ let
     theme = "dark";
     defaultProvider = "llm01-halogen";
     defaultModel = "halogen-current";
+    # pi's own default is "medium"; the operator wants high on startup.
+    defaultThinkingLevel = "high";
     compaction = {
       enabled = true;
       # Compaction triggers at contextWindow - reserveTokens. 26214 reserves 10%
