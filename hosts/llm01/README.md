@@ -185,3 +185,23 @@ commented out. Disabling the service never dropped the weight.
 Cluster-side monitoring deliberately kept its `llamacpp:*` metric names: halogen
 emits them as a llama.cpp compatibility shim, so the Grafana AMD GPU dashboard
 and `llm-alerts.yaml` in `k8s-casa` work unchanged. Do not "clean those up".
+
+### Model IDs and profile switches
+
+`modelProfile` selects the loaded model, and `HALOGEN_MODEL_ID` (set to
+`halogen-current`) is the stable ID clients should send. Upstream treats
+`HALOGEN_MODEL_ID` as an advertised label, not the only accepted routing key:
+
+- `/v1/models`, `/health`, and completion responses report `halogen-current`.
+- The loaded profile's canonical ID is still accepted. While `qwen38-flash-next`
+  is loaded, requests naming `halogen-qwen3.8-flash-next` work.
+- A request naming another known halogen model that is not loaded — for example
+  `halogen-qwen4-35b-a3b` while Qwen3.8 is loaded — gets `404 model_not_found`.
+- An arbitrary unknown model name is still answered.
+
+The practical consequence: a client left on a profile's canonical ID keeps
+working until that profile is replaced, then fails with 404. Before changing
+`modelProfile`, confirm every client sends `halogen-current`. pi and its public
+provider already do; external clients and out-of-repo settings still need
+checking (Sure, the rspamd GPT filter, Open WebUI, Investing Agent, Hermes, and
+anything else holding a model ID).
