@@ -396,11 +396,20 @@ let
   # pi-subagents concurrency, bounded for the shared endpoint.
   #
   # llm01's halogen has 8 KV slots on the active qwen4-35b-a3b-ht4 profile and
-  # is used by other clients too, so pi must not take the whole pool. N=2
-  # concurrent top-level async runs and C=2 children per run put the peak at
-  # 1 parent + 2 x 2 = 5 requests, leaving 3 slots for everyone else. This
-  # replaces the N=1/C=3 cap that was sized against the 4-slot
-  # qwen38-flash-next profile (HALOGEN_KV_SLOTS=4).
+  # is used by other clients too, so keep pi's per-session load small. N=2
+  # concurrent top-level async runs and C=2 children per run put one parent
+  # session at 1 parent + 2 x 2 = 5 requests, leaving 3 slots for other callers
+  # on the pool. This replaces the N=1/C=3 cap that was sized against the
+  # 4-slot qwen38-flash-next profile (HALOGEN_KV_SLOTS=4).
+  #
+  # These are per-session/per-run bounds, not an endpoint quota:
+  # - Two active pi sessions each get their own N=2 budget, so two sessions can
+  #   reach 10 requests (> 8 slots). Avoid running async workflows from two
+  #   sessions at once; this config cannot coordinate across processes.
+  # - Foreground workflows/parallel calls do not consume
+  #   `maxActiveAsyncRunsPerSession` and get their own per-run C=2 limit. With
+  #   two async runs active, a foreground workflow can add 2 children (6
+  #   requests; the parent is blocked while it waits).
   #
   # Docs for the two knobs (pi-subagents 0.76.0, docs/configuration.md):
   # - `maxActiveAsyncRunsPerSession`: top-level async runs per parent session.
@@ -413,7 +422,13 @@ let
   #
   # A host that serves a different endpoint overrides any of these keys under
   # `pi.subagentConcurrency` in its userOptions.nix; recursiveUpdate keeps the
-  # sibling values.
+  # sibling values. Keep override values in range: pi-subagents validates the
+  # whole config on load, and these keys are not in FAIL_CLOSED_CONFIG_KEYS, so
+  # one invalid value (e.g. capacity.abandonedSlotReleaseAfterMs outside
+  # 5min..24h or maxActiveAsyncRunsPerSession < 0) makes loadConfig return {}
+  # and silently drops every cap here, leaving async concurrency unlimited.
+  # Accepted ranges: maxActiveAsyncRunsPerSession >= 0 (0 = unlimited);
+  # capacity.abandonedSlotReleaseAfterMs = false or 5..1440 minutes.
   piSubagentConfig = lib.recursiveUpdate {
     # C -- children running at once inside one run.
     globalConcurrencyLimit = 2;
