@@ -200,9 +200,10 @@
   # journald keeps the last one.
   base.journald.systemMaxUse = "500M";
 
-  # halogen-flash-server (Strix Halo, Qwen3.8-Flash-Next, ROCm) is the
-  # serving stack on this host. It owns the iGPU's ~112-120 GiB GTT pool, so
-  # nothing else configured here may claim it.
+  # halogen-flash-server (Strix Halo, ROCm) is the serving stack on this host;
+  # it owns the iGPU's ~112-120 GiB GTT pool, so nothing else configured here
+  # may claim it. Both Qwen3.8-Flash-Next and Qwen4-35B-A3B-HT4 profiles live
+  # in halogen-flash-flake; `modelProfile` selects exactly one at a time.
   #
   # The llama.cpp stack that used to sit here is gone (2026-09-30): the
   # service was already disabled and halogen-flash replaced it. Note that
@@ -230,12 +231,12 @@
     user = "ollama";
     podmanHome = "/opt/llm/halogen"; # ollama's podman storage + unit $HOME (image layers live here)
     mode = "all";
-    modelsDir = "/opt/llm/models/halogen"; # ~130 GiB of headroom needed
+    # Profile pins repo/revision/exclude in halogen-flash-flake, and the flake
+    # defaults image to the digest-pinned 0.23.6 release. Toggle models here;
+    # the effective weight cache is /opt/llm/models/<modelProfile>.
+    modelProfile = "qwen38-flash-next"; # or "qwen4-35b-a3b-ht4"
+    modelsBaseDir = "/opt/llm/models";
     download.enable = true;
-    # No `download.revision` here on purpose: it comes from the flake's
-    # `defaultWeightsRevision`, so the image and the model version it is
-    # known-good with live together and move together in one reviewed PR.
-    # Overriding it here would split that pair across two repos again.
     # Pull the pinned image at service start, as `user` — rootless podman
     # stores images per-user, so a root `podman pull` would be invisible to
     # this unit. Safe to leave on because the module pins `image` by digest:
@@ -249,8 +250,9 @@
     # beside the checkpoint inside the /models mount". The pre-bump module
     # passed a host absolute path that does not exist inside the container.
     enableVision = true;
-    # KV sizing: how many conversations stay resident, not how fast they run.
-    # Read from the live server on 2026-10-20 (/health, /cache, /metrics):
+    # KV sizing is stored on the Qwen3.8 profile, not in top-level environment,
+    # so selecting Qwen4 leaves its upstream defaults untouched. Read from the
+    # live server on 2026-10-20 (/health, /cache, /metrics):
     # nothing queued (queue_waited_total 0, requests_deferred 0) but the pool
     # sat at 393728/524288 positions with 3 conversations held and 64 cache
     # entries evicted. The pool default is 2 x HALOGEN_CTX, so at the native
@@ -290,14 +292,10 @@
     # parent re-reads its history next turn. Costs ~0.8 GiB (32 entries, was
     # 24). HALOGEN_KV_SLOTS stays at 4: eight admits more clients at ~10 tok/s
     # each against ~19, and nothing is queueing.
-    environment = {
+    profiles."qwen38-flash-next".environment = {
       HALOGEN_KV_POOL_POSITIONS = "786432";
       HALOGEN_CACHE_BRANCHES = "3";
     };
-    # Weight exclusions (skip the unused w4b/ht43 checkpoints so a future bump
-    # fits /opt/llm) come from the module's `download.exclude` default, which
-    # lives beside defaultRepo/defaultWeightsRevision in halogen-flash-flake.
-    # Override here only if llm01 ever needs a different set.
   };
 
   # Nix settings
