@@ -393,87 +393,47 @@ let
   piSettingsFile = jsonFormat.generate "pi-settings.json" piSettings;
   piModelsFile = jsonFormat.generate "pi-models.json" piModels;
 
-  # pi-subagents concurrency. The scarce resource is the endpoint, not the CPU:
-  # llm01's halogen admits HALOGEN_KV_SLOTS=4 requests on the Qwen3.8 profile
-  # (Qwen4 keeps upstream's 8) and halves each one's throughput when it admits
-  # more. pi itself sends one request per turn, so the
-  # fan-out that overruns those slots comes entirely from pi-subagents -- every
-  # child is another request.
+  # pi-subagents concurrency, bounded for the shared endpoint.
   #
-  # Two knobs, and they bound different scopes. Getting them confused is exactly
-  # what an earlier revision of this block did, so each claim below is against the
-  # 0.76.0 pin in `piSettings.packages`, read out of
-  # ~/.pi/agent/npm/node_modules/pi-subagents:
+  # llm01's halogen has 8 KV slots on the active qwen4-35b-a3b-ht4 profile and
+  # is used by other clients too, so keep pi's per-session load small. N=2
+  # concurrent top-level async runs and C=2 children per run put one parent
+  # session at 1 parent + 2 x 2 = 5 requests, leaving 3 slots for other callers
+  # on the pool. This replaces the N=1/C=3 cap that was sized against the
+  # 4-slot qwen38-flash-next profile (HALOGEN_KV_SLOTS=4).
   #
-  # - `globalConcurrencyLimit` is PER RUN, not per session. Its semaphore is
-  #   constructed inside runSubagent (src/runs/background/subagent-runner.js:1516)
-  #   and once per runWorkflowScript (src/workflows/scripted-workflow.js:2004), so
-  #   two concurrent async runs get two of them; upstream says the same
-  #   (docs/configuration.md:379, "Caps simultaneously running children inside one
-  #   run"). It also queues rather than failing: Semaphore.acquire pushes onto a
-  #   wait queue (src/runs/shared/parallel-utils.js:38-45) and queued children
-  #   "begin when a running sibling releases capacity".
-  # - `maxActiveAsyncRunsPerSession` is the session-wide one. It caps concurrent
-  #   top-level async runs per parent session and is the knob that refuses a launch
-  #   before any run artifact exists when the capacity cannot fit
-  #   (docs/configuration.md:411, :427).
+  # These are per-session/per-run bounds, not an endpoint quota:
+  # - Two active pi sessions each get their own N=2 budget, so two sessions can
+  #   reach 10 requests (> 8 slots). Avoid running async workflows from two
+  #   sessions at once; this config cannot coordinate across processes.
+  # - Foreground workflows/parallel calls do not consume
+  #   `maxActiveAsyncRunsPerSession` and get their own per-run C=2 limit. With
+  #   two async runs active, a foreground workflow can add 2 children (6
+  #   requests; the parent is blocked while it waits).
   #
-  # So the peak is 1 parent + N async runs x C children per run, against halogen's
-  # 4 slots on the tighter Qwen3.8 profile (numbers from
-  # hosts/llm01/configuration.nix); Qwen4's 8 slots only make the bound safer:
-  #
-  #   N = maxActiveAsyncRunsPerSession  C = globalConcurrencyLimit  peak requests
-  #   unset (unlimited)                 3                           unbounded
-  #   3                                 3                           10
-  #   2                                 2                           5
-  #   1                                 3                           4   <- below
-  #   3                                 1                           4   <- no fan-out
-  #
-  # The parent is budgeted because an async launch does not block it: a foreground
-  # child leaves the parent waiting on the tool call with no request in flight,
-  # which is why docs/configuration.md:411 charges it no slot, while an async child
-  # lets the parent keep sending. N=1 is not a guess -- it is the only N that keeps
-  # C=3, the fan-out HALOGEN_CACHE_BRANCHES=3 was sized for, inside four slots.
-  # Raising N means lowering C by the same factor, and C=1 is no fan-out at all.
-  #
-  # The price of N=1 is that a slot is sticky: it releases on terminal state plus
-  # observed process-terminal proof, and a wedged run holds it for
-  # capacity.abandonedSlotReleaseAfterMs, which defaults to 20 minutes
-  # (docs/configuration.md:413-421) -- twenty minutes of refusing every async
-  # launch after one bad one. So it goes to its 5-minute floor, the minimum the
-  # validator allows (src/runs/background/active-async-capacity.js:13).
-  #
-  # Note how this file fails if a later edit puts an out-of-range number in it:
-  # config.js validates the whole object on load, and because none of these keys
-  # are in its FAIL_CLOSED_CONFIG_KEYS (src/extension/config.js:16), a validation
-  # error drops every cap here and leaves only a startup console line. Measured:
-  # a file with maxActiveAsyncRunsPerSession = -1 loads as {}. So a typo in the
-  # range-constrained values below is silently permissive, not loudly wrong.
+  # Docs for the two knobs (pi-subagents 0.76.0, docs/configuration.md):
+  # - `maxActiveAsyncRunsPerSession`: top-level async runs per parent session.
+  #   Unset/0 is unlimited; a positive value reserves a slot before any run
+  #   artifact exists.
+  # - `globalConcurrencyLimit`: children running at once inside one run; default
+  #   20. Exceeding slots queues; it does not fail.
+  # `capacity.abandonedSlotReleaseAfterMs` is left at its 20-minute default: at
+  # N=2 a wedged run only holds one of the two slots.
   #
   # A host that serves a different endpoint overrides any of these keys under
   # `pi.subagentConcurrency` in its userOptions.nix; recursiveUpdate keeps the
-  # siblings, so setting only globalConcurrencyLimit leaves the async cap and the
-  # reclaim floor intact. A host that wants several independent async trees sets N
-  # and C as a pair from the table, never one alone.
-  #
-  # Deliberately absent: `parallel.maxTasks` and `parallel.concurrency`. They are
-  # documented (docs/configuration.md:445-456) and typed, but nothing reads them in
-  # 0.76.0: resolveTopLevelParallelMaxTasks/Concurrency
-  # (src/shared/types.js:140-147) have no callers anywhere in the package, and the
-  # runner uses a hardcoded MAX_PARALLEL_CONCURRENCY = 4
-  # (src/runs/shared/parallel-utils.js:125, used at subagent-runner.js:3432 and
-  # :3731). Declaring them would be a bound that binds nothing; re-add only once a
-  # pin bump wires them up. Also absent: maxSubagentSpawnsPerSession /
-  # maxSubagentSpawnsPerRun, which are cumulative budgets rather than concurrency.
+  # sibling values. Keep override values in range: pi-subagents validates the
+  # whole config on load, and these keys are not in FAIL_CLOSED_CONFIG_KEYS, so
+  # one invalid value (e.g. capacity.abandonedSlotReleaseAfterMs outside
+  # 5min..24h or maxActiveAsyncRunsPerSession < 0) makes loadConfig return {}
+  # and silently drops every cap here, leaving async concurrency unlimited.
+  # Accepted ranges: maxActiveAsyncRunsPerSession >= 0 (0 = unlimited);
+  # capacity.abandonedSlotReleaseAfterMs = false or 5..1440 minutes.
   piSubagentConfig = lib.recursiveUpdate {
     # C -- children running at once inside one run.
-    globalConcurrencyLimit = 3;
+    globalConcurrencyLimit = 2;
     # N -- top-level async runs at once across the session.
-    maxActiveAsyncRunsPerSession = 1;
-    capacity = {
-      # Floor of the accepted range; see the sticky-slot note above.
-      abandonedSlotReleaseAfterMs = 5 * 60 * 1000;
-    };
+    maxActiveAsyncRunsPerSession = 2;
   } (piCfg.subagentConcurrency or { });
 
   # Only rendered when pi-subagents is actually pinned above: the file means
