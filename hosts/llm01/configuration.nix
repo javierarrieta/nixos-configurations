@@ -234,6 +234,9 @@
     # Profile pins repo/revision/exclude in halogen-flash-flake, and the flake
     # defaults image to the digest-pinned 0.23.6 release. Toggle models here;
     # the effective weight cache is /opt/llm/models/<modelProfile>.
+    # Before changing modelProfile, move every client to HALOGEN_MODEL_ID below.
+    # The loaded profile's canonical id still works, but becomes a known
+    # unloaded model after the switch and starts returning 404. See README.
     modelProfile = "qwen38-flash-next"; # or "qwen4-35b-a3b-ht4"
     modelsBaseDir = "/opt/llm/models";
     download.enable = true;
@@ -250,9 +253,13 @@
     # beside the checkpoint inside the /models mount". The pre-bump module
     # passed a host absolute path that does not exist inside the container.
     enableVision = true;
-    # Stable model id for every client across profile switches. HALOGEN_MODEL_ID
-    # is the id advertised at /v1/models and echoed in responses; requests that
-    # name a different known halogen model id get 404 model_not_found.
+    # Stable model id for every client across profile switches. Upstream treats
+    # HALOGEN_MODEL_ID as the advertised label: /v1/models, /health and response
+    # bodies report it, while the loaded profile's canonical id (e.g.
+    # halogen-qwen3.8-flash-next) is still accepted. A known halogen model that
+    # is not loaded gets 404 model_not_found; unknown names are answered. Move
+    # clients here before switching modelProfile, or the old canonical id becomes
+    # a known unloaded model and returns 404.
     environment = {
       HALOGEN_MODEL_ID = "halogen-current";
     };
