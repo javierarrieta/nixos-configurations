@@ -85,7 +85,7 @@ let
   piSettings = {
     theme = "dark";
     defaultProvider = "llm01-halogen";
-    defaultModel = "halogen-qwen3.8-flash-next";
+    defaultModel = "halogen-current";
     compaction = {
       enabled = true;
       # Compaction triggers at contextWindow - reserveTokens. 26214 reserves 10%
@@ -270,8 +270,8 @@ let
         };
         models = [
           {
-            id = "halogen-qwen3.8-flash-next";
-            name = "Qwen3.8-Flash-Next (halogen, llm01)";
+            id = "halogen-current";
+            name = "halogen-current (llm01)";
             contextWindow = 262144;
             maxTokens = 65536;
             # The endpoint serves a reasoning model, but pi only exposes
@@ -281,20 +281,18 @@ let
             # whether a reasoning_effort is sent at all -- it does not make the
             # levels selectable.
             reasoning = true;
-            # The map does two jobs, both verified against the live server
-            # (`curl http://192.168.0.29:8731/health`):
+            # The map does two jobs:
             #   * `off -> "none"` -- the server's own value for no reasoning.
             #     Its `reasoning_effort_default` is "xhigh", and with no map pi
             #     sends no reasoning_effort when the level is off, so the server
-            #     default would win and "off" would still think hard. Measured
-            #     against the running server: reasoning_effort=none -> 0
-            #     reasoning tokens; every other level -> nonzero (the count
-            #     tracks the prompt and the server's answer-room cap).
+            #     default would win and "off" would still think hard.
             #   * `xhigh`/`max` -- pi lists these two only when the map defines
             #     them, and the server accepts both in its
             #     `reasoning_effort_values` (["high","low","max","medium",
             #     "minimal","none","xhigh"]). The other levels pass through
             #     unmapped: pi's level names are already the server's names.
+            # These were verified on the Qwen3.8 server (/health); re-check
+            # before relying on the highest levels after switching to Qwen4.
             thinkingLevelMap = {
               off = "none";
               xhigh = "xhigh";

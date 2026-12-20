@@ -250,6 +250,12 @@
     # beside the checkpoint inside the /models mount". The pre-bump module
     # passed a host absolute path that does not exist inside the container.
     enableVision = true;
+    # Stable model id for every client across profile switches. HALOGEN_MODEL_ID
+    # is the id advertised at /v1/models and echoed in responses; requests that
+    # name a different known halogen model id get 404 model_not_found.
+    environment = {
+      HALOGEN_MODEL_ID = "halogen-current";
+    };
     # KV sizing is stored on the Qwen3.8 profile, not in top-level environment,
     # so selecting Qwen4 leaves its upstream defaults untouched. Read from the
     # live server on 2026-10-20 (/health, /cache, /metrics):
@@ -294,6 +300,11 @@
     # each against ~19, and nothing is queueing.
     profiles."qwen38-flash-next".environment = {
       HALOGEN_KV_POOL_POSITIONS = "786432";
+      HALOGEN_CACHE_BRANCHES = "3";
+    };
+    # Qwen4 keeps upstream defaults for slots (8) and pool (524288); only the
+    # cache branch count is set to match the same pi subagent fan-out.
+    profiles."qwen4-35b-a3b-ht4".environment = {
       HALOGEN_CACHE_BRANCHES = "3";
     };
   };
