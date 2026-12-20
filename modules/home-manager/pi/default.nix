@@ -392,8 +392,9 @@ let
   piModelsFile = jsonFormat.generate "pi-models.json" piModels;
 
   # pi-subagents concurrency. The scarce resource is the endpoint, not the CPU:
-  # llm01's halogen admits HALOGEN_KV_SLOTS=4 requests and halves each one's
-  # throughput when it admits more. pi itself sends one request per turn, so the
+  # llm01's halogen admits HALOGEN_KV_SLOTS=4 requests on the Qwen3.8 profile
+  # (Qwen4 keeps upstream's 8) and halves each one's throughput when it admits
+  # more. pi itself sends one request per turn, so the
   # fan-out that overruns those slots comes entirely from pi-subagents -- every
   # child is another request.
   #
@@ -416,7 +417,8 @@ let
   #   (docs/configuration.md:411, :427).
   #
   # So the peak is 1 parent + N async runs x C children per run, against halogen's
-  # 4 slots (numbers from hosts/llm01/configuration.nix):
+  # 4 slots on the tighter Qwen3.8 profile (numbers from
+  # hosts/llm01/configuration.nix); Qwen4's 8 slots only make the bound safer:
   #
   #   N = maxActiveAsyncRunsPerSession  C = globalConcurrencyLimit  peak requests
   #   unset (unlimited)                 3                           unbounded

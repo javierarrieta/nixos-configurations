@@ -256,7 +256,7 @@
     # Stable model id for every client across profile switches. Upstream treats
     # HALOGEN_MODEL_ID as the advertised label: /v1/models, /health and response
     # bodies report it, while the loaded profile's canonical id (e.g.
-    # halogen-qwen3.8-flash-next) is still accepted. A known halogen model that
+    # halogen-qwen4-35b-a3b) is still accepted. A known halogen model that
     # is not loaded gets 404 model_not_found; unknown names are answered. Move
     # clients here before switching modelProfile, or the old canonical id becomes
     # a known unloaded model and returns 404.
