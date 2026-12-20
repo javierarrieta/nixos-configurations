@@ -11,6 +11,7 @@
 | Qwen3.8-27B | 27B dense | Q6_K | 80000 | q8_0/q8_0 | 1024 | no | 1024 | `a40dcf1` |
 | Qwen3.5-4B | 4B | Q4_K_M | 80000 | q8_0/q8_0 | 256 | no | 1024 | `c8a0313` |
 | Halogen-Flash (Qwen3.8-Flash-Next) | flash-attn Next arch (non-GGUF) | — | — | — (n/a) | — (n/a) | no | — | halogen-flash-server 0.6.3 |
+| Halogen-Flash (Qwen4-35B-A3B-HT4) | 35B (3B active MoE, non-GGUF) | — (native hgn) | 262144 | bf16 (524288 pool) | — (n/a) | no | — | halogen-flash-server 0.23.6 (`8aea499`) |
 
 ## Cache Benchmark Results (2-turn, 8k target tokens)
 
@@ -34,6 +35,7 @@
 | 2026-09-01 | Ornith-1.5-35B-Text | `c8a0313` | 14.7s | 18.4s | 4.3 | 19.7ms |
 | 2026-09-01 | Qwen3.8-27B Q4_K_M | `c8a0313` | 65.2s | 85.9s | 0.7 | 82.6ms |
 | 2026-09-14 | Halogen-Flash (Qwen3.8-Flash-Next) | — | 1.86s | 1.97s | 25.5 | 36.3ms |
+| 2026-12-20 | Halogen-Flash (Qwen4-35B-A3B-HT4) | `8aea499` | 0.37s | 0.38s | 107.0 | 0.06ms* |
 
 ## Key Findings
 
@@ -48,3 +50,4 @@
 5. **Agent benchmark TTFT scales linearly** because it varies task content each turn, invalidating prefix cache. Real agent use with stable system prompt prefix gets the full cache benefit.
 
 6. **Halogen-Flash (2026-09-14)** is not benchmarkable in the Cache table above: `halogen-flash-server` returns only `prompt_tokens`/`completion_tokens`/`total_tokens` — no llama.cpp `timings` (`prompt_ms`, `cache_n`), so prefill tok/s and cache-retention cannot be derived. Its prefix-cache benefit is visible only via TTFT (cold 6.7 s vs warm 83 ms on a repeat). Agent-mode results are in `2026-09-14-halogen-flash-benchmark.md`.
+7. **Halogen-Flash Qwen4 (2026-12-20)** keeps prefix caching and is much faster than the Qwen3.8 profile at matched context: hit TTFT p50 0.37 s vs 1.86 s, miss TTFT p50 1.82 s vs 7.32 s, effective tps p50 107.0 vs 25.5. The per-token latency p50 (`*`) is ~0.06 ms because server 0.23.6 emits many SSE chunks in back-to-back bursts; p95 is ~34 ms. Full results: `2026-12-20-halogen-qwen4-benchmark.md`.
