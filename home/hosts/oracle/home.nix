@@ -32,6 +32,14 @@ in
   # servers is not a re-login. Defaults carry both URLs.
   coderProfiles.enable = true;
 
+  # Starship's sudo module (shell.nix enables it fleet-wide) probes sudo state
+  # on every prompt; on this laptop that surfaces as a sudo access-request
+  # notification per command. Disabled here only -- other hosts keep the 🪄
+  # indicator. HM does not deep-merge starship settings (attrsOf merges leaf
+  # definitions and errors on conflict), so this needs mkForce to win over
+  # shell.nix's `disabled = false`.
+  programs.starship.settings.sudo.disabled = lib.mkForce true;
+
   home.packages = [
     pkgs.kcl
     pkgs.nodejs_24
