@@ -285,16 +285,19 @@ let
             reasoning = true;
             # The map does two jobs:
             #   * `off -> "none"` -- the server's own value for no reasoning.
-            #     Its `reasoning_effort_default` is "xhigh", and with no map pi
-            #     sends no reasoning_effort when the level is off, so the server
-            #     default would win and "off" would still think hard.
+            #     With no map pi sends no reasoning_effort when the level is
+            #     off, so the server default wins and "off" would still think.
             #   * `xhigh`/`max` -- pi lists these two only when the map defines
             #     them, and the server accepts both in its
             #     `reasoning_effort_values` (["high","low","max","medium",
             #     "minimal","none","xhigh"]). The other levels pass through
             #     unmapped: pi's level names are already the server's names.
-            # These were verified on the Qwen3.8 server (/health); re-check
-            # before relying on the highest levels after switching to Qwen4.
+            # Verified on Qwen4 (halogen-flash 0.23.6, /health
+            # reasoning_effort_default "high") on 2026-12-22: the names collapse
+            # to four byte-identical tiers -- {off,none}, {minimal,low},
+            # {medium,high} (the default), {xhigh,max} -- so `medium` and `high`
+            # are the same server behavior. See
+            # docs/superpowers/evidence/2026-12-22-halogen-qwen4-reasoning-effort-mapping.md.
             thinkingLevelMap = {
               off = "none";
               xhigh = "xhigh";
