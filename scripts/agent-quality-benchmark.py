@@ -32,6 +32,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -85,9 +86,27 @@ def copy_tree(src: Path, dst: Path) -> None:
     for item in src.iterdir():
         target = dst / item.name
         if item.is_dir():
-            shutil.copytree(item, target)
+            if target.exists():
+                copy_tree(item, target)
+            else:
+                shutil.copytree(item, target)
         else:
             shutil.copy2(item, target)
+
+
+def suite_fingerprint(tasks_dir: Path, tasks: list[Path]) -> str:
+    """Stable hash of prompt/starter/reference/tests/meta content of a task set."""
+    h = hashlib.sha256()
+    for task in sorted(tasks, key=lambda p: p.name):
+        for path in sorted(task.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            rel = path.relative_to(tasks_dir).as_posix()
+            h.update(rel.encode())
+            h.update(b"\0")
+            h.update(path.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()[:16]
 
 
 def run_grader(task_dir: Path, ws: Path, meta: dict) -> tuple[int, str, bool]:
@@ -280,6 +299,12 @@ def mcnemar_exact(b: int, c: int) -> float:
     return min(1.0, 2 * tail)
 
 
+def _comb(n: int, k: int) -> int:
+    if k < 0 or k > n:
+        return 0
+    return math.comb(n, k)
+
+
 def summarize_arm(results: list[dict]) -> dict:
     n = len(results)
     passed = sum(1 for r in results if r["passed"])
@@ -287,17 +312,67 @@ def summarize_arm(results: list[dict]) -> dict:
     walls = [r["wall_clock_s"] for r in results]
     walls_pass = [r["wall_clock_s"] for r in results if r["passed"]]
     reasoning = [r.get("reasoning_tokens", 0) for r in results]
+    reasoning_pass = [r.get("reasoning_tokens", 0) for r in results if r["passed"]]
     turns = [r.get("turns", 0) for r in results]
+
+    by_task: dict[str, list[dict]] = {}
+    for r in results:
+        by_task.setdefault(r["task"], []).append(r)
+    max_runs = max((len(rs) for rs in by_task.values()), default=0)
+    envelope = {}
+    for k in range(2, max_runs + 1):
+        tasks_k = [rs for rs in by_task.values() if len(rs) >= k]
+        if not tasks_k:
+            continue
+        p_at = []
+        p_hat = []
+        for rs in tasks_k:
+            m = len(rs)
+            c = sum(1 for r in rs if r["passed"])
+            p_at.append(1 - _comb(m - c, k) / _comb(m, k))
+            p_hat.append(_comb(c, k) / _comb(m, k))
+        envelope[str(k)] = {
+            "pass_at_k": sum(p_at) / len(p_at),
+            "pass_hat_k": sum(p_hat) / len(p_hat),
+        }
+
+    by_replica: dict[int, list[dict]] = {}
+    for r in results:
+        by_replica.setdefault(r["replica"], []).append(r)
+    replica_rates = [
+        sum(1 for r in rs if r["passed"]) / len(rs) for _, rs in sorted(by_replica.items())
+    ]
+    run_sd = statistics.stdev(replica_rates) if len(replica_rates) >= 2 else 0.0
+
+    timeouts = sum(1 for r in results if r.get("timed_out"))
+    pi_errors = sum(
+        1
+        for r in results
+        if not r["passed"] and not r.get("timed_out") and r.get("pi_exit_code") not in (0, None)
+    )
+    test_failures = sum(
+        1
+        for r in results
+        if not r["passed"] and not r.get("timed_out") and r.get("pi_exit_code") in (0, None)
+    )
+
     return {
         "n": n,
         "passed": passed,
         "pass_rate": passed / n if n else 0.0,
         "ci95": [lo, hi],
+        "run_sd": run_sd,
+        "envelope": envelope,
         "median_wall_all": statistics.median(walls) if walls else 0.0,
         "median_wall_pass": statistics.median(walls_pass) if walls_pass else None,
         "median_reasoning_tokens": statistics.median(reasoning) if reasoning else 0.0,
+        "median_reasoning_pass": (
+            statistics.median(reasoning_pass) if reasoning_pass else None
+        ),
         "median_turns": statistics.median(turns) if turns else 0.0,
-        "timed_out": sum(1 for r in results if r.get("timed_out")),
+        "timed_out": timeouts,
+        "pi_errors": pi_errors,
+        "test_failures": test_failures,
     }
 
 
@@ -327,6 +402,12 @@ def compare_files(path_a: Path, path_b: Path) -> int:
                 "(comparison is confounded)",
                 file=sys.stderr,
             )
+    if ma.get("suite_fingerprint") != mb.get("suite_fingerprint"):
+        print(
+            f"WARNING: suite fingerprint differs: A={ma.get('suite_fingerprint')!r} "
+            f"B={mb.get('suite_fingerprint')!r}",
+            file=sys.stderr,
+        )
     ra = {(r["task"], r["replica"]): r for r in a["results"]}
     rb = {(r["task"], r["replica"]): r for r in b["results"]}
     keys = sorted(set(ra) & set(rb))
@@ -374,12 +455,21 @@ def compare_files(path_a: Path, path_b: Path) -> int:
             v = s.get(k)
             return "-" if v is None else (f"{v:.2f}" if isinstance(v, float) else str(v))
         print(f"{name:28s} {fmt(sa, key, name):>14s} {fmt(sb, key, name):>14s}")
+    print(f"{'run-to-run SD':28s} {sa['run_sd']:14.3f} {sb['run_sd']:14.3f}")
+    for k in sorted(set(sa["envelope"]) & set(sb["envelope"]), key=int):
+        ea, eb = sa["envelope"][k], sb["envelope"][k]
+        print(f"{f'pass@{k} (optimistic)':28s} {ea['pass_at_k']:14.3f} {eb['pass_at_k']:14.3f}")
+        print(f"{f'pass^{k} (all {k} pass)':28s} {ea['pass_hat_k']:14.3f} {eb['pass_hat_k']:14.3f}")
+    print(f"{'timeouts/pi_err/test_fail':28s} "
+          f"{sa['timed_out']}/{sa['pi_errors']}/{sa['test_failures']:<10d}"
+          f"{sb['timed_out']}/{sb['pi_errors']}/{sb['test_failures']:<8d}")
     print(f"\nDiscordant pairs: A-only pass = {b_cnt}, B-only pass = {c_cnt}")
     print(f"Exact McNemar p-value (two-sided): {p:.4f}")
 
     tasks = sorted({k[0] for k in keys})
     print("\nPer-task pass counts and median wall clock (s) / reasoning tokens:")
-    print(f"{'task':22s} {'A pass':>7s} {'B pass':>7s} {'wall A':>8s} {'wall B':>8s} {'reas A':>8s} {'reas B':>8s}")
+    print(f"{'task':22s} {'A pass':>7s} {'B pass':>7s} {'wall A':>8s} {'wall B':>8s} {'reas A':>8s} {'reas B':>8s} {'category':>12s}")
+    ceiling_tasks = floor_tasks = informative_tasks = 0
     for task in tasks:
         ka = [k for k in keys if k[0] == task]
         ra_task = [ra[k] for k in ka]
@@ -388,12 +478,25 @@ def compare_files(path_a: Path, path_b: Path) -> int:
         wb = statistics.median([r["wall_clock_s"] for r in rb_task])
         ta = statistics.median([r.get("reasoning_tokens", 0) for r in ra_task])
         tb = statistics.median([r.get("reasoning_tokens", 0) for r in rb_task])
+        if all(r["passed"] for r in ra_task) and all(r["passed"] for r in rb_task):
+            category = "ceiling"
+            ceiling_tasks += 1
+        elif all(not r["passed"] for r in ra_task) and all(not r["passed"] for r in rb_task):
+            category = "floor"
+            floor_tasks += 1
+        else:
+            category = "informative"
+            informative_tasks += 1
         print(
             f"{task:22s} "
             f"{sum(1 for r in ra_task if r['passed'])}/{len(ra_task):<5d} "
             f"{sum(1 for r in rb_task if r['passed'])}/{len(rb_task):<5d} "
-            f"{wa:8.2f} {wb:8.2f} {ta:8.0f} {tb:8.0f}"
+            f"{wa:8.2f} {wb:8.2f} {ta:8.0f} {tb:8.0f} {category:>12s}"
         )
+    print(
+        f"Task discrimination: ceiling={ceiling_tasks} floor={floor_tasks} "
+        f"informative={informative_tasks} (of {len(tasks)} tasks)"
+    )
 
     both_pass = [k for k in keys if ra[k]["passed"] and rb[k]["passed"]]
     if both_pass:
@@ -414,8 +517,9 @@ def compare_files(path_a: Path, path_b: Path) -> int:
         print(f"NOTE: {len(keys)} paired runs is underpowered; a real 10pp difference usually needs 30+ pairs.")
     if b_cnt == 0 and c_cnt == 0:
         print(
-            "NOTE: no discordant pass/fail pairs -- correctness is saturated for these arms "
-            "(cannot rank them on pass@1; add harder tasks or compare the cost metrics above)."
+            "NOTE: no discordant pass/fail pairs -- both arms agree on every paired run "
+            "(ceiling/floor tasks only); pass@1 cannot rank them. Add harder tasks or compare "
+            "the cost metrics above."
         )
     if p >= 0.05:
         print("Verdict: pass@1 difference is not statistically significant at this sample size.")
@@ -476,6 +580,9 @@ def self_test(tasks_dir: Path, verbose: bool) -> int:
 def cmd_run(args) -> int:
     tasks_dir = Path(args.tasks_dir).resolve()
     tasks = load_tasks(tasks_dir, args.tasks.split(",") if args.tasks else None)
+    fingerprint = suite_fingerprint(tasks_dir, tasks)
+    if args.shuffle_seed is not None:
+        random.Random(args.shuffle_seed).shuffle(tasks)
     pi_version = subprocess.run([args.pi, "--version"], capture_output=True, text=True).stdout.strip()
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -498,9 +605,18 @@ def cmd_run(args) -> int:
         "tools": args.tools,
         "replicas": args.replicas,
         "tasks_dir": str(tasks_dir),
+        "tasks": [t.name for t in tasks],
+        "suite_fingerprint": fingerprint,
+        "shuffle_seed": args.shuffle_seed,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "health_start": fetch_health(args.health_url),
     }
+    if data is not None:
+        if data["meta"].get("suite_fingerprint") != fingerprint:
+            raise SystemExit(
+                "cannot resume: task suite fingerprint changed since this file was written "
+                f"(file={data['meta'].get('suite_fingerprint')!r}, now={fingerprint!r})"
+            )
     if data is None:
         data = {"meta": meta, "results": []}
     else:
@@ -557,6 +673,7 @@ def main() -> int:
     run.add_argument("--health-url", default=DEFAULT_HEALTH_URL, help="halogen /health URL recorded as provenance; empty disables")
     run.add_argument("--keep-workdirs", action="store_true")
     run.add_argument("--resume", action="store_true", help="skip (task, replica) pairs already present in --out")
+    run.add_argument("--shuffle-seed", type=int, default=None, help="randomize task order with this seed")
     run.set_defaults(func=cmd_run)
 
     cmp_ = sub.add_parser("compare", help="paired comparison of two run result files")

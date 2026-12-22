@@ -50,3 +50,33 @@ trusting a pass@1 difference. `--resume` continues an interrupted run from its
 JSON file. The per-task pi timeout defaults to 600 s; a task's `meta.json` can
 override it with `timeout_s` (the hard `shortest-path` task allows 900 s because
 a correct solution can take several minutes of thinking).
+
+## Method notes (aligned with 2026 evaluation practice)
+
+- **Multiple independent runs per task.** `run --replicas m` gives m attempts per
+task. `compare` reports pooled pass@1, run-to-run SD of per-replica resolution
+rates, and the pass@k (at least one of k attempts succeeds) / pass^k (all k
+attempts succeed) envelope. Agent evaluations show meaningful variance even at
+temperature 0 ("On Randomness in Agentic Evals", arXiv:2602.07150), so one run
+per task cannot separate small effects; prefer m >= 3 for decisions.
+- **Paired statistics.** Discordant task/run pairs are tested with exact
+McNemar; pass@1 uses Wilson 95% CIs; both-pass runs get paired bootstrap 95%
+CIs for wall-clock and reasoning-token deltas. 30+ paired runs are the minimum
+for ~10pp effects.
+- **Task hygiene.** `self-test` proves every starter fails and every reference
+passes. Hidden suites include regression (pass2pass) and feature (fail2pass)
+cases for repository-style tasks; every assertion must follow from `prompt.md`.
+- **Contamination / held-out sets.** Once merged, these tasks are public and
+future models may train on them. For decisions, pass `--tasks-dir` pointing at
+a private held-out task directory outside this repo and rotate tasks. Each run
+stores a `suite_fingerprint`, and `compare` warns when arms used different
+suites or thinking settings.
+- **Isolation.** `pi`'s bash tool runs as the invoking user on the host; for
+high-stakes runs run the harness in a dedicated container/user that cannot read
+the task sources. The harness already disables extensions/skills/context files
+and sessions.
+- **Randomization.** `--shuffle-seed N` randomizes task order per arm to reduce
+time/load drift correlation.
+- **Difficulty calibration.** Task-level results are labelled `informative`,
+`ceiling` or `floor`; watch the ceiling/floor counts as models improve and
+replace saturated tasks.
