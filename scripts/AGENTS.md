@@ -14,3 +14,10 @@
   support expressions like `{n % 4}`; precompute such values in the format call.
 - `--cache-mode hit` requires append-only history (system prompt constant).
   Never mutate earlier messages in hit mode or the KV cache is invalidated.
+- `agent-quality-benchmark.py`: paired A/B quality harness. Drives the real
+  `pi -p --mode json` CLI against tasks in `scripts/quality-tasks/`, grades
+  hidden unittest suites mechanically, records wall-clock + token usage
+  (including `reasoning`), and `compare` reports pass@1 Wilson CIs and exact
+  McNemar p-values. `self-test` validates every task: starter fails, reference
+  passes. Run each arm against the loaded halogen profile with identical
+  `--thinking`; use `run --resume` for long suites.
