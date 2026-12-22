@@ -395,20 +395,19 @@ let
 
   # pi-subagents concurrency, bounded for the shared endpoint.
   #
-  # llm01's halogen has 8 KV slots on the active qwen4-35b-a3b-ht4 profile and
-  # is used by other clients too, so keep pi's per-session load small. N=2
-  # concurrent top-level async runs and C=2 children per run put one parent
-  # session at 1 parent + 2 x 2 = 5 requests, leaving 3 slots for other callers
-  # on the pool. This replaces the N=1/C=3 cap that was sized against the
-  # 4-slot qwen38-flash-next profile (HALOGEN_KV_SLOTS=4).
+  # llm01's halogen has 4 KV slots on the active qwen38-flash-next profile
+  # (HALOGEN_KV_SLOTS=4) and is used by other clients too, so keep pi's
+  # per-session load small. N=1 concurrent top-level async run and C=3
+  # children per run put one parent session at 1 parent + 1 x 3 = 4 requests,
+  # matching the 4 slots without exceeding them.
   #
   # These are per-session/per-run bounds, not an endpoint quota:
-  # - Two active pi sessions each get their own N=2 budget, so two sessions can
-  #   reach 10 requests (> 8 slots). Avoid running async workflows from two
+  # - Two active pi sessions each get their own N=1 budget, so two sessions can
+  #   reach 8 requests (> 4 slots). Avoid running async workflows from two
   #   sessions at once; this config cannot coordinate across processes.
   # - Foreground workflows/parallel calls do not consume
-  #   `maxActiveAsyncRunsPerSession` and get their own per-run C=2 limit. With
-  #   two async runs active, a foreground workflow can add 2 children (6
+  #   `maxActiveAsyncRunsPerSession` and get their own per-run C=3 limit. With
+  #   one async run active, a foreground workflow can add 3 children (7
   #   requests; the parent is blocked while it waits).
   #
   # Docs for the two knobs (pi-subagents 0.76.0, docs/configuration.md):
@@ -418,7 +417,7 @@ let
   # - `globalConcurrencyLimit`: children running at once inside one run; default
   #   20. Exceeding slots queues; it does not fail.
   # `capacity.abandonedSlotReleaseAfterMs` is left at its 20-minute default: at
-  # N=2 a wedged run only holds one of the two slots.
+  # N=1 a wedged run holds the single async slot until released.
   #
   # A host that serves a different endpoint overrides any of these keys under
   # `pi.subagentConcurrency` in its userOptions.nix; recursiveUpdate keeps the
@@ -431,9 +430,9 @@ let
   # capacity.abandonedSlotReleaseAfterMs = false or 5..1440 minutes.
   piSubagentConfig = lib.recursiveUpdate {
     # C -- children running at once inside one run.
-    globalConcurrencyLimit = 2;
+    globalConcurrencyLimit = 3;
     # N -- top-level async runs at once across the session.
-    maxActiveAsyncRunsPerSession = 2;
+    maxActiveAsyncRunsPerSession = 1;
   } (piCfg.subagentConcurrency or { });
 
   # Only rendered when pi-subagents is actually pinned above: the file means

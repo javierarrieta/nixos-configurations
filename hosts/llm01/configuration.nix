@@ -237,7 +237,7 @@
     # Before changing modelProfile, move every client to HALOGEN_MODEL_ID below.
     # The loaded profile's canonical id still works, but becomes a known
     # unloaded model after the switch and starts returning 404. See README.
-    modelProfile = "qwen4-35b-a3b-ht4"; # or "qwen38-flash-next"
+    modelProfile = "qwen38-flash-next"; # or "qwen4-35b-a3b-ht4"
     modelsBaseDir = "/opt/llm/models";
     download.enable = true;
     # Pull the pinned image at service start, as `user` — rootless podman
