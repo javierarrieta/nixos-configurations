@@ -498,7 +498,7 @@ def main() -> int:
     run.add_argument("--tasks-dir", default=str(DEFAULT_TASKS_DIR))
     run.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     run.add_argument("--replicas", type=int, default=3)
-    run.add_argument("--timeout", type=int, default=300, help="per-task pi timeout in seconds")
+    run.add_argument("--timeout", type=int, default=600, help="per-task pi timeout in seconds (meta.json timeout_s overrides)")
     run.add_argument("--health-url", default=DEFAULT_HEALTH_URL, help="halogen /health URL recorded as provenance; empty disables")
     run.add_argument("--keep-workdirs", action="store_true")
     run.add_argument("--resume", action="store_true", help="skip (task, replica) pairs already present in --out")

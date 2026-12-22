@@ -47,4 +47,6 @@ python3 scripts/agent-quality-benchmark.py compare \
 Runs are stochastic (pi does not set a sampling temperature and halogen
 defaults to temperature 1.0), so use replicas >= 3 and 30+ paired runs before
 trusting a pass@1 difference. `--resume` continues an interrupted run from its
-JSON file.
+JSON file. The per-task pi timeout defaults to 600 s; a task's `meta.json` can
+override it with `timeout_s` (the hard `shortest-path` task allows 900 s because
+a correct solution can take several minutes of thinking).

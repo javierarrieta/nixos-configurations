@@ -33,6 +33,20 @@ class TestConvertCLI(unittest.TestCase):
             ],
         )
 
+    def test_values_stay_strings(self):
+        csv_text = "id,value\n007,3.14\n"
+        proc, out = self.run_cli(csv_text)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        obj = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(obj, {"id": "007", "value": "3.14"})
+
+    def test_unicode_and_crlf(self):
+        csv_text = "name,city\r\nJosé,São Paulo\r\n"
+        proc, out = self.run_cli(csv_text)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        obj = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(obj, {"name": "José", "city": "São Paulo"})
+
     def test_blank_lines_skipped(self):
         csv_text = "a,b\n1,2\n,\n\n3,4\n"
         proc, out = self.run_cli(csv_text)
@@ -51,6 +65,12 @@ class TestConvertCLI(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertNotEqual(proc.stderr.strip(), "")
         self.assertFalse(out.exists())
+
+    def test_quoted_equals_and_comma(self):
+        csv_text = 'k,v\nx,"a=b,c"\n'
+        proc, out = self.run_cli(csv_text)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8")), {"k": "x", "v": "a=b,c"})
 
 
 if __name__ == "__main__":

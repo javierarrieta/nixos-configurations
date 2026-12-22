@@ -1,0 +1,68 @@
+import unittest
+
+from solution import IntervalSet
+
+
+class TestIntervalSet(unittest.TestCase):
+    def test_construct_normalizes(self):
+        s = IntervalSet([(5, 7), (1, 3), (3, 5), (10, 10)])
+        self.assertEqual(s.intervals, [(1, 7)])
+        self.assertEqual(IntervalSet([(1, 2), (4, 5)]).intervals, [(1, 2), (4, 5)])
+
+    def test_add_merges_touching_and_nested(self):
+        s = IntervalSet()
+        s.add(1, 3)
+        s.add(5, 8)
+        s.add(2, 5)
+        self.assertEqual(s.intervals, [(1, 8)])
+        s.add(4, 5)
+        self.assertEqual(s.intervals, [(1, 8)])
+        s.add(-5, 1)
+        s.add(8, 10)
+        self.assertEqual(s.intervals, [(-5, 10)])
+
+    def test_remove_splits_and_trims(self):
+        s = IntervalSet([(1, 10)])
+        s.remove(3, 5)
+        self.assertEqual(s.intervals, [(1, 3), (5, 10)])
+        s.remove(0, 2)
+        self.assertEqual(s.intervals, [(2, 3), (5, 10)])
+        s.remove(8, 12)
+        self.assertEqual(s.intervals, [(2, 3), (5, 8)])
+        s.remove(2, 8)
+        self.assertEqual(s.intervals, [])
+        s = IntervalSet([(0, 3), (10, 15)])
+        s.remove(1, 12)
+        self.assertEqual(s.intervals, [(0, 1), (12, 15)])
+
+    def test_contains_boundaries(self):
+        s = IntervalSet([(1, 3), (5, 7)])
+        self.assertTrue(s.contains(1))
+        self.assertTrue(s.contains(2))
+        self.assertFalse(s.contains(3))
+        self.assertFalse(s.contains(4))
+        self.assertTrue(s.contains(5))
+        self.assertFalse(s.contains(7))
+        self.assertFalse(s.contains(0))
+
+    def test_returned_list_is_copy(self):
+        s = IntervalSet([(1, 2)])
+        out = s.intervals
+        out.append((9, 10))
+        self.assertEqual(s.intervals, [(1, 2)])
+
+    def test_invalid(self):
+        with self.assertRaises(ValueError):
+            IntervalSet([(2, 1)])
+        s = IntervalSet()
+        with self.assertRaises(ValueError):
+            s.add(3, 2)
+        with self.assertRaises(ValueError):
+            s.remove(3, 2)
+        s.add(4, 4)
+        s.remove(4, 4)
+        self.assertEqual(IntervalSet([(-3, -1)]).intervals, [(-3, -1)])
+
+
+if __name__ == "__main__":
+    unittest.main()
