@@ -57,6 +57,16 @@ class TestCronMatches(unittest.TestCase):
     def test_extra_whitespace_accepted(self):
         self.assertTrue(cron_matches("  *  *  *  *  *  ", datetime(2026, 12, 22, 1, 2)))
 
+    def test_case_insensitive_names_lists_and_steps(self):
+        self.assertTrue(cron_matches("0 9 * * MON,WED-FRI", datetime(2026, 12, 23, 9, 0)))
+        self.assertFalse(cron_matches("0 9 * * MON,WED-FRI", datetime(2026, 12, 26, 9, 0)))
+        self.assertTrue(cron_matches("0 0 1 jan-dec/3 *", datetime(2026, 4, 1, 0, 0)))
+        self.assertFalse(cron_matches("0 0 1 jan-dec/3 *", datetime(2026, 5, 1, 0, 0)))
+        self.assertTrue(cron_matches("0 0 1 */2 *", datetime(2026, 3, 1, 0, 0)))
+        self.assertFalse(cron_matches("0 0 1 */2 *", datetime(2026, 2, 1, 0, 0)))
+        # */1 is not literally '*', so DOM/DOW OR semantics apply
+        self.assertTrue(cron_matches("0 0 1 * */1", datetime(2026, 12, 15, 0, 0)))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,11 @@ class TestRegexLite(unittest.TestCase):
         self.assertTrue(matches("^", "abc"))
         self.assertTrue(matches("$", "abc"))
         self.assertTrue(matches("^.*$", "abc"))
+        self.assertTrue(matches("^a+$", "aaa"))
+        self.assertFalse(matches("^a+$", "aaab"))
+        self.assertTrue(matches("a.?b", "ab"))
+        self.assertTrue(matches("a.?b", "acb"))
+        self.assertFalse(matches("a.?b", "accb"))
 
     def test_escapes(self):
         self.assertTrue(matches(r"\.", "a.b"))

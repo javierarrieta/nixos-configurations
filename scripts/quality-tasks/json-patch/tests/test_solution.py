@@ -98,6 +98,22 @@ class TestApplyPatch(unittest.TestCase):
         self.assertEqual(out["k199"], 199)
         self.assertNotIn("k0", out)
 
+    def test_empty_key_pointer_and_patch_sequence(self):
+        self.assertEqual(apply_patch({}, [{"op": "add", "path": "/", "value": 1}]), {"": 1})
+        doc = {"": [1, 2], "a": {"b": 1}}
+        out = apply_patch(
+            doc,
+            [
+                {"op": "test", "path": "/", "value": [1, 2]},
+                {"op": "add", "path": "/", "value": 9},
+                {"op": "replace", "path": "/a/b", "value": 2},
+            ],
+        )
+        self.assertEqual(out, {"": 9, "a": {"b": 2}})
+        self.assertEqual(doc, {"": [1, 2], "a": {"b": 1}})
+        with self.assertRaises(ValueError):
+            apply_patch(doc, [{"op": "remove", "path": "/a/missing"}])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,6 +76,27 @@ class TestLedger(unittest.TestCase):
         self.assertEqual(ledger.balance("b"), 10)
         self.assertEqual(ledger.posted_ids(), ["t1"])
 
+    def test_replay_after_later_transactions(self):
+        ledger = Ledger(allow_negative=True)
+        entries = [("a", 5), ("b", -5)]
+        self.assertTrue(ledger.post("t1", entries))
+        self.assertTrue(ledger.post("t2", [("b", 10), ("c", -10)]))
+        self.assertFalse(ledger.post("t1", entries))
+        self.assertEqual(ledger.balance("a"), 5)
+        self.assertEqual(ledger.balance("b"), 5)
+        self.assertEqual(ledger.balance("c"), -10)
+        self.assertEqual(ledger.posted_ids(), ["t1", "t2"])
+
+    def test_conflict_does_not_mutate_on_used_id(self):
+        ledger = Ledger(initial_balances={"a": 100})
+        ledger.post("t1", [("a", -10), ("b", 10)])
+        with self.assertRaises(ValueError) as ctx:
+            ledger.post("t1", [("a", -20), ("b", 20)])
+        self.assertIn("conflict", str(ctx.exception))
+        self.assertEqual(ledger.balance("a"), 90)
+        self.assertEqual(ledger.balance("b"), 10)
+        self.assertEqual(ledger.posted_ids(), ["t1"])
+
 
 if __name__ == "__main__":
     unittest.main()

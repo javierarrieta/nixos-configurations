@@ -74,6 +74,33 @@ class TestIntervalSet(unittest.TestCase):
         s.remove(100, 900)
         self.assertEqual(s.intervals, [(0, 100), (900, 1000)])
 
+    def test_randomized_against_oracle(self):
+        import random
+
+        rng = random.Random(7)
+        s = IntervalSet()
+        points = set()
+        for _ in range(250):
+            a = rng.randint(-15, 15)
+            b = rng.randint(-15, 15)
+            if a > b:
+                a, b = b, a
+            if rng.random() < 0.5:
+                s.add(a, b)
+                points.update(range(a, b))
+            else:
+                s.remove(a, b)
+                points.difference_update(range(a, b))
+            expected = []
+            for x in sorted(points):
+                if expected and expected[-1][1] == x:
+                    expected[-1] = (expected[-1][0], x + 1)
+                else:
+                    expected.append((x, x + 1))
+            self.assertEqual(s.intervals, expected)
+            for x in range(-16, 17):
+                self.assertEqual(s.contains(x), x in points)
+
 
 if __name__ == "__main__":
     unittest.main()

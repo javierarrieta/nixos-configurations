@@ -58,6 +58,18 @@ class TestUnifiedDiff(unittest.TestCase):
         patch = "@@ -2 +2 @@\n-b\n+B\n"
         self.assertEqual(apply_unified_diff(original, patch), "a\nB\n")
 
+    def test_insert_into_empty_and_delete_all(self):
+        self.assertEqual(apply_unified_diff("", "@@ -0,0 +1,2 @@\n+x\n+y\n"), "x\ny")
+        self.assertEqual(apply_unified_diff("a\nb\n", "@@ -1,2 +0,0 @@\n-a\n-b\n"), "")
+        self.assertEqual(
+            apply_unified_diff("a\nb\n", "@@ -1,2 +1,2 @@\n a\n b\n"),
+            "a\nb\n",
+        )
+        self.assertEqual(
+            apply_unified_diff("a\n", "@@ -1,1 +1,1 @@ some heading\n-a\n+b\n"),
+            "b\n",
+        )
+
     def test_errors(self):
         original = "a\nb\nc\n"
         bad_patches = [
@@ -68,6 +80,7 @@ class TestUnifiedDiff(unittest.TestCase):
             "@@ -1,1 +1,1 @@\n!a\n",              # bad prefix
             "@@ -1,x +1,1 @@\n-a\n+b\n",          # bad header
             "@@ -1,1 +1,1 @@\n\n",                # empty body line
+            "@@ -1,1 +1,1 @@\n a\n\\ No newline at end of file\n",  # bad marker line
         ]
         for patch in bad_patches:
             with self.subTest(patch=patch):

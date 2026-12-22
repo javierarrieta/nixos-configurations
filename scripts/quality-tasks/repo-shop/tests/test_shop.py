@@ -82,6 +82,25 @@ class TestCart(unittest.TestCase):
         self.assertEqual(c.discount_cents, 0)
         self.assertEqual(c.total_cents(), 1000)
 
+    def test_more_discount_and_money_edges(self):
+        c = Cart()
+        c.add_item("a", 1, 1000)
+        c.apply_discounts(["percent:10", "percent:10"])
+        self.assertEqual(c.discount_cents, 190)
+        self.assertEqual(c.total_cents(), 810)
+        c.add_item("a", 1, 500)
+        self.assertEqual(c.items(), [("a", 2, 500)])
+        self.assertEqual(c.subtotal_cents(), 1000)
+        self.assertEqual(parse_cents("123456789.99"), 12345678999)
+        self.assertEqual(parse_cents("0001.50"), 150)
+        for bad in ["0.001", "-0.1", "+1", "1.", "  "]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse_cents(bad)
+        items = c.items()
+        items.clear()
+        self.assertEqual(len(c.items()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
