@@ -15,3 +15,5 @@ Return `(distance, path)`:
   whose message contains `"negative cycle"`.
 
 Do not change the function signature. Hidden tests will import `solution.py`.
+Graphs may have dozens of nodes and hundreds of edges; use a polynomial-time
+algorithm.

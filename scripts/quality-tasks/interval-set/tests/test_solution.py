@@ -63,6 +63,17 @@ class TestIntervalSet(unittest.TestCase):
         s.remove(4, 4)
         self.assertEqual(IntervalSet([(-3, -1)]).intervals, [(-3, -1)])
 
+    def test_many_operations(self):
+        s = IntervalSet()
+        for i in range(500):
+            s.add(i * 2, i * 2 + 1)
+        self.assertEqual(len(s.intervals), 500)
+        for i in range(500):
+            s.add(i * 2 + 1, (i + 1) * 2)
+        self.assertEqual(s.intervals, [(0, 1000)])
+        s.remove(100, 900)
+        self.assertEqual(s.intervals, [(0, 100), (900, 1000)])
+
 
 if __name__ == "__main__":
     unittest.main()

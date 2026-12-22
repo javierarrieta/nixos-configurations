@@ -90,6 +90,14 @@ class TestApplyPatch(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     apply_patch(copy.deepcopy(doc), ops)
 
+    def test_many_operations(self):
+        ops = [{"op": "add", "path": f"/k{i}", "value": i} for i in range(200)]
+        ops += [{"op": "remove", "path": f"/k{i}"} for i in range(0, 200, 2)]
+        out = apply_patch({}, ops)
+        self.assertEqual(len(out), 100)
+        self.assertEqual(out["k199"], 199)
+        self.assertNotIn("k0", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,4 +16,5 @@ Required API:
   interval (end exclusive).
 
 Do not change the class, method or property names. Hidden tests will import
-`solution.py`.
+`solution.py`. Sequences of hundreds of `add`/`remove` operations must finish
+quickly.

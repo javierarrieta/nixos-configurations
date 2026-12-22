@@ -35,6 +35,7 @@ import argparse
 import json
 import math
 import os
+import random
 import shutil
 import signal
 import statistics
@@ -300,6 +301,21 @@ def summarize_arm(results: list[dict]) -> dict:
     }
 
 
+def bootstrap_median_ci(deltas: list[float], seed: int = 20261222, iters: int = 2000) -> tuple[float, float, float] | None:
+    if not deltas:
+        return None
+    rng = random.Random(seed)
+    n = len(deltas)
+    meds = []
+    for _ in range(iters):
+        sample = [deltas[rng.randrange(n)] for _ in range(n)]
+        meds.append(statistics.median(sample))
+    meds.sort()
+    lo = meds[int(0.025 * iters)]
+    hi = meds[min(iters - 1, int(0.975 * iters))]
+    return (statistics.median(deltas), lo, hi)
+
+
 def compare_files(path_a: Path, path_b: Path) -> int:
     a = json.loads(path_a.read_text())
     b = json.loads(path_b.read_text())
@@ -360,8 +376,47 @@ def compare_files(path_a: Path, path_b: Path) -> int:
         print(f"{name:28s} {fmt(sa, key, name):>14s} {fmt(sb, key, name):>14s}")
     print(f"\nDiscordant pairs: A-only pass = {b_cnt}, B-only pass = {c_cnt}")
     print(f"Exact McNemar p-value (two-sided): {p:.4f}")
+
+    tasks = sorted({k[0] for k in keys})
+    print("\nPer-task pass counts and median wall clock (s) / reasoning tokens:")
+    print(f"{'task':22s} {'A pass':>7s} {'B pass':>7s} {'wall A':>8s} {'wall B':>8s} {'reas A':>8s} {'reas B':>8s}")
+    for task in tasks:
+        ka = [k for k in keys if k[0] == task]
+        ra_task = [ra[k] for k in ka]
+        rb_task = [rb[k] for k in ka]
+        wa = statistics.median([r["wall_clock_s"] for r in ra_task])
+        wb = statistics.median([r["wall_clock_s"] for r in rb_task])
+        ta = statistics.median([r.get("reasoning_tokens", 0) for r in ra_task])
+        tb = statistics.median([r.get("reasoning_tokens", 0) for r in rb_task])
+        print(
+            f"{task:22s} "
+            f"{sum(1 for r in ra_task if r['passed'])}/{len(ra_task):<5d} "
+            f"{sum(1 for r in rb_task if r['passed'])}/{len(rb_task):<5d} "
+            f"{wa:8.2f} {wb:8.2f} {ta:8.0f} {tb:8.0f}"
+        )
+
+    both_pass = [k for k in keys if ra[k]["passed"] and rb[k]["passed"]]
+    if both_pass:
+        wall_deltas = [rb[k]["wall_clock_s"] - ra[k]["wall_clock_s"] for k in both_pass]
+        reas_deltas = [
+            rb[k].get("reasoning_tokens", 0) - ra[k].get("reasoning_tokens", 0)
+            for k in both_pass
+        ]
+        wall_ci = bootstrap_median_ci(wall_deltas)
+        reas_ci = bootstrap_median_ci(reas_deltas)
+        print(f"\nPaired cost on both-pass runs (n={len(both_pass)}, delta = B - A):")
+        if wall_ci:
+            print(f"  median wall-clock delta: {wall_ci[0]:+.2f}s  bootstrap 95% CI [{wall_ci[1]:+.2f}, {wall_ci[2]:+.2f}]")
+        if reas_ci:
+            print(f"  median reasoning-token delta: {reas_ci[0]:+.0f}  bootstrap 95% CI [{reas_ci[1]:+.0f}, {reas_ci[2]:+.0f}]")
+
     if len(keys) < 30:
         print(f"NOTE: {len(keys)} paired runs is underpowered; a real 10pp difference usually needs 30+ pairs.")
+    if b_cnt == 0 and c_cnt == 0:
+        print(
+            "NOTE: no discordant pass/fail pairs -- correctness is saturated for these arms "
+            "(cannot rank them on pass@1; add harder tasks or compare the cost metrics above)."
+        )
     if p >= 0.05:
         print("Verdict: pass@1 difference is not statistically significant at this sample size.")
     else:

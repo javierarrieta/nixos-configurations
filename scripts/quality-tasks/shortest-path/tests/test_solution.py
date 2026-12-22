@@ -50,6 +50,15 @@ class TestShortestPath(unittest.TestCase):
         # then at c the smaller next node is e < f, giving a-b-c-e-f
         self.assertEqual(shortest_path(edges, "a", "f"), (3, ["a", "b", "c", "e", "f"]))
 
+    def test_larger_graph(self):
+        edges = []
+        for i in range(50):
+            edges.append((f"n{i}", f"n{i + 1}", 1))
+        for i in range(49):
+            edges.append((f"n{i}", f"n{i + 2}", 3))
+        expected_path = [f"n{i}" for i in range(51)]
+        self.assertEqual(shortest_path(edges, "n0", "n50"), (50, expected_path))
+
 
 if __name__ == "__main__":
     unittest.main()

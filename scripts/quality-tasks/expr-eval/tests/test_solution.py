@@ -29,6 +29,10 @@ class TestEvaluate(unittest.TestCase):
         self.assertAlmostEqual(evaluate("(4/2)^2"), 4.0)
         self.assertAlmostEqual(evaluate("10 / 2 / 5"), 1.0)
 
+    def test_long_expression(self):
+        self.assertEqual(evaluate(" + ".join(["1"] * 300)), 300)
+        self.assertEqual(evaluate("(" * 40 + "1" + ")" * 40), 1)
+
     def test_whitespace_and_errors(self):
         self.assertEqual(evaluate("  1+ 2* 3 "), 7)
         self.assertEqual(evaluate("\t1 + ( 2 )\n"), 3)

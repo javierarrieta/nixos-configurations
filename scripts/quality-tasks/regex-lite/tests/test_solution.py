@@ -49,6 +49,10 @@ class TestRegexLite(unittest.TestCase):
         self.assertTrue(matches(r"\^a\$", "^a$"))
         self.assertTrue(matches(r"\\", "a\\b"))
 
+    def test_no_exponential_backtracking(self):
+        self.assertFalse(matches("a*a*a*a*a*a*b", "a" * 120))
+        self.assertTrue(matches("a*a*a*a*a*a*b", "a" * 120 + "b"))
+
     def test_invalid_patterns(self):
         for bad in ["*a", "a**", "a\\", "a^b", "a$b", r"\d", "?", "a+*", "+a"]:
             with self.subTest(bad=bad):

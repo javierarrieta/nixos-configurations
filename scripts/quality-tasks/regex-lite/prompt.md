@@ -18,3 +18,5 @@ Pattern rules:
   start/end anchor positions.
 
 Do not change the function signature. Hidden tests will import `solution.py`.
+Patterns may repeat quantifiers; `matches` must not take exponential time on
+inputs of a few hundred characters (memoize or use an equivalent approach).
