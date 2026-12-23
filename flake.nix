@@ -161,11 +161,13 @@
         # by modules/home-manager/dev-tools.nix rather than the flake's own
         # homeModules, so the merge semantics stay reviewable in this repo.
         #
-        # 1.5.0 from nixos-unstable, prebuilt on cache.nixos.org. It used to be
-        # `pi.packages.${system}.pi` from upstream's own flake; see the `pi` note
-        # in `inputs` for why that input is gone (v1.5.0 does not evaluate, and
-        # `stable` is still 1.4.0). Do not swap this for `pkgs`/nixos-26.05: that
-        # tree freezes pi-coding-agent at 0.75.4.
+        # From nixos-unstable, prebuilt on cache.nixos.org. The version is
+        # deliberately not named here: it tracks the `unstable` input, and a
+        # number in this comment only drifts out of date. It used to be
+        # `pi.packages.${system}.pi` from upstream's own flake; see the dated
+        # `pi` HISTORY note under `inputs` for why that input is gone. Do not
+        # swap this for `pkgs`/nixos-26.05: that tree carries a much older
+        # pi-coding-agent.
         #
         # Re-imports `unstable` rather than reusing `unstablePkgs` above because
         # this attrset is not `rec`; Nix caches the import, so it is the same
