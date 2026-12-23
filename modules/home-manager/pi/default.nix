@@ -65,13 +65,52 @@ let
   # package, and they leave this flag alone.
   piEnable = piCfg.enable or true;
 
-  # The retention assertion: the remote endpoints the operator has read the terms
-  # for and treats as zero-data-retention. `opencode-go` serves both ZDR and
-  # retaining endpoints, and the catalog pi ships lists the retaining ones
-  # alongside them (measured 2026-12-02 with `pi --list-models opencode:
-  # claude-haiku-5-5, gpt-6-luna, gemini-4-argon, grok-4.7 and about twenty
-  # more), so "use opencode-go" is not by itself a retention policy. Anything
-  # added here is a deliberate act by the person who reads the provider's terms.
+  # Remote endpoints the operator treats as zero-data-retention: the provider keeps
+  # no copy of the prompt and cannot be compelled to produce one.
+  #
+  # PROVENANCE, recorded 2026-12-23 because the operator could not remember where
+  # the original four ids came from. opencode publishes the policy at
+  # https://opencode.ai/docs/console/models/#privacy and it says the opposite of
+  # what this list used to claim. Verbatim: "Our providers follow a zero-retention
+  # policy and do not use your data for model training, with the following
+  # exceptions". Zero retention is the DEFAULT for opencode-hosted models, and the
+  # exceptions are enumerated by *upstream vendor*, not by model:
+  #
+  #   retained 30 days     OpenAI, Anthropic, xAI
+  #   retained <= 55 days  Google (abuse monitoring)
+  #   per Mistral's ZDR    Mistral
+  #   never ZDR            Seedream 5.5
+  #   retained ~30 days    Batches, even for models whose regular requests are ZDR
+  #   free / trial tiers   Big Pickle, Muse Ember 1.1 (+Free), Tidepool Alpha
+  #                         Free, Nemotron 3.5 Lightning and Super VL Free --
+  #                         logged, or used to improve the model
+  #
+  # So the four retaining models the design doc named as its motivation --
+  # claude-haiku-5-5, gpt-6-luna, gemini-4-argon, grok-4.7 -- are exactly the
+  # Anthropic / OpenAI / Google / xAI exceptions. That half was read correctly.
+  # The ZDR half was never enumerated: these four are a subset of roughly twenty
+  # zero-retention opencode-go models, and look like "the models we happen to
+  # route to" rather than a classification.
+  #
+  # Two consequences worth stating plainly:
+  #
+  #   (a) This list means "the zero-retention endpoints we actually route to".
+  #       It is NOT a claim about which opencode-go models are ZDR -- that is a
+  #       much larger set following from the vendor rule above, and enumerating
+  #       it here would just be a second list to rot.
+  #   (b) There is no machine-readable retention flag to derive this from. The
+  #       public catalog was checked on 2026-12-23 (curl
+  #       https://opencode.ai/inference/v1/models -- HTTP 200, 187 KB, 38
+  #       opencode-go entries) and carries no retention field on any entry, nor
+  #       does pi's cached copy in ~/.pi/agent/models-store.json. Design doc open
+  #       item 12.5 asked for one; it still does not exist, so this stays a
+  #       hand-maintained assertion.
+  #
+  # The policy is also enforced upstream, not here. The Go FAQ: "By default, Go
+  # blocks paid endpoints that train on your requests, and an owner or admin can
+  # change that in Settings > Privacy". That Console toggle is the real control;
+  # this list is a narrower second layer over it, and the toggle can silently
+  # widen what the account will accept.
   #
   # This list is what `scripts/pi-secret-guard-tests.sh` checks the compaction
   # extension's SUMMARIZERS against, so it is a boundary for *background
@@ -87,6 +126,11 @@ let
     "opencode-go/kimi-k3.1-pro"
     "opencode-go/glm-5.3"
     "opencode-go/qwen4-max"
+    # Added 2026-12-23: it entered the picker scope in this commit and DeepSeek is
+    # not one of the exceptions above, so it is zero-retention by opencode's own
+    # policy. The first id here that is both routed to and verified against the
+    # published terms rather than asserted.
+    "opencode-go/deepseek-v4.1-flash"
   ];
 
   # The remote models offered in the /model picker and the Ctrl+P cycle, on top of
@@ -94,13 +138,37 @@ let
   # 2026-12-23 at the operator's request, which also restored the three models
   # ~/.pi/agent/settings.json.pre-hm carried before the ZDR narrowing landed.
   #
-  # These are a *preference*, not a retention claim. None of the three is in
-  # piZdrRemoteModels above, and the two `openrouter/` ids are not in
-  # OPENROUTER_ADMITTED in scripts/pi-secret-guard-tests.sh either -- that list
-  # bounds the compaction summariser, not this one, and nothing here has been
-  # checked against a provider's data-retention terms. Adding to this list needs
-  # no terms-reading; adding to piZdrRemoteModels does, and the two decisions are
-  # now independent.
+  # Retention status of these three, checked against the providers' own published
+  # policy on 2026-12-23. They are a *preference* list, and being on it claims
+  # nothing -- but the three differ, so it is worth recording which is which:
+  #
+  #   opencode-go/deepseek-v4.1-flash
+  #       Zero-retention by opencode's published default; DeepSeek is not one of
+  #       the enumerated exceptions. Also in piZdrRemoteModels above now.
+  #
+  #   openrouter/mistralai/mistral-5-flash, -nano
+  #       ZDR-*capable*, not ZDR-by-default, and this is the part that is easy to
+  #       get wrong. Both model ids appear on OpenRouter's public ZDR endpoint
+  #       list (curl https://openrouter.ai/api/v1/endpoints/zdr -- 1196 rows,
+  #       checked 2026-12-23) but only under the tag `mistral/zdr`. Each model
+  #       also serves a `mistral/contributor` endpoint that is NOT on that list
+  #       and is roughly 25% cheaper (flash: $0.084/M vs $0.105/M prompt).
+  #       OpenRouter routes on price by default, so an ordinary request is
+  #       expected to land on the contributor endpoint, not the ZDR one.
+  #
+  #       Enforcement is therefore a setting, not a property of the model id:
+  #       openrouter.ai/settings/privacy (per model group -- these two fall under
+  #       "All other models"), a guardrail, or `provider.zdr: true` per request.
+  #       pi does not send that parameter, so the account setting is the only lever
+  #       that reaches these. Until it is on, treat these two as unverified for
+  #       retention purposes even though the id resolves to a ZDR endpoint.
+  #
+  #       Note also that the per-model endpoints API reports `data_policy: null`
+  #       and `zdr: null` for both endpoints, so the ZDR endpoint list is the only
+  #       machine-readable source -- the model record itself cannot tell you.
+  #
+  # Adding to this list needs no terms-reading; adding to piZdrRemoteModels does,
+  # and the two decisions are independent.
   #
   # Scope only, and never a boundary: the picker toggles to `all` and reaches
   # every endpoint pi can reach (see the enabledModels comment below).
