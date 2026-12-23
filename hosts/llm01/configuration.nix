@@ -45,8 +45,8 @@
   ];
   # The NixOS node_exporter does not read a textfile dir unless told to, and
   # `collectors` above replaces the module default rather than extending it.
-  # The halogen weights sync publishes desired/live/state there; a fetch that
-  # fails hours after its deploy reported success is otherwise invisible.
+  # The crucible weights sync publishes desired/current/state there; a fetch
+  # that fails hours after its deploy reported success is otherwise invisible.
   # Same pattern as modules/nixos/k3s-snapshot-monitor.nix.
   services.prometheus.exporters.node.extraFlags = [
     "--collector.textfile.directory=/var/lib/node-exporter/textfiles"
@@ -213,10 +213,13 @@
   # journald keeps the last one.
   base.journald.systemMaxUse = "500M";
 
-  # halogen-flash-server (Strix Halo, ROCm) is the serving stack on this host;
-  # it owns the iGPU's ~112-120 GiB GTT pool, so nothing else configured here
-  # may claim it. Both Qwen3.8-Flash-Next and Qwen4-35B-A3B-HT4 profiles live
-  # in halogen-flash-flake; `modelProfile` selects exactly one at a time.
+  # halogen-flash-server (Strix Halo, ROCm) was the serving stack on this host
+  # until the 2026-12-23 crucible cutover; it is disabled below (enable = false)
+  # and kept wired as the one-revert rollback path. When it runs it owns the
+  # iGPU's ~112-120 GiB GTT pool; the serving stack now is crucible
+  # (services.crucible below), which claims the iGPU. Both Qwen3.8-Flash-Next
+  # and Qwen4-35B-A3B-HT4 profiles live in halogen-flash-flake; `modelProfile`
+  # selects exactly one at a time.
   #
   # The llama.cpp stack that used to sit here is gone (2026-09-30): the
   # service was already disabled and halogen-flash replaced it. Note that
@@ -377,7 +380,12 @@
       ];
       locations."/" = {
         proxyPass = "http://127.0.0.1:8790";
+        # client_max_body_size lifted from nginx's 1m default: pi inlines
+        # images as base64 and sends long-context prompts, both over 1m, and
+        # halogen imposed no cap. 0 = unlimited; crucible enforces its own
+        # ~256 MiB body limit and the upstream is loopback-only.
         extraConfig = ''
+          client_max_body_size 0;
           proxy_set_header Host localhost;
           proxy_http_version 1.1;
           proxy_set_header Connection "";

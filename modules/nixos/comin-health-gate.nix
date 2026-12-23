@@ -99,9 +99,13 @@ let
   # refuses to start until its pinned weights are on disk, so on a first deploy
   # the service is down for the whole background weight transfer -- the warmup
   # window (crucibleWarmupSec) must cover that, not just the model load.
+  # nginx must also be active: it is the edge presenting 8731 to clients and
+  # forwarding to crucible on loopback, so checking crucible alone would log
+  # "health gate OK" while every client is locked out if nginx failed to bind.
   crucibleCheck = lib.optionalString (hasCheck "crucible" && config.services.crucible.enable) ''
     i=0
     until ${pkgs.systemd}/bin/systemctl is-active --quiet crucible \
+        && ${pkgs.systemd}/bin/systemctl is-active --quiet nginx \
         && ${pkgs.curl}/bin/curl -fsS --max-time 10 -H 'Host: localhost' http://127.0.0.1:${toString config.services.crucible.port}/health >/dev/null; do
       if [ $i -ge ${toString config.cominGitOps.healthGate.crucibleWarmupSec} ]; then
         log "crucible not healthy after ${toString config.cominGitOps.healthGate.crucibleWarmupSec}s warmup (active + :${toString config.services.crucible.port} /health) — rolling back"

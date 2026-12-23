@@ -451,10 +451,10 @@ let
   piModels = {
     providers = {
       llm01-halogen = {
-        # Default is llm01's LAN address. The halogen API runs with
-        # `--network=host` and binds 0.0.0.0 on the published port, so any
-        # host on the LAN (or VPN) reaches it here. Override per machine via
-        # `pi.baseUrl` in that host's userOptions.nix.
+        # Default is llm01's LAN address. The endpoint is an nginx reverse
+        # proxy on llm01 (binds 0.0.0.0:8731, forwarding to crucible on
+        # loopback :8790), so any host on the LAN (or VPN) reaches it here.
+        # Override per machine via `pi.baseUrl` in that host's userOptions.nix.
         #
         # Two hosts override it, and they are the two coder workspace attributes:
         # `coder-workspace` (llm01 podman) points at `host.containers.internal`,
