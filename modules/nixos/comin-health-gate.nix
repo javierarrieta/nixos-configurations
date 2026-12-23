@@ -90,6 +90,28 @@ let
         done
       '';
 
+  # crucible: active + /health answering on the configured port. crucible's
+  # OpenAI-compatible endpoint is OpenAI-shaped, but the served id is set by
+  # services.crucible.modelName, so /health is the readiness signal. The curl
+  # carries an explicit Host header because crucible's DNS-rebind guard rejects
+  # requests whose Host is not in allowedHosts (loopback default); the gate runs
+  # on-host, so `localhost` is always allowed. Unlike halogen, crucible.service
+  # refuses to start until its pinned weights are on disk, so on a first deploy
+  # the service is down for the whole background weight transfer -- the warmup
+  # window (crucibleWarmupSec) must cover that, not just the model load.
+  crucibleCheck = lib.optionalString (hasCheck "crucible" && config.services.crucible.enable) ''
+    i=0
+    until ${pkgs.systemd}/bin/systemctl is-active --quiet crucible \
+        && ${pkgs.curl}/bin/curl -fsS --max-time 10 -H 'Host: localhost' http://127.0.0.1:${toString config.services.crucible.port}/health >/dev/null; do
+      if [ $i -ge ${toString config.cominGitOps.healthGate.crucibleWarmupSec} ]; then
+        log "crucible not healthy after ${toString config.cominGitOps.healthGate.crucibleWarmupSec}s warmup (active + :${toString config.services.crucible.port} /health) — rolling back"
+        rollback_and_suspend "crucible unhealthy"
+        exit 0
+      fi
+      ${pkgs.coreutils}/bin/sleep 10; i=$((i + 10))
+    done
+  '';
+
   # A switch that dies mid-activation (e.g. iscsid.socket refusing to start on
   # a stale node db, seen 2026-08-26 on k8s-node05) leaves home-manager files
   # updated while /run/current-system stays old; a later GC then deletes the
@@ -229,6 +251,7 @@ let
     ${routeCheck}
     ${k3sCheck}
     ${halogenFlashCheck}
+    ${crucibleCheck}
     ${iscsiCheck}
     ${currentSystemCheck}
 
