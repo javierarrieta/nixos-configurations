@@ -6,6 +6,7 @@
   nix-sweep,
   home-manager,
   halogen-flash,
+  crucible,
   ...
 }:
 {
@@ -27,6 +28,7 @@
     ../../modules/nixos/coder-host.nix
     ../../modules/nixos/openiscsi.nix
     halogen-flash.nixosModules.default
+    crucible.nixosModules.default
 
     # Users
     ../../common/users.nix
@@ -58,7 +60,7 @@
   cominGitOps.healthGate.enable = true;
   cominGitOps.healthGate.checks = [
     "current-system"
-    "halogen-flash"
+    "crucible"
   ];
   # The service answers /health only once the checkpoint is resident, and a
   # weight load takes minutes, so the gate waits rather than calling a healthy
@@ -70,6 +72,11 @@
   # docs/superpowers/specs/2026-10-15-zero-downtime-weights-bump-design.md §11 --
   # so it is now generous rather than tight, and retuning it is its own decision.
   cominGitOps.healthGate.halogenWarmupSec = 14400; # 4h
+  # crucible.service refuses to start until its pinned ~64 GB weights are on
+  # disk, so on a first deploy the service is down for the whole background
+  # transfer. 4h covers transfer + load; with pre-staged weights the gate
+  # converges in minutes and this stays a safe ceiling.
+  cominGitOps.healthGate.crucibleWarmupSec = 14400; # 4h
   coderHost.enable = true;
   # The built-in Coder provisioner runs in k3s and reaches llm01's Podman/helper
   # APIs from the LAN; restrict to the cluster network only.
@@ -145,6 +152,12 @@
   # Network
   networking.networkmanager.enable = true;
   networking.hostName = "llm01";
+  # The crucible nginx proxy presents 8731; halogen's module opened it
+  # unconditionally and disabling halogen removes that. NixOS's firewall is
+  # enabled by default (llm01 sets no explicit config), so this rule is
+  # load-bearing for the proxy to be reachable from the LAN; it is additive
+  # (merges with other modules' openFirewall contributions).
+  networking.firewall.allowedTCPPorts = [ 8731 ];
 
   # System packages (common set comes from system-packages module)
   systemPackages.extraPackages =
@@ -210,8 +223,12 @@
   # `llamaPkgs.vulkan` was also in systemPackages.extraPackages, so the
   # package stayed in the system closure even with the service off -- that is
   # why removal, not just leaving it disabled, was the point.
+  # Disabled for the crucible cutover (2026-12-23) but deliberately kept wired:
+  # reverting the generation restores halogen as the serving stack, and its
+  # weights stay on disk. Removal is a separate decision once crucible is
+  # proven. See docs/superpowers/specs/2026-12-23-crucible-cutover-llm01-design.md.
   services.halogenFlash = {
-    enable = true;
+    enable = false;
     # Rootless podman: the container runs as ollama. The uid pin below is NOT
     # cosmetic and must not be deleted -- the flake module derives the unit's
     # XDG_RUNTIME_DIR and a tmpfiles rule from `users.users.ollama.uid`, so a
@@ -313,6 +330,63 @@
     # cache branch count is set to match the same pi subagent fan-out.
     profiles."qwen4-35b-a3b-ht4".environment = {
       HALOGEN_CACHE_BRANCHES = "3";
+    };
+  };
+
+  # crucible (jaedync/crucible-strix-halo) serving Mistral 5 Nano, replacing
+  # halogen-flash. Binds loopback only; the nginx proxy below is the sole thing
+  # that presents 8731 to the network. Mutually exclusive with halogenFlash at
+  # eval time (the module asserts it), which is why halogen is disabled above.
+  services.crucible = {
+    enable = true;
+    # Rootless podman as the existing ollama user (uid 27002, groups render/
+    # video) -- the same user halogen runs as. It already satisfies crucible's
+    # rootless-user assertion (isSystemUser + uid + non-empty group), so no
+    # users.users change is needed.
+    user = "ollama";
+    # Image layers + unit $HOME on the big LUKS volume, not the 120G root disk.
+    podmanHome = "/opt/llm/crucible";
+    # Same base halogen uses; crucible keeps a versioned nemochonk/ tree under it
+    # (current -> versions/<rev>). Weight cache: /opt/llm/models/nemochonk.
+    modelsBaseDir = "/opt/llm/models";
+    modelProfile = "nemochonk"; # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
+    # Preserve the client-visible model id every pi/coder client sends.
+    modelName = "halogen-current";
+    # Loopback bind => no apiKeyFile. A routable bind would require one.
+    bindAddress = "127.0.0.1";
+    port = 8790; # upstream default; the proxy maps 8731 -> 8790
+    # Keep the weights textfile metric the cluster Prometheus already scrapes.
+    metricsTextfileDir = "/var/lib/node-exporter/textfiles";
+    download.enable = true; # background fetch of the pinned revision
+    pull.enable = true; # digest-pinned image pull unit
+  };
+
+  # Reverse proxy presenting the legacy client port 8731 -> crucible's loopback
+  # 8790. crucible's DNS-rebind guard (allowedHosts defaults to loopback names)
+  # rejects the client's original Host, so rewrite it to `localhost`. SSE
+  # streaming needs buffering off and long timeouts (model loads, long
+  # generations).
+  services.nginx = {
+    enable = true;
+    virtualHosts."llm01-crucible-proxy" = {
+      listen = [
+        {
+          addr = "0.0.0.0";
+          port = 8731;
+        }
+      ];
+      locations."/" = {
+        proxyPass = "http://127.0.0.1:8790";
+        extraConfig = ''
+          proxy_set_header Host localhost;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_buffering off;
+          proxy_request_buffering off;
+          proxy_read_timeout 1h;
+          proxy_send_timeout 1h;
+        '';
+      };
     };
   };
 
