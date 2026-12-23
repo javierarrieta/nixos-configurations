@@ -31,6 +31,15 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    # crucible-strix-halo (Strix Halo / gfx1151) inference server deployment
+    # module. Replaces halogen-flash as llm01's serving stack -- see
+    # docs/superpowers/specs/2026-12-23-crucible-cutover-llm01-design.md.
+    # halogen-flash is kept (disabled) as the rollback path.
+    crucible = {
+      url = "github:javierarrieta/crucible-strix-halo-flake";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     # herdr: terminal-native runtime for AI coding agents. Consumed from
     # herdr-nix, which wraps upstream's prebuilt per-platform release
     # binaries, rather than herdr's own source flake -- that one drags in
@@ -132,6 +141,7 @@
       nixos-wsl,
       codex-cli-nix,
       halogen-flash,
+      crucible,
       herdr-nix,
       caveman-skills,
       gitguardian-skills,
@@ -257,6 +267,7 @@
             comfyui-nix
             nix-sweep
             halogen-flash
+            crucible
             ;
         }
         // (mkExtraArgs "x86_64-linux");

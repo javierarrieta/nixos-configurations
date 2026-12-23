@@ -142,6 +142,26 @@
         "type": "github"
       }
     },
+    "crucible": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798050954,
+        "narHash": "sha256-bU+0z3d/lThoyucUvERpJYoa3Zl9f9oNqnqQ8p8m5Tw=",
+        "owner": "javierarrieta",
+        "repo": "crucible-strix-halo-flake",
+        "rev": "22217919cde8ff3a5b91c78ffd322e7314231c01",
+        "type": "github"
+      },
+      "original": {
+        "owner": "javierarrieta",
+        "repo": "crucible-strix-halo-flake",
+        "type": "github"
+      }
+    },
     "disko": {
       "inputs": {
         "nixpkgs": [
@@ -501,6 +521,7 @@
         "codex-cli-nix": "codex-cli-nix",
         "comfyui-nix": "comfyui-nix",
         "comin": "comin",
+        "crucible": "crucible",
         "disko": "disko",
         "domfiles-skills": "domfiles-skills",
         "egm-skills": "egm-skills",
