@@ -484,36 +484,39 @@ let
             name = "halogen-current (llm01)";
             contextWindow = 262144;
             maxTokens = 65536;
-            # The endpoint serves a reasoning model, but pi only exposes
-            # thinking levels when this flag is set: getSupportedThinkingLevels()
-            # returns ["off"] for a model without `reasoning`, so /thinking showed
-            # nothing else. `compat.supportsReasoningEffort` above only controls
-            # whether a reasoning_effort is sent at all -- it does not make the
-            # levels selectable.
+            # The endpoint serves a reasoning model (crucible / nemochonk,
+            # Mistral 5 Nano). pi only exposes thinking levels when `reasoning`
+            # is set: getSupportedThinkingLevels() returns ["off"] for a model
+            # without it, so /thinking showed nothing else.
+            # `compat.supportsReasoningEffort` only controls whether a
+            # reasoning_effort is sent at all -- it does not make the levels
+            # selectable.
             reasoning = true;
-            # The map does two jobs:
-            #   * `off -> "none"` -- the server's own value for no reasoning.
-            #     With no map pi sends no reasoning_effort when the level is
-            #     off, so the server default wins and "off" would still think.
-            #   * `xhigh`/`max` -- pi lists these two only when the map defines
-            #     them, and the server accepts both in its
-            #     `reasoning_effort_values` (["high","low","max","medium",
-            #     "minimal","none","xhigh"]). The other levels pass through
-            #     unmapped: pi's level names are already the server's names.
-            # Verified on Qwen4 (halogen-flash 0.23.6, /health
-            # reasoning_effort_default "high") on 2026-12-22: the names collapse
-            # to four byte-identical tiers -- {off,none}, {minimal,low},
-            # {medium,high} (the default), {xhigh,max} -- so `medium` and `high`
-            # are the same server behavior. See
-            # docs/superpowers/evidence/2026-12-22-halogen-qwen4-reasoning-effort-mapping.md.
+            # crucible's OpenAI-compatible API accepts reasoning_effort values
+            # {none, minimal, low, medium, high, xhigh, max} (upstream
+            # docs/SERVER.md "Supported request options"), and "without an
+            # explicit enable_thinking, a level turns thinking on and `none`
+            # turns it off" -- the same value set halogen served, so pi's level
+            # names pass through unchanged. The map still pins the levels that
+            # need it:
+            #   * `off -> "none"` -- crucible's value for no reasoning; without
+            #     it pi sends no reasoning_effort when off and the server
+            #     default (--default-thinking) would still think.
+            #   * `xhigh`/`max` -- pi lists these only when the map defines
+            #     them; crucible maps xhigh->max and accepts max.
+            # The engine-internal wire mapping (NEMOCHONK_DESIGN.md
+            # "off/none/minimal -> low") is a different layer from this HTTP
+            # request field; confirm against the live engine post-deploy that
+            # reasoning_effort "none" suppresses thinking.
             thinkingLevelMap = {
               off = "none";
               xhigh = "xhigh";
               max = "max";
             };
-            # llm01's halogen runs with HALOGEN_VISION_TOWER=1 (vision sidecar),
-            # so /v1 accepts image content parts. Without this pi treats the
-            # model as text-only and never attaches images.
+            # crucible's nemochonk (Mistral 5 Nano) is multimodal with the
+            # vision tower enabled by default -- upstream only disables it via
+            # --no-vision -- so /v1 accepts image content parts. Without this
+            # pi treats the model as text-only and never attaches images.
             input = [
               "text"
               "image"
