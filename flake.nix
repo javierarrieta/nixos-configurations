@@ -269,6 +269,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           comfyui-nix.nixosModules.default
           nix-sweep.nixosModules.default
@@ -288,6 +289,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -327,6 +329,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -345,6 +348,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -363,6 +367,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -381,6 +386,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -399,6 +405,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -417,6 +424,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -435,6 +443,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -453,6 +462,7 @@
           disko.nixosModules.disko
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -469,6 +479,7 @@
           ./hosts/k8s-pi01
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -483,6 +494,7 @@
         modules = [
           { nixpkgs.hostPlatform.system = "aarch64-linux"; }
           ./hosts/k8s-pi01/minimal-image.nix
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
         ];
       };
@@ -498,6 +510,7 @@
           ./hosts/k8s-pi02
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -512,6 +525,7 @@
         modules = [
           { nixpkgs.hostPlatform.system = "aarch64-linux"; }
           ./hosts/k8s-pi02/minimal-image.nix
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
         ];
       };
@@ -527,6 +541,7 @@
           ./hosts/k8s-pi03
           sops-nix.nixosModules.sops
           home-manager.nixosModules.home-manager
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
           nix-sweep.nixosModules.default
         ];
@@ -541,6 +556,7 @@
         modules = [
           { nixpkgs.hostPlatform.system = "aarch64-linux"; }
           ./hosts/k8s-pi03/minimal-image.nix
+          { nixpkgs.overlays = [ comin.overlays.default ]; }
           comin.nixosModules.comin
         ];
       };
