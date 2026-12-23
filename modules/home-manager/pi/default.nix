@@ -156,16 +156,125 @@ let
   #       OpenRouter routes on price by default, so an ordinary request is
   #       expected to land on the contributor endpoint, not the ZDR one.
   #
-  #       Enforcement is therefore a setting, not a property of the model id:
-  #       openrouter.ai/settings/privacy (per model group -- these two fall under
-  #       "All other models"), a guardrail, or `provider.zdr: true` per request.
-  #       pi does not send that parameter, so the account setting is the only lever
-  #       that reaches these. Until it is on, treat these two as unverified for
-  #       retention purposes even though the id resolves to a ZDR endpoint.
+  #       Enforcement is a setting, not a property of the model id. See
+  #       "Enabling ZDR" below before relying on either of these two.
   #
   #       Note also that the per-model endpoints API reports `data_policy: null`
   #       and `zdr: null` for both endpoints, so the ZDR endpoint list is the only
   #       machine-readable source -- the model record itself cannot tell you.
+  #
+  # HOW OPENROUTER CLASSIFIES DATA (three tiers, not two)
+  #
+  #   ZDR                 no routine storage of prompts or responses after
+  #                       processing; not trained on
+  #   Safety Retention    may retain prompts and responses from *any* request,
+  #                       flagged or not, solely to detect/investigate abuse;
+  #                       not trained on
+  #   Retention+Training  may be stored and used for training
+  #
+  # "Not trained on" and "not retained" are different properties, and a model can
+  # be the first without being the second. ZDR is the strictest tier. Reference:
+  # https://openrouter.ai/docs/guides/features/zdr
+  #
+  # ZDR is not "no storage at all", and two carve-outs are easy to miss:
+  #
+  #   * CSAM screening. The ZDR page carries a notice, still marked "planned"
+  #     when read on 2026-12-23, for a change dated 2026-10-27: OpenRouter will
+  #     screen ALL inference traffic, ZDR included, for CSAM in flight, and
+  #     flagged content may be retained for human review and legal preservation.
+  #     The notice says it does not permit general retention or training, but
+  #     "ZDR" as described there is not an absence-of-retention guarantee.
+  #   * Implicit prompt caching is not treated as retention, so endpoints that
+  #     cache in memory stay eligible under ZDR.
+  #
+  # AND IT DOES NOT COVER TOOLS. Verbatim: "ZDR enforcement only applies to
+  # provider routing for inference requests. It does not apply to plugins and
+  # tools you choose to enable, such as web search." That reaches this host
+  # directly -- pi-web-access is in the `packages` list below -- so a ZDR setting
+  # says nothing about where a web search query goes. One tool-level rule does
+  # exist: when ZDR is enforced, the Web Search and Web Fetch server tools and
+  # the Web Search plugin reject the Firecrawl engine.
+  #
+  # WHEN ZDR IS ENFORCED, you choose whether Safety Retention endpoints are also
+  # allowed, and that choice exists only for the two groups where such endpoints
+  # exist today: Google, and All other models. "Allow Safety Retention" admits
+  # them; "ZDR only" excludes them, and the docs warn "some models may be
+  # unavailable". Self-serve accounts default to Allow Safety Retention,
+  # enterprise to ZDR only. The two Mistral ids are on the ZDR endpoint list
+  # itself, so they stay eligible either way -- this setting is not what decides
+  # them. It is worth knowing anyway, because the Google half bites hard: from
+  # 2026-10-18 Google requires Safety Retention for Vertex-served models, so
+  # "ZDR only" makes most Google models unavailable.
+  #
+  # ENABLING ZDR IN OPENROUTER -- four levers, and they compose as an OR
+  #
+  #   1. Account, per model group. https://openrouter.ai/settings/privacy has its
+  #      own toggle for each of five groups: Anthropic (first-party only --
+  #      Bedrock and Vertex stay available), OpenAI (first-party only -- Azure
+  #      stays), Google (AI Studio only), SpaceXSI (non-ZDR endpoints removed,
+  #      the ZDR one stays), and "All other models" (everything else).
+  #      Both Mistral ids fall under "All other models", and the docs explicitly
+  #      recommend this group for exactly this situation: enforce ZDR there while
+  #      leaving first-party Anthropic/OpenAI/Google endpoints unrestricted. That
+  #      is the narrowest lever that covers these two, and it is why the account
+  #      route needs no repo change.
+  #   2. Guardrail, per API key. Fields `enforce_zdr_anthropic`,
+  #      `enforce_zdr_openai`, `enforce_zdr_google`, `enforce_zdr_xai`,
+  #      `enforce_zdr_other`, plus `allow_safety_retention_google` /
+  #      `allow_safety_retention_other`. A guardrail can only be stricter than
+  #      the account -- if the account is ZDR only, a guardrail cannot allow
+  #      Safety Retention. This is the right lever for a shared key: it pins the
+  #      policy to the credential rather than to the account. Note the legacy
+  #      `enforce_zdr` field is deprecated; its value is copied into whichever
+  #      per-group fields the request leaves unset, so set the per-group ones.
+  #   3. Per request: `provider.zdr: true` in the OpenRouter request body.
+  #   4. Per model in pi -- this one works, and it is the only lever that can be
+  #      declared in this repo. pi exposes OpenRouter's routing preferences as a
+  #      `compat` field on a model (docs/models-configuration.md: "Sent as the
+  #      provider field in the OpenRouter API request body"), and `zdr` is one of
+  #      its keys (dist/core/model-config.d.ts, `compat.openRouterRouting`). So:
+  #
+  #        compat.openRouterRouting = { zdr = true; };
+  #
+  #      on the openrouter model entry in `piModels.providers` would make every
+  #      request for that model ZDR-enforced. It is NOT set here. Two reasons, and
+  #      they are different in kind:
+  #
+  #      a. `openrouter` is a pi BUILT-IN provider, absent from this file's
+  #         `providers`. Reaching its models means declaring the provider here,
+  #         which means re-declaring `baseUrl` and an `apiKey` -- and the real key
+  #         lives in ~/.pi/agent/auth.json, deliberately outside git. Declaring a
+  #         provider to set one boolean would put a credential path in this repo.
+  #      b. Turning it on is a policy decision about where prompts go, and it is
+  #         the operator's to make, not a side effect of a picker change.
+  #
+  #      Lever 1 or 2 is therefore the recommended route: both apply to pi's
+  #      existing requests with no repo change and no credential in git.
+  #
+  #      Note the direction of travel: the per-request `zdr` parameter, and by
+  #      extension lever 4, can only turn enforcement ON. It cannot turn off an
+  #      account-wide or guardrail setting. So setting it is safe; unsetting it is
+  #      not something any request can do.
+  #
+  # CHECKING WHETHER A GIVEN ENDPOINT IS ZDR
+  #
+  #   curl https://openrouter.ai/api/v1/endpoints/zdr
+  #
+  # returns the public ZDR endpoint list (1196 rows on 2026-12-23). Match on
+  # `model_id` and check the `tag`: a model can appear under a ZDR tag and still
+  # serve a non-ZDR endpoint, which is exactly the mistral/zdr vs
+  # mistral/contributor situation above. Per-provider default policies are in the
+  # provider logging table
+  # (https://openrouter.ai/docs/guides/privacy/provider-logging).
+  #
+  # WHY THESE TWO ARE NOT IN piZdrRemoteModels
+  #
+  # Deliberate, as of 2026-12-23. They are in the picker because the operator asked
+  # for them, not because they are ZDR. piZdrRemoteModels is the retention
+  # assertion and the summariser boundary; putting an id there claims it was
+  # verified. These are ZDR-capable but not ZDR-enforced, so until lever 1 or 2 is
+  # turned on they do not belong in that list. Add them there once enforcement is
+  # actually on -- not before.
   #
   # Adding to this list needs no terms-reading; adding to piZdrRemoteModels does,
   # and the two decisions are independent.
