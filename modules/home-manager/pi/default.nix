@@ -65,13 +65,20 @@ let
   # package, and they leave this flag alone.
   piEnable = piCfg.enable or true;
 
-  # The only remote models allowed in pi's model list. `opencode-go` serves both
-  # zero-data-retention and retaining endpoints, and the catalog pi ships lists
-  # the retaining ones alongside them (measured 2026-12-02 with `pi --list-models
-  # opencode`: claude-haiku-5-5, gpt-6-luna, gemini-4-argon, grok-4.7 and about
-  # twenty more), so "use opencode-go" is not by itself a retention policy. These
-  # four are the endpoints the operator treats as ZDR; anything else has to be
-  # added here deliberately, by the person who reads the provider's terms.
+  # The retention assertion: the remote endpoints the operator has read the terms
+  # for and treats as zero-data-retention. `opencode-go` serves both ZDR and
+  # retaining endpoints, and the catalog pi ships lists the retaining ones
+  # alongside them (measured 2026-12-02 with `pi --list-models opencode:
+  # claude-haiku-5-5, gpt-6-luna, gemini-4-argon, grok-4.7 and about twenty
+  # more), so "use opencode-go" is not by itself a retention policy. Anything
+  # added here is a deliberate act by the person who reads the provider's terms.
+  #
+  # This list is what `scripts/pi-secret-guard-tests.sh` checks the compaction
+  # extension's SUMMARIZERS against, so it is a boundary for *background
+  # summarisation* whether or not the models also appear in the picker. Do not
+  # repurpose it as the picker scope: the two were merged until 2026-12-23 and
+  # that coupling made it impossible to change what the operator sees in /model
+  # without either editing a retention assertion or tripping the test.
   #
   # Design doc, including what this narrowing does not enforce:
   # docs/superpowers/specs/2026-12-02-pi-secret-provider-routing-design.md
@@ -80,6 +87,27 @@ let
     "opencode-go/kimi-k3.1-pro"
     "opencode-go/glm-5.3"
     "opencode-go/qwen4-max"
+  ];
+
+  # The remote models offered in the /model picker and the Ctrl+P cycle, on top of
+  # the derived local patterns. Replaced the previous `++ piZdrRemoteModels` on
+  # 2026-12-23 at the operator's request, which also restored the three models
+  # ~/.pi/agent/settings.json.pre-hm carried before the ZDR narrowing landed.
+  #
+  # These are a *preference*, not a retention claim. None of the three is in
+  # piZdrRemoteModels above, and the two `openrouter/` ids are not in
+  # OPENROUTER_ADMITTED in scripts/pi-secret-guard-tests.sh either -- that list
+  # bounds the compaction summariser, not this one, and nothing here has been
+  # checked against a provider's data-retention terms. Adding to this list needs
+  # no terms-reading; adding to piZdrRemoteModels does, and the two decisions are
+  # now independent.
+  #
+  # Scope only, and never a boundary: the picker toggles to `all` and reaches
+  # every endpoint pi can reach (see the enabledModels comment below).
+  piScopedRemoteModels = [
+    "opencode-go/deepseek-v4.1-flash"
+    "openrouter/mistralai/mistral-5-flash"
+    "openrouter/mistralai/mistral-5-nano"
   ];
 
   piSettings = {
@@ -96,7 +124,7 @@ let
       reserveTokens = 26214;
     };
     # Model whitelist: every self-hosted provider this flake declares, plus the
-    # ZDR remote models above. Everything else pi can reach leaves the /model
+    # scoped remote models above. Everything else pi can reach leaves the /model
     # list and the Ctrl+P cycle.
     #
     # The local half is derived, not copied: `builtins.attrNames piModels.providers`
@@ -108,12 +136,15 @@ let
     # This narrows, it does not enforce. `enabledModels` scopes startup selection
     # and cycling; the /model picker can still be toggled to show everything
     # (dist/modes/interactive/components/model-selector.js: `scope = "scoped" | "all"`).
-    # Nothing checks a remote model id against piZdrRemoteModels -- not this list
-    # and not ./extensions/sops-routing-guard.ts, which gates on the *provider* of
-    # the running model and only ever refuses a switch out of a tainted session. So
-    # the ZDR list is a scope, not a boundary: toggling the picker reaches every
-    # retaining endpoint, and an untainted session may use them. Recorded as such
-    # in the design doc's goal section.
+    # Nothing checks a remote model id against either remote list -- not
+    # piScopedRemoteModels, not piZdrRemoteModels, and not
+    # ./extensions/sops-routing-guard.ts, which gates on the *provider* of the
+    # running model and only ever refuses a switch out of a tainted session. So
+    # both are scopes, not boundaries: toggling the picker reaches every retaining
+    # endpoint, and an untainted session may use them. Recorded as such in the
+    # design doc's goal section. The one place a remote id *is* checked against a
+    # list is scripts/pi-secret-guard-tests.sh, and that bounds the compaction
+    # summariser's candidates -- a build-time check, not a runtime gate.
     #
     # pi writes this key itself when a model is saved as default with Ctrl+S
     # (core/agent-session.js appends the reference to enabledModels). settings.json
@@ -128,7 +159,7 @@ let
       map (name: "${name}/*") (
         builtins.filter (n: n != "typesafe") (builtins.attrNames piModels.providers)
       )
-      ++ piZdrRemoteModels
+      ++ piScopedRemoteModels
       # A host that needs one more remote model in the cycle adds it under
       # `pi.extraEnabledModels` in its userOptions.nix, as a considered exception
       # rather than by editing the whitelist here.
