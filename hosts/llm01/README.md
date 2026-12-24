@@ -169,39 +169,43 @@ sudo systemd-cryptenroll /dev/mapper/disk0-llm
 
 ## Serving Stack
 
-`halogen-flash-server` (`services.halogenFlash` in `configuration.nix`) is the
-inference server on this host: a ROCm container on the Strix Halo iGPU, image
-pinned by digest, weights pinned through the flake's `defaultWeightsRevision` so
-image and known-good model version move together in one reviewed PR.
+`crucible` (`services.crucible` in `configuration.nix`, from the
+`crucible-strix-halo-flake` module) is the inference server on this host. It
+runs profile `nemochonk` (Mistral 5 Nano) on the Strix Halo iGPU with pinned
+weights and a digest-pinned container image. Crucible binds loopback
+`127.0.0.1:8790`; an nginx reverse proxy listens on `0.0.0.0:8731` (the legacy
+client port), rewrites `Host` to `localhost` for crucible's DNS-rebind guard,
+and streams SSE without buffering. Clients keep using port `8731`.
 
-The llama.cpp stack that used to sit here was removed on 2026-09-30 —
-`modules/nixos/llama-cpp/` (agent + orphaned metrics), `hosts/llm01/llm-models.nix`,
-the `llama-cpp` flake input, and the `llama-cpp` health-gate check. Worth
-knowing why removal rather than leaving-it-disabled was the point:
-`llamaPkgs.vulkan` was listed in `systemPackages.extraPackages`, so the package
-stayed in the system closure even though `services.llamaCppAgent.enable` was
-commented out. Disabling the service never dropped the weight.
+`halogen-flash-server` (`services.halogenFlash`) is **disabled and kept wired**
+(flake input, module import, config and weights on disk) as the one-revert
+rollback path. Reverting the generation restores halogen; the two stacks are
+mutually exclusive at eval time because they share the host's iGPU/GTT pool.
 
-Cluster-side monitoring deliberately kept its `llamacpp:*` metric names: halogen
-emits them as a llama.cpp compatibility shim, so the Grafana AMD GPU dashboard
-and `llm-alerts.yaml` in `k8s-casa` work unchanged. Do not "clean those up".
+`llama.cpp` was removed on 2026-09-30 (`modules/nixos/llama-cpp/`, old metrics,
+flake input and health-gate check). It is not coming back; the remaining
+`llamacpp:*` cluster-side metrics were halogen's compatibility shim and stop
+updating while halogen is disabled. Crucible publishes its weight-sync state as
+`crucible_weights_*` through the node-exporter textfile collector; cleaning the
+retired halogen/Llama.cpp scrape entries in `k8s-casa` is a separate follow-up.
 
 ### Model IDs and profile switches
 
-`modelProfile` selects the loaded model, and `HALOGEN_MODEL_ID` (set to
-`halogen-current`) is the stable ID clients should send. Upstream treats
-`HALOGEN_MODEL_ID` as an advertised label, not the only accepted routing key:
+`modelName = "halogen-current"` is the stable client-facing ID. pi, the coder
+workspace providers, and the titan forward-auth route all send it. Crucible
+serves that base ID (and its mode suffixes), plus the family alias `nemochonk`
+and the compatibility alias `crucible`.
 
-- `/v1/models`, `/health`, and completion responses report `halogen-current`.
-- The loaded profile's canonical ID is still accepted. While `qwen4-35b-a3b-ht4`
-  is loaded, requests naming `halogen-qwen4-35b-a3b` work.
-- A request naming another known halogen model that is not loaded — for example
-  `halogen-qwen3.8-flash-next` while Qwen4 is loaded — gets `404 model_not_found`.
-- An arbitrary unknown model name is still answered.
+**Known compatibility caveat:** crucible rejects unknown model IDs with HTTP
+`404 model_not_found`, whereas halogen answered arbitrary unknown names and
+also accepted its old canonical IDs such as `halogen-qwen4-35b-a3b`. Those old
+canonical IDs are not aliases after this cutover. Every client must therefore
+send `halogen-current`; pi and its public provider already do. Out-of-repo
+clients and settings (Sure, the rspamd GPT filter, Open WebUI, Investing Agent,
+Hermes, and anything else holding a model ID) must be checked against this
+before switching profiles or rolling back.
 
-The practical consequence: a client left on a profile's canonical ID keeps
-working until that profile is replaced, then fails with 404. Before changing
-`modelProfile`, confirm every client sends `halogen-current`. pi and its public
-provider already do; external clients and out-of-repo settings still need
-checking (Sure, the rspamd GPT filter, Open WebUI, Investing Agent, Hermes, and
-anything else holding a model ID).
+`modelProfile` selects the loaded model; changing it does not require client
+changes while `modelName` stays `halogen-current`. Before changing the profile,
+confirm every client sends `halogen-current` and verify `/v1/models` and
+`/health` after the deploy.

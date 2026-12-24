@@ -379,7 +379,7 @@
         }
       ];
       locations."/" = {
-        proxyPass = "http://127.0.0.1:8790";
+        proxyPass = "http://127.0.0.1:${toString config.services.crucible.port}";
         # client_max_body_size lifted from nginx's 1m default: pi inlines
         # images as base64 and sends long-context prompts, both over 1m, and
         # halogen imposed no cap. 0 = unlimited; crucible enforces its own

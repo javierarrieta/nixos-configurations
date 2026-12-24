@@ -503,7 +503,7 @@ let
             #     it pi sends no reasoning_effort when off and the server
             #     default (--default-thinking) would still think.
             #   * `xhigh`/`max` -- pi lists these only when the map defines
-            #     them; crucible maps xhigh->max and accepts max.
+            #     them; crucible accepts both and maps high/max to xhigh.
             # The engine-internal wire mapping (NEMOCHONK_DESIGN.md
             # "off/none/minimal -> low") is a different layer from this HTTP
             # request field; confirm against the live engine post-deploy that
