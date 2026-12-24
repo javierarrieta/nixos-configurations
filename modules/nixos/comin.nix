@@ -157,6 +157,7 @@ in
               "k3s"
               "current-system"
               "halogen-flash"
+              "crucible"
               "iscsi"
             ]
           );
@@ -166,7 +167,7 @@ in
             "current-system"
             "iscsi"
           ];
-          description = "Health checks to run in the post-deployment gate. k3s hosts check route+k3s+current-system (+iscsi where openiscsi.enable); llm01 checks current-system+halogen-flash.";
+          description = "Health checks to run in the post-deployment gate. k3s hosts check route+k3s+current-system (+iscsi where openiscsi.enable); llm01 checks current-system+crucible.";
         };
         halogenWarmupSec = lib.mkOption {
           type = lib.types.int;
@@ -181,6 +182,20 @@ in
             not the transfer. Hosts on slow storage should still raise it above
             their worst-case load time, or the gate rolls back a deploy that is
             merely still loading.
+          '';
+        };
+        crucibleWarmupSec = lib.mkOption {
+          type = lib.types.int;
+          default = 1800;
+          description = ''
+            How long the crucible check tolerates the service being unhealthy
+            before rolling back. Unlike halogen, crucible.service refuses to
+            start until its pinned weights are on disk, so on a first deploy
+            (weights not yet fetched) this window must cover the background
+            ~64 GB transfer plus the model load, not just the load. A host
+            that pre-stages the weights only needs the load window; raise it
+            on hosts that fetch at deploy time, or the gate rolls back a deploy
+            that is merely still downloading.
           '';
         };
       };
