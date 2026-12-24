@@ -2160,6 +2160,62 @@ console.log("\ndetector: load-time gate and the scan log");
 	);
 }
 
+console.log("\ndetector: path-shaped output is not an entropy hit");
+{
+	// The old entropy run included `/`, so an ordinary find listing became one
+	// high-entropy run per line. Keep every path component below the run length:
+	// the false positive comes from joining components, not from a secret component.
+	const paths = Array.from(
+		{ length: 19 },
+		(_, i) => `/tmp/pi-github-repos/runtime-ojB8HR/packages/core/source/file${i}`,
+	).join("\n");
+	const h = detectorHarness(REMOTE);
+	await h.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	const patch = await h.result("read", textBlock(paths));
+	check(
+		"long filesystem paths produce no entropy hits",
+		lastScan(h).data.hit === null && lastScan(h).data.hits === 0,
+		JSON.stringify(lastScan(h)),
+	);
+	check(
+		"path-only output is left intact and does not taint the session",
+		patch === undefined && !sessionTaint(h.ctx).tainted && entriesOf(h, "secret-routing.taint").length === 0,
+		JSON.stringify({ patch, taint: sessionTaint(h.ctx) }),
+	);
+	check(
+		"path-only output does not cause an adjudication",
+		h.classifierCalls().length === 0 && entriesOf(h, "secret-routing.adjudicate").length === 0,
+		JSON.stringify({ calls: h.classifierCalls().length, adjudications: entriesOf(h, "secret-routing.adjudicate") }),
+	);
+
+	// Do not fix the false positive by disabling entropy detection: a run without
+	// path separators still has to reach the classifier.
+	const control = detectorHarness(REMOTE);
+	await control.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	control.setClassifier(CLASSIFIER, classifiedClean());
+	const controlPatch = await control.result("read", textBlock("aB3dF6hJ9kL2mN5pQ8rS1tU4vW7xY0z9"));
+	check(
+		"a non-path high-entropy run still triggers adjudication",
+		lastScan(control).data.hit === "high-entropy" && control.classifierCalls().length === 1 && controlPatch === undefined,
+		JSON.stringify({ scan: lastScan(control), calls: control.classifierCalls().length, patch: controlPatch }),
+	);
+
+	// Nor by dropping `/` from the alphabet: it is a standard-base64 character too.
+	// A 32-byte value whose slash splits the run into parts under 32 chars still
+	// has to reach the classifier.
+	const b64 = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 53 + 17) % 256)).toString("base64");
+	const slash = detectorHarness(REMOTE);
+	await slash.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	slash.setClassifier(CLASSIFIER, classifiedClean());
+	const slashPatch = await slash.result("read", textBlock(b64));
+	check(
+		"a base64 run containing a slash still triggers adjudication",
+		b64.includes("/") && lastScan(slash).data.hit === "high-entropy" && slash.classifierCalls().length === 1 && slashPatch === undefined,
+		JSON.stringify({ b64, scan: lastScan(slash), calls: slash.classifierCalls().length, patch: slashPatch }),
+	);
+}
+
 console.log("\ndetector: a classifier that cannot answer (assertion 1)");
 {
 	// 2026-12-02 behaviour: the content passes, nothing is tainted, and the operator is
@@ -3099,7 +3155,7 @@ console.log("\nscan-log-report: the reader computes §2b over what the detector 
 	// one side or the other, and a member removed from `CREDENTIAL_SIGNALS` fails because it is in
 	// neither.
 	const NON_CREDENTIAL_SIGNALS = {
-		"password-assignment": "assignment-shaped: fires on `password = ENC[...]` and on prose",
+		"password-assignment": "assignment-shaped: fires on a password assignment using ciphertext and on prose",
 		passwd: "matches prose such as /etc/passwd and password-policy text",
 		"token-assignment": "assignment-shaped: fires on `token = ENC[...]` and on prose",
 		"secret-assignment": "assignment-shaped: fires on `secret = ENC[...]` and on prose",
