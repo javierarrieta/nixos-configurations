@@ -74,8 +74,10 @@
   cominGitOps.healthGate.halogenWarmupSec = 14400; # 4h
   # crucible.service refuses to start until its pinned ~64 GB weights are on
   # disk, so on a first deploy the service is down for the whole background
-  # transfer. 4h covers transfer + load; with pre-staged weights the gate
-  # converges in minutes and this stays a safe ceiling.
+  # transfer. 4h covers transfer + load; with pre-staged weights a successful
+  # start converges in minutes and this stays a safe ceiling. A startup
+  # failure (bad flag or allocation error) waits out the full 4h before the
+  # gate rolls back, not minutes.
   cominGitOps.healthGate.crucibleWarmupSec = 14400; # 4h
   coderHost.enable = true;
   # The built-in Coder provisioner runs in k3s and reaches llm01's Podman/helper
@@ -362,6 +364,26 @@
     metricsTextfileDir = "/var/lib/node-exporter/textfiles";
     download.enable = true; # background fetch of the pinned revision
     pull.enable = true; # digest-pinned image pull unit
+    # Upstream's nemochonk profile pins `--streams 4 --ctx 262144`. Serve 8
+    # concurrent slots at a 384k window (384 * 1024 = 393216 tokens). A --ctx
+    # above 262144 makes the server imply CRUCIBLE_ROPE_MODE=auto:2: requests
+    # within 262144 positions stay plain, longer ones use YaRN factor 2.
+    # This assignment replaces, not extends, the upstream mkDefault list, so
+    # re-check it and restore any newly added upstream flags on every crucible
+    # flake bump. `--conversation-cache-mib 3072` because a full 384k host
+    # snapshot is ~2.39 GiB, larger than the 2048 MiB default, so deep
+    # follow-up turns would otherwise miss the cache and re-prefill every turn.
+    # 8 full 384k slots need 48 dynamic KV segments (~18.9 GiB) on top of
+    # ~69 GiB fixed and the ~3 GiB cache (~91 GiB total), which fits llm01's
+    # ~112-120 GiB GTT with headroom.
+    profiles.nemochonk.serveArgs = [
+      "--streams"
+      "8"
+      "--ctx"
+      "393216"
+      "--conversation-cache-mib"
+      "3072"
+    ];
   };
 
   # Reverse proxy presenting the legacy client port 8731 -> crucible's loopback

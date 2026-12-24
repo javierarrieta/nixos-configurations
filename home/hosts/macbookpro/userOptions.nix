@@ -88,8 +88,9 @@
         # attach images the model cannot read, and the only fix is editing these
         # four numbers. That is the whole cost of the alias, and it is why they are
         # measured rather than guessed. The same reasoning covers
-        # compaction.reserveTokens (26214, global, modules/home-manager/pi/default.nix):
-        # harmless against 1M, and it would not be against 65k.
+        # compaction.reserveTokens (39321, global, modules/home-manager/pi/default.nix):
+        # harmless against 1M, and it would not be against 65k (39321 is ~60.5%
+        # of a 65,000-token window).
         #
         # maxTokens is the OUTPUT cap and stays well under the context, because the
         # prompt has to fit in what is left.
