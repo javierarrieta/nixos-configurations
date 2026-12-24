@@ -137,7 +137,8 @@
  * CHUNKED LOCAL SUMMARIZATION. A tainted session selected on a 1M-context remote
  * model can leave a summarization input larger than any local candidate's window.
  * Measured 2026-12-15: a 957k-token context serialized to 318,313 tokens -- halogen's
- * native window is 262,144 -- so the only local summarizer 400'd before reading a
+ * native window was 262,144 then (now declared 393,216) -- so the only local
+ * summarizer 400'd before reading a
  * message, the taint rule cancelled (correctly), and the session was stuck: /compact
  * could never succeed while the context kept growing. So when the serialized input
  * does not fit a candidate's window, that candidate is called once per chunk. Each

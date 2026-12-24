@@ -295,9 +295,11 @@ let
     defaultThinkingLevel = "high";
     compaction = {
       enabled = true;
-      # Compaction triggers at contextWindow - reserveTokens. 39321 reserves 10%
-      # of the crucible (nemochonk) model's 393216-token window, so compaction
-      # starts at 90%. The old 26214 was 10% of the 262144-token window.
+      # Compaction triggers at contextWindow - reserveTokens. This is a global
+      # pi setting applied to every model/provider on every host importing this
+      # module, not a per-model value. 39321 reserves 10% of the crucible
+      # (nemochonk) 393216-token window, so compaction starts at 90%; the old
+      # 26214 was 10% of the 262144-token window.
       reserveTokens = 39321;
     };
     # Model whitelist: every self-hosted provider this flake declares, plus the

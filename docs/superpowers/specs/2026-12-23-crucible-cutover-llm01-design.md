@@ -118,7 +118,7 @@ halogen's module opened `8731` unconditionally; crucible's `openFirewall` defaul
 - Add `cominGitOps.healthGate.crucibleWarmupSec` (generous default — §6.1). The existing `halogenWarmupSec` stays; with halogen disabled its check is inert.
 
 ### 5.5 pi client — `modules/home-manager/pi/default.nix`
-The `llm01-halogen` provider block (and the derived `llm01-halogen-public`) keeps `baseUrl`, `apiKey = "dummy"`, model `id = "halogen-current"`, `contextWindow = 262144` (matches nemochonk's `--ctx 262144`), `input = [ "text" "image" ]` (vision on by default), `reasoning = true`, `supportsReasoningEffort = true`.
+The `llm01-halogen` provider block (and the derived `llm01-halogen-public`) initially kept `baseUrl`, `apiKey = "dummy"`, model `id = "halogen-current"`, `contextWindow = 262144` (matched nemochonk's `--ctx 262144`), `input = [ "text" "image" ]` (vision on by default), `reasoning = true`, `supportsReasoningEffort = true`. The 2026-12-24 384k serving update (PR #245) raised crucible's `nemochonk` profile to `--streams 8 --ctx 393216 --conversation-cache-mib 3072`, and pi's `halogen-current` model to `contextWindow = 393216` with global `compaction.reserveTokens = 39321` (10% of the new window).
 - The change is `thinkingLevelMap`: re-point it from halogen's value set (`["high","low","max","medium","minimal","none","xhigh"]`) to crucible's (`low`/`high`/`max` + OpenAI-word mapping). The map must emit values crucible accepts and must keep pi's `off` level behaving as "no thinking" — see the open semantic in §11.
 - Update the stale comment that cites halogen's `reasoning_effort_values` and the Qwen4 evidence file.
 
