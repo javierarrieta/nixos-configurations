@@ -165,9 +165,9 @@ const VETO_SIGNALS: Array<{ re: RegExp; signal: string }> = [
 const CERTIFICATE = /-----BEGIN CERTIFICATE-----/;
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/;
 
-/** Long base64/hex-looking runs, for the entropy check. A slash is a path separator,
- * not part of an entropy run: including it turns ordinary path listings into hits. */
-const ENTROPY_RUN = /[A-Za-z0-9+=_-]{32,}/;
+/** Long base64/hex-looking runs, for the entropy check. A slash is both a path
+ * separator and a standard-base64 character; `isEntropyHit` decides between them. */
+const ENTROPY_RUN = /[A-Za-z0-9+/=_-]{32,}/;
 /** 4.0 bits per character is high for base64 of prose or a hash, low for random key material. */
 const ENTROPY_THRESHOLD = 4.0;
 
@@ -236,6 +236,20 @@ function entropy(value: string): number {
 }
 
 /**
+ * Whether a candidate run is high-entropy enough to be a hit.
+ *
+ * A path listing joins several low-entropy components with `/` into one long run, so
+ * slashes split the candidate. But `/` is also standard-base64 alphabet: a base64
+ * value that contains one still hits when a component is itself high-entropy, or the
+ * full run carries base64 markers (`+`/`=`) and is high-entropy overall.
+ */
+function isEntropyHit(run: string): boolean {
+	if (!run.includes("/")) return entropy(run) >= ENTROPY_THRESHOLD;
+	if (run.split("/").some((part) => entropy(part) >= ENTROPY_THRESHOLD)) return true;
+	return /[+=]/.test(run) && entropy(run) >= ENTROPY_THRESHOLD;
+}
+
+/**
  * Scan one gated result's text.
  *
  * Vetoes win over hits for the same text: an `ENC[...]` blob in a file that also
@@ -273,7 +287,7 @@ function collectHits(text: string): Hit[] {
 	}
 	for (const match of text.matchAll(new RegExp(ENTROPY_RUN.source, "g"))) {
 		const run = match[0];
-		if (entropy(run) >= ENTROPY_THRESHOLD) {
+		if (isEntropyHit(run)) {
 			hits.push({ index: match.index ?? 0, length: run.length, signal: "high-entropy" });
 		}
 	}

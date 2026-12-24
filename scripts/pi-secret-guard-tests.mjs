@@ -2200,6 +2200,20 @@ console.log("\ndetector: path-shaped output is not an entropy hit");
 		lastScan(control).data.hit === "high-entropy" && control.classifierCalls().length === 1 && controlPatch === undefined,
 		JSON.stringify({ scan: lastScan(control), calls: control.classifierCalls().length, patch: controlPatch }),
 	);
+
+	// Nor by dropping `/` from the alphabet: it is a standard-base64 character too.
+	// A 32-byte value whose slash splits the run into parts under 32 chars still
+	// has to reach the classifier.
+	const b64 = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 53 + 17) % 256)).toString("base64");
+	const slash = detectorHarness(REMOTE);
+	await slash.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	slash.setClassifier(CLASSIFIER, classifiedClean());
+	const slashPatch = await slash.result("read", textBlock(b64));
+	check(
+		"a base64 run containing a slash still triggers adjudication",
+		b64.includes("/") && lastScan(slash).data.hit === "high-entropy" && slash.classifierCalls().length === 1 && slashPatch === undefined,
+		JSON.stringify({ b64, scan: lastScan(slash), calls: slash.classifierCalls().length, patch: slashPatch }),
+	);
 }
 
 console.log("\ndetector: a classifier that cannot answer (assertion 1)");
