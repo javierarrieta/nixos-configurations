@@ -12,6 +12,7 @@
 | Qwen3.5-4B | 4B | Q4_K_M | 80000 | q8_0/q8_0 | 256 | no | 1024 | `c8a0313` |
 | Halogen-Flash (Qwen3.8-Flash-Next) | flash-attn Next arch (non-GGUF) | — | — | — (n/a) | — (n/a) | no | — | halogen-flash-server 0.6.3 |
 | Halogen-Flash (Qwen4-35B-A3B-HT4) | 35B (3B active MoE, non-GGUF) | — (native hgn) | 262144 | bf16 (524288 pool) | — (n/a) | no | — | halogen-flash-server 0.23.6 (`8aea499`) |
+| Crucible (Mistral 5 Nano / NemoChonk-Nano-95B-A7B) | 95B (A7B, non-GGUF) | — (packed native) | 262144 | — (n/a) | — (n/a) | built-in vision tower | — | crucible 0.55.0 (`74b8fd1`) |
 
 ## Cache Benchmark Results (2-turn, 8k target tokens)
 
@@ -36,6 +37,7 @@
 | 2026-09-01 | Qwen3.8-27B Q4_K_M | `c8a0313` | 65.2s | 85.9s | 0.7 | 82.6ms |
 | 2026-09-14 | Halogen-Flash (Qwen3.8-Flash-Next) | — | 1.86s | 1.97s | 25.5 | 36.3ms |
 | 2026-12-20 | Halogen-Flash (Qwen4-35B-A3B-HT4) | `8aea499` | 0.37s | 0.38s | 107.0 | 0.06ms* |
+| 2026-12-24 | Crucible (Mistral 5 Nano / nemochonk) | `74b8fd1` | 0.62s | 2.40s | 58.8 | 0.06ms* |
 
 ## Key Findings
 
@@ -51,3 +53,4 @@
 
 6. **Halogen-Flash (2026-09-14)** is not benchmarkable in the Cache table above: `halogen-flash-server` returns only `prompt_tokens`/`completion_tokens`/`total_tokens` — no llama.cpp `timings` (`prompt_ms`, `cache_n`), so prefill tok/s and cache-retention cannot be derived. Its prefix-cache benefit is visible only via TTFT (cold 6.7 s vs warm 83 ms on a repeat). Agent-mode results are in `2026-09-14-halogen-flash-benchmark.md`.
 7. **Halogen-Flash Qwen4 (2026-12-20)** keeps prefix caching and is much faster than the Qwen3.8 profile at matched context: hit TTFT p50 0.37 s vs 1.86 s, miss TTFT p50 1.82 s vs 7.32 s, effective tps p50 107.0 vs 25.5. The per-token latency p50 (`*`) is ~0.06 ms because server 0.23.6 emits many SSE chunks in back-to-back bursts; p95 is ~34 ms. Full results: `2026-12-20-halogen-qwen4-benchmark.md`.
+8. **Crucible Nemochonk (2026-12-24)** retains prefix caching: hit TTFT p50 0.62 s (warm round-open 44–47 ms; cold first turn 4.55 s), miss TTFT p50 3.06 s, effective tps p50 58.8 hit / 27.5 miss. It is slower than Qwen4 (~1.7× TTFT, ~0.55× effective tps) and faster than Qwen3.8-Flash-Next (~3× faster hit TTFT) at similar context. Full results: `2026-12-24-crucible-nemochonk-benchmark.md`; quality results: `2026-12-24-crucible-nemochonk-quality-benchmark.md`.
