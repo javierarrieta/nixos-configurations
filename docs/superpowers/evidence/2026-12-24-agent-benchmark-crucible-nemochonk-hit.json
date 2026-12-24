@@ -1,0 +1,20 @@
+{
+  "model": "openai://halogen-current",
+  "rounds": 5,
+  "turns_per_round": 5,
+  "cache_mode": "hit",
+  "context_size_target": 80000,
+  "context_tokens_mean": 7745.68,
+  "context_tokens_max": 9541,
+  "ttft_p50_ms": 622.8276329347864,
+  "ttft_p95_ms": 2399.0871889982373,
+  "ttft_mean_ms": 756.1559500871226,
+  "total_p50_ms": 2158.167749061249,
+  "total_p95_ms": 4943.709660088643,
+  "total_mean_ms": 2328.1454740511253,
+  "effective_tps_p50": 58.846213439730036,
+  "effective_tps_p95": 91.68848794303786,
+  "effective_tps_mean": 61.3356250743161,
+  "token_latency_p50_ms": 0.05795201286673546,
+  "token_latency_p95_ms": 29.872754006646574
+}
