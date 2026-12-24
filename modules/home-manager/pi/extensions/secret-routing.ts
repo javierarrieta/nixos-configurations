@@ -165,8 +165,9 @@ const VETO_SIGNALS: Array<{ re: RegExp; signal: string }> = [
 const CERTIFICATE = /-----BEGIN CERTIFICATE-----/;
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/;
 
-/** Long base64/hex-looking runs, for the entropy check. */
-const ENTROPY_RUN = /[A-Za-z0-9+/=_-]{32,}/;
+/** Long base64/hex-looking runs, for the entropy check. A slash is a path separator,
+ * not part of an entropy run: including it turns ordinary path listings into hits. */
+const ENTROPY_RUN = /[A-Za-z0-9+=_-]{32,}/;
 /** 4.0 bits per character is high for base64 of prose or a hash, low for random key material. */
 const ENTROPY_THRESHOLD = 4.0;
 
