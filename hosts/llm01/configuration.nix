@@ -491,6 +491,10 @@
         "localhost:${toString config.services.jev.proxyPort}" 1;
         "127.0.0.1" 1;
         "127.0.0.1:${toString config.services.jev.proxyPort}" 1;
+        # The titan k8s workspace cannot resolve llm01.casa.arrieta and uses
+        # the LAN address for its classifier route.
+        "192.168.0.29" 1;
+        "192.168.0.29:${toString config.services.jev.proxyPort}" 1;
         "llm01.casa.arrieta" 1;
         "llm01.casa.arrieta:${toString config.services.jev.proxyPort}" 1;
       }
