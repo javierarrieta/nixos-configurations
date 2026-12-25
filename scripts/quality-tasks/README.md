@@ -27,6 +27,19 @@ mirror real failures you care about; check that the prompt states the exact API
 the hidden tests exercise, otherwise the grader is measuring guessing rather
 than model quality.
 
+## Standardized suite: BigCodeBench-Hard
+
+The hand-authored tasks above are useful for targeted regressions, but they
+saturate (16/22 are ceiling tasks). For a standard, externally comparable
+suite use **BigCodeBench-Hard** through
+`scripts/import-bigcodebench-hard.py`: it materializes the pinned
+`bigcode/bigcodebench-hard` dataset into the same task layout, with canonical
+prompts/tests/reference solutions unchanged and grading via BigCodeBench's own
+`untrusted_check()`. It is stored outside this repo by default
+(`~/.cache/qbench/quality-tasks-bcb-hard`). See
+`scripts/bigcodebench-hard/README.md` for setup, the 146/148 validated subset,
+and the exact fish commands.
+
 ## Running a paired comparison
 
 Only one halogen profile is loaded on llm01 at a time, so run each arm against
