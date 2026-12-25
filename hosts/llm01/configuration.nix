@@ -167,7 +167,8 @@
   # declarations, including SSH/Comin, 2376/2377, and 9100, remain separate.
   networking.firewall.allowedTCPPorts = [
     8731
-  ] ++ lib.optionals config.services.jev.proxyEnable [
+  ]
+  ++ lib.optionals config.services.jev.proxyEnable [
     config.services.jev.proxyPort
   ];
 

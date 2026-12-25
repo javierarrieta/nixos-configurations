@@ -10,14 +10,18 @@ let
   rootless = cfg.user != "root";
   userConfigured = builtins.hasAttr cfg.user config.users.users;
   userEntry =
-    if userConfigured then config.users.users.${cfg.user}
-    else { uid = 0; group = ""; };
+    if userConfigured then
+      config.users.users.${cfg.user}
+    else
+      {
+        uid = 0;
+        group = "";
+      };
   jevUser = if userConfigured then config.users.users.${cfg.user} else { };
   jevSubUidRanges = if userConfigured then jevUser.subUidRanges else [ ];
   jevSubGidRanges = if userConfigured then jevUser.subGidRanges else [ ];
 
-  podmanPkg =
-    if rootless then config.virtualisation.podman.package else pkgs.podman;
+  podmanPkg = if rootless then config.virtualisation.podman.package else pkgs.podman;
   jevPackage = pkgs.callPackage ../../pkgs/jev { };
   image = "docker.io/library/debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c";
 
@@ -95,14 +99,16 @@ in
         message = "services.jev.podmanHome must be an absolute path other than / for a rootless user.";
       }
       {
-        assertion = !rootless || (
-          userConfigured &&
-          jevUser.autoSubUidGidRange == false &&
-          builtins.length jevSubUidRanges == 1 &&
-          builtins.length jevSubGidRanges == 1 &&
-          (builtins.head jevSubUidRanges).count == 65536 &&
-          (builtins.head jevSubGidRanges).count == 65536
-        );
+        assertion =
+          !rootless
+          || (
+            userConfigured
+            && jevUser.autoSubUidGidRange == false
+            && builtins.length jevSubUidRanges == 1
+            && builtins.length jevSubGidRanges == 1
+            && (builtins.head jevSubUidRanges).count == 65536
+            && (builtins.head jevSubGidRanges).count == 65536
+          );
         message = "Jev requires autoSubUidGidRange = false and exactly one explicit 65536-entry UID and GID range for the rootless user.";
       }
       {
