@@ -255,6 +255,11 @@ let
       current=$(${pkgs.coreutils}/bin/readlink /run/current-system)
       prev=$(${config.services.comin.package}/bin/comin status --json 2>/dev/null \
         | ${pkgs.jq}/bin/jq -r --arg cur "$current" '[.store.deployments[] | select(.status == "done" and .generation.out_path != $cur) | .generation.out_path] | .[0] // empty' 2>/dev/null)
+      # Clean up the newly-attempted Jev container BEFORE any rollback switch:
+      # the previous generation may itself enable Jev, and its switch starts
+      # jev.service. Running cleanup after the switch would stop the service
+      # and remove the container the rolled-back generation just started.
+      ${jevCleanup}
       if [ -n "$prev" ] && [ "$prev" != "$current" ] && [ -x "$prev/bin/switch-to-configuration" ]; then
         log "rolling back to $prev ($reason)"
         ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system-profiles/comin --set "$prev"
@@ -268,7 +273,6 @@ let
       else
         log "no previous generation to roll back to ($reason)"
       fi
-      ${jevCleanup}
       ${config.services.comin.package}/bin/comin suspend
     }
 
