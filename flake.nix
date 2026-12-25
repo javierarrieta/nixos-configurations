@@ -207,14 +207,22 @@
           pkgs = import nixpkgs {
             inherit system;
             # bun is unfree (source-available license); pin it to 1.4.0 via the
-            # overlay below and allow only that package through, leaving other
-            # unfree packages gated.
-            config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) [ "bun" ];
+            # overlay below. fermion-research bundles the non-free Fermion
+            # Community License 1.1 runtime. Allow only these two through,
+            # leaving other unfree packages gated.
+            config.allowUnfreePredicate =
+              pkg:
+              builtins.elem (nixpkgs.lib.getName pkg) [
+                "bun"
+                "fermion-research"
+              ];
             overlays = [
               (import ./home/bun-overlay.nix { }).overlays.default
               # Apple Silicon macOS only; see pkgs/rec/default.nix for why the
               # overlay is safe to leave applied on the Linux hosts.
               (import ./pkgs/rec/overlay.nix)
+              # Apple Silicon macOS only; see pkgs/fermion/default.nix.
+              (import ./pkgs/fermion/overlay.nix)
             ];
           };
           modules = [ ./home/hosts/${hostname}/home.nix ];
@@ -601,6 +609,13 @@
       # Quoted because `rec` is a reserved word in Nix; the attribute is still
       # reached as `nix run .#rec`.
       packages.aarch64-darwin."rec" = nixpkgs.legacyPackages.aarch64-darwin.callPackage ./pkgs/rec { };
+
+      # The same ./pkgs/fermion the MacBook home configs install through the
+      # overlay, called directly here for `nix run .#fermion`. aarch64-darwin
+      # only: the bundled runtime is Apple Silicon.
+      packages.aarch64-darwin.fermion =
+        nixpkgs.legacyPackages.aarch64-darwin.callPackage ./pkgs/fermion
+          { };
 
       packages.x86_64-linux.sd-image-k8s-pi01 =
         (self.nixosConfigurations.k8s-pi01.extendModules {
