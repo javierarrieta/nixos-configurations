@@ -5,29 +5,32 @@
 
 ## Background
 
-`opencode` is installed ad hoc on `macbookair`, `macbookpro`, and `llm01` (via
-`unstablePkgs.opencode` / `pkgs.opencode` in host files), and not at all on
-`oracle`, `vps`, or the two Coder workspace hosts. `pi` is the shared coding
-agent on every host that imports `modules/home-manager/dev-tools.nix`; on the
-`configOnly` Coder workspaces its binary is a per-user Bun global install in
-`~/.bun` (not a Home Manager package), because the workspace image owns
-`/nix/store` and Home Manager installs zero packages there.
+`opencode` is installed ad hoc on `macbookair`, `macbookpro`, and `llm01` today
+(via `unstablePkgs.opencode` / `pkgs.opencode` in host files), and not at all on
+`oracle`, `vps`, or the two Coder workspace hosts. `llm01` is an inference
+server, not an OpenCode rollout target: the implementation will remove its
+existing pi and OpenCode packages/configuration instead of extending them. `pi` is the shared
+coding agent on the pi-enabled developer hosts; on the `configOnly` Coder
+workspaces its binary is a per-user Bun global install in `~/.bun` (not a Home
+Manager package), because the workspace image owns `/nix/store` and the
+configOnly contract does not install the agent package through Home Manager.
 
-The goal is to install `opencode` alongside `pi` across all developer machines,
-with declarative configuration for local providers/models, shared global
+The goal is to install `opencode` across the developer hosts in scope, with
+declarative configuration for local providers/models, shared global
 instructions, and shared skills/agents wherever the two agents' formats allow.
 
 ## Scope and Decisions
 
-- **Hosts:** every host that already imports `dev-tools.nix` and runs `pi`:
-  `oracle`, `vps`, `llm01` (deployed NixOS profile via
-  `common/users.nix -> base.nix`), `macbookair`, `macbookpro`,
-  `coder-workspace`, `coder-workspace-titan`. Hosts excluded from
-  `dev-tools.nix` by the existing `skipDevTools` rules (`k8s-*`, `titan`, and
-  minimal/Pi hosts) are unchanged.
+- **Hosts:** `vps`, `macbookair`, `macbookpro`, `coder-workspace`,
+  `coder-workspace-titan`, and `wsl` (NixOS). `oracle` is included only for
+  OpenCode; its existing `pi.enable = false` remains unchanged, and pi-linked
+  instructions, skills, and agents are skipped. `llm01` is explicitly excluded:
+  remove its existing pi and OpenCode packages/configuration rather than
+  rolling out either agent. Hosts excluded from `dev-tools.nix` by the existing
+  `skipDevTools` rules (`k8s-*`, `titan`, and minimal/Pi hosts) are unchanged.
 - **Installation, non-workspace hosts:** `unstablePkgs.opencode` (2.6.7 at the
   time of this spec; available for `x86_64-linux`, `aarch64-linux`,
-  `aarch64-darwin`) installed by the new module when not `configOnly`.
+  `aarch64-darwin`) installed by the new module for in-scope hosts when not `configOnly`.
 - **Installation, Coder workspaces (`configOnly = true`):** no Nix package, no
   workspace image change, no template change. The per-workspace manual step is
   documented (option 1): run
@@ -35,13 +38,18 @@ instructions, and shared skills/agents wherever the two agents' formats allow.
   binary lands at `~/.bun/bin/opencode` next to the existing Bun-installed
   `pi`. The pin tracks `unstablePkgs.opencode` and is updated by hand in the
   documentation when the flake input moves.
-- **Opt-out:** `userOptions.opencode.enable = false` removes the package,
-  generated config, links, and agent files for that host.
+- **Opt-out:** `userOptions.opencode.enable = false` removes the package and
+  explicitly cleans up generated config, activation links, and agent files.
+  On `configOnly` workspaces, also run `bun uninstall -g @opencode/cli` (or
+  document the equivalent manual removal), since Home Manager cannot remove
+  the Bun-installed binary.
 - **Providers/models:** local self-hosted endpoints only, derived from the same
   source as `pi`'s `models.json` (`userOptions.pi.baseUrl`, `extraProviders`,
-  etc.). Remote providers (`openrouter`, `opencode-go`, others) are left to
-  `opencode auth login` / `/connect` or environment variables; real credentials
-  are never rendered from Nix.
+  etc.). Only providers using no authentication or a non-secret dummy key are
+  translated. Credentialed providers, including `llm01-halogen-public`, are
+  deferred; remote providers (`openrouter`, `opencode-go`, others) are left to
+  `opencode auth login` / `/connect` or environment variables. Real credentials
+  and pi `!command` values are never rendered from Nix.
 - **Instructions:** `~/.config/opencode/AGENTS.md` is a symlink to
   `~/.pi/agent/AGENTS.md`.
 - **Skills/agents:** share the same content where possible. Standard vendored
@@ -61,7 +69,7 @@ modules/home-manager/opencode/default.nix     (new; imported by dev-tools.nix)
   ├── activation: ~/.config/opencode/opencode.json  (read-only store symlink)
   ├── activation: ~/.config/opencode/AGENTS.md -> ~/.pi/agent/AGENTS.md
   ├── activation: ~/.config/opencode/skills/egm-* (from pi/egm.nix opencode render)
-  ├── home.file: ~/.config/opencode/agents/egm-*.md (from pi/egm.nix)
+  ├── activation: ~/.config/opencode/agents/egm-*.md (collision-safe renderer)
   └── shared skills: extended piSharedAgentSkillLinks -> ~/.agents/skills/<name>
 
 modules/home-manager/pi/egm.nix               (extended with opencode renderers)
@@ -79,7 +87,9 @@ pi options). It returns the same pi-shaped `providers` attribute set plus the
 default provider/model (`llm01-halogen` / `halogen-current` today).
 
 `pi/default.nix` imports this file and must produce byte-identical
-`models.json` and `settings.json` to the current output for every host.
+`models.json` and `settings.json` to the current output for every host where
+pi remains enabled. The planned llm01 removal and oracle's existing pi opt-out
+are excluded from this comparison.
 
 ### 2. Opencode configuration (`~/.config/opencode/opencode.json`)
 
@@ -95,7 +105,7 @@ The opencode module translates the shared catalogue into opencode v2 JSON:
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "<provider baseUrl>",
-        "apiKey": "<only when the shared provider carries one, e.g. local dummy>"
+        "apiKey": "<non-secret dummy only; omit for credentialed providers>"
       },
       "models": {
         "<model-id>": {
@@ -111,14 +121,17 @@ The opencode module translates the shared catalogue into opencode v2 JSON:
 
 Mapping rules:
 
-- Only providers that declare chat `models` are included. `typesafe` / Jev has
-  no chat model and is consumed only by pi's classifier extension, so it is not
-  translated now.
-- `settings.baseURL` comes from the shared provider `baseUrl`; the local dummy
-  `apiKey` is copied only because the shared definition already carries one.
-  No real secret is ever emitted.
+- Only providers that declare chat `models` and use no authentication or a
+  non-secret dummy key are included. `typesafe` / Jev has no chat model and is
+  consumed only by pi's classifier extension, so it is not translated now.
+  `llm01-halogen-public` and other credentialed providers are deferred.
+- `settings.baseURL` comes from the shared provider `baseUrl`; copy only an
+  existing non-secret dummy `apiKey` for an unauthenticated local endpoint.
+  Never copy `!command` values or real credentials, and emit no real secret.
 - Model limits map from `contextWindow` → `limit.context` and `maxTokens` →
-  `limit.output`; `capabilities.reasoning` is derived from pi's `reasoning` +
+  `limit.output`; map pi's `input` to OpenCode `capabilities.input` (and output
+  when declared) instead of relying on OpenCode's text+image fallback.
+  `capabilities.reasoning` is derived from pi's `reasoning` +
   `thinkingLevelMap`; pi-only compatibility fields are omitted rather than
   invented.
 - `model` is `<defaultProvider>/<defaultModel>`. An optional
@@ -176,14 +189,20 @@ existing personas:
   agent by ID, use it to mirror pi's `advertise: false`; otherwise leave the
   agents visible and document that choice rather than silently changing
   behavior.
-- Hand-written opencode agents are not deleted; only generated `egm-*` names
-  are reported if shadowed, matching pi's scoped pruner policy.
+- Hand-written OpenCode agents are not deleted or overwritten. A collision
+  with a generated `egm-*` path is backed up as `<name>.pre-link` and reported
+  before replacement; if the backup cannot be created, skip the generated file.
+  Unrelated hand-written agents are left untouched.
 
 ### 6. Host wiring and package deduplication
 
 - `modules/home-manager/dev-tools.nix` imports `./opencode`.
-- Remove duplicate `opencode` package declarations:
-  - `modules/home-manager/llm.nix` (`opencode`),
+- `llm01` is an explicit removal, not a deduplication target: set
+  `pi.enable = false` and `opencode.enable = false` in both the NixOS and
+  standalone llm01 Home Manager configurations, remove `opencode` from
+  `modules/home-manager/llm.nix`, and clean up existing pi/OpenCode activation
+  files. Do not enable the new OpenCode module there.
+- Remove the remaining duplicate `opencode` package declarations:
   - `home/hosts/macbookair/home.nix` (`unstablePkgs.opencode`),
   - `home/hosts/macbookpro/home.nix` (`unstablePkgs.opencode`).
 - `unstablePkgs` is already provided to Home Manager modules by
@@ -197,9 +216,11 @@ existing personas:
 
 ## Error Handling
 
-- Activation is `DRY_RUN` aware for all writes.
+- Activation is `DRY_RUN` aware for all writes. Disabling OpenCode explicitly
+  removes activation-owned files; on `configOnly` workspaces, also perform the
+  documented Bun global uninstall. Backups and OpenCode auth state are preserved.
 - Foreign files are backed up (`*.pre-link`) and reported, never silently
-  overwritten or deleted.
+  overwritten or deleted. If a backup cannot be created, skip the replacement.
 - Missing pi seed target or disabled pi module is reported and skipped; the
   opencode module still installs its own package/config where applicable.
   Shared instructions, `~/.agents/skills` links, and the EGM opencode renders
@@ -213,17 +234,21 @@ existing personas:
 ## Testing
 
 1. Evaluate/build all affected `homeConfigurations` (`coder-workspace`,
-   `coder-workspace-titan`, `llm01`, `oracle`, `vps`, `macbookair`,
-   `macbookpro`) and confirm unchanged hosts (`k8s-*`, `titan`, minimal Pis)
-   do not gain the module/package.
+   `coder-workspace-titan`, `oracle`, `vps`, `macbookair`, `macbookpro`) and
+   `nixosConfigurations.wsl`. Evaluate both llm01 configurations to confirm pi
+   and OpenCode are removed. Confirm unchanged hosts (`k8s-*`, `titan`,
+   minimal Pis) do not gain the module/package.
 2. Compare generated pi `models.json` and `settings.json` byte-for-byte before
-   and after the shared-catalogue extraction for every host.
+   and after the shared-catalogue extraction for every host where pi remains
+   enabled; llm01 and oracle are explicit exceptions.
 3. Load the generated `opencode.json` with opencode 2.6.7 (config debug/server
    startup); confirm `llm01-halogen/halogen-current` resolves as the default
-   model and that the opencode auth store is untouched.
+   model, `llm01-halogen-public` and other credentialed providers are absent,
+   no `!command` or real credential is present, and the OpenCode auth store is
+   untouched.
 4. Verify link behavior: correct symlink targets, backup/report of pre-existing
-   real `opencode.json` and `AGENTS.md`, and pruning/reporting of conflicting
-   entries.
+   real `opencode.json`, `AGENTS.md`, and same-named hand-written `egm-*`
+   agent files, and pruning/reporting of conflicting entries.
 5. In an opencode session: confirm all standard skills and EGM skills are
    discovered; EGM agent IDs are registered; reviewer permissions deny
    write/shell/subagent and producer permissions allow the documented tools;
@@ -235,11 +260,17 @@ existing personas:
    `bun install -g --trust @opencode/cli@2.6.7`; confirm
    `~/.bun/bin/opencode --version` and that the HM-generated config, skills, and
    agents are picked up. Repeat on a titan workspace.
+8. Confirm generated model capabilities preserve text-only `local-neutrino`
+   input and the intended reasoning behavior for `halogen-current`.
+9. Enable OpenCode, then set `opencode.enable = false`; verify activation-owned
+   config, links, and agents are removed and the documented workspace Bun
+   uninstall step is followed.
 
 ## Rollout
 
 - Changes are confined to this repository: new shared catalogue and opencode
-  module, skill/agent/instructions wiring, duplicate package removals.
+  module, skill/agent/instructions wiring, duplicate package removals, and the
+  explicit pi/OpenCode removal from llm01.
 - No changes to `coder-workspaces`, `coder-templates`, or
   `k8s-titan/coder/templates/dev`.
 - Fleet hosts pick up the change on their normal Home Manager deployment;
@@ -250,6 +281,9 @@ existing personas:
 
 ## Out of Scope / Future Work
 
+- Credentialed self-hosted providers, including `llm01-halogen-public` and its
+  keychain/`!command` API-key flow, are deferred. They are not translated in
+  this phase; revisit their OpenCode authentication separately.
 - Opencode model router, taint tracking, secret-routing gate, and Jev-backed
   classification equivalent to pi's extensions. This needs a separate design
   because pi's extensions rely on pi-specific extension/transcript APIs; the
@@ -263,16 +297,18 @@ existing personas:
 
 ## Success Criteria
 
-- Every host that imports `dev-tools.nix` has `opencode` either from
-  `unstablePkgs.opencode` (non-`configOnly`) or documented Bun install
-  (`configOnly`).
+- Every in-scope host has `opencode` either from `unstablePkgs.opencode`
+  (non-`configOnly`) or documented Bun install (`configOnly`); llm01 is an
+  explicit exception and has neither pi nor OpenCode after rollout.
 - `pi`'s generated configuration is byte-identical after the catalogue
-  extraction.
-- Opencode loads the generated config and exposes the local provider/models
-  using the same per-host endpoints as pi, without committing any real
-  credentials.
-- `~/.config/opencode/AGENTS.md` resolves to the same instructions as pi;
-  standard skills are shared via `~/.agents/skills`; EGM skills and agents are
-  available to opencode from the same upstream/persona source as pi.
+  extraction for every host where pi remains enabled.
+- Opencode loads the generated config and exposes the unauthenticated/dummy-key
+  local provider/models using the same per-host endpoints as pi. Credentialed
+  providers are excluded, and no real credentials are committed or rendered.
+- On hosts with pi enabled, `~/.config/opencode/AGENTS.md` resolves to the same
+  instructions as pi; standard skills are shared via `~/.agents/skills`; EGM
+  skills and agents are available to opencode from the same upstream/persona
+  source as pi. Pi-disabled hosts skip those pi-linked assets explicitly.
 - Existing hand-written files are backed up and reported rather than silently
-  lost; `opencode.enable = false` cleanly removes the configuration.
+  lost; `opencode.enable = false` cleanly removes managed configuration and
+  links, with the workspace Bun removal documented.
