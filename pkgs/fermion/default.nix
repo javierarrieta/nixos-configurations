@@ -15,8 +15,8 @@
 # huggingface-hub version is 0.36.0 because it still uses requests (no
 # httpx/typer) and matches tokenizers' `<2.0` constraint. Model weights are not
 # in the store: `fermion serve neutrino-2` downloads ~4.84 GB of weights plus
-# the 131 MB draft head into ~/.fermion/models (or $FERMION_MODEL_DIR) on first
-# use.
+# the 131 MB draft head into ~/.fermion/models (override with $FERMION_HOME) on
+# first use.
 {
   lib,
   fetchurl,
@@ -25,6 +25,18 @@
 
 let
   py = python312Packages;
+
+  # The wheel's License-Expression is `Apache-2.0 AND
+  # LicenseRef-Fermion-Community-1.1`; the bundled runtime and weights are under
+  # the non-free community license, which has commercial-use thresholds.
+  fermionCommunityLicense = {
+    shortName = "fermion-community-1.1";
+    fullName = "Fermion Community License, version 1.1";
+    free = false;
+    redistributable = false;
+    deprecated = false;
+    licenseType = "simple";
+  };
 
   hf-xet = py.buildPythonPackage {
     pname = "hf-xet";
@@ -135,8 +147,11 @@ py.buildPythonApplication {
     homepage = "https://www.fermionresearch.com/";
     changelog = "https://pypi.org/project/fermion-research/0.3.35/";
     # The wrapper is Apache-2.0; the bundled Neutrino-2 runtime and weights are
-    # under the Fermion Community License 1.1.
-    license = lib.licenses.asl20;
+    # under the non-free Fermion Community License 1.1.
+    license = [
+      lib.licenses.asl20
+      fermionCommunityLicense
+    ];
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
     platforms = [ "aarch64-darwin" ];
     mainProgram = "fermion";

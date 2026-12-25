@@ -207,9 +207,15 @@
           pkgs = import nixpkgs {
             inherit system;
             # bun is unfree (source-available license); pin it to 1.4.0 via the
-            # overlay below and allow only that package through, leaving other
-            # unfree packages gated.
-            config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) [ "bun" ];
+            # overlay below. fermion-research bundles the non-free Fermion
+            # Community License 1.1 runtime. Allow only these two through,
+            # leaving other unfree packages gated.
+            config.allowUnfreePredicate =
+              pkg:
+              builtins.elem (nixpkgs.lib.getName pkg) [
+                "bun"
+                "fermion-research"
+              ];
             overlays = [
               (import ./home/bun-overlay.nix { }).overlays.default
               # Apple Silicon macOS only; see pkgs/rec/default.nix for why the
