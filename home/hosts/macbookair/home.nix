@@ -19,6 +19,7 @@ in
     ../../../modules/home-manager/term.nix
     ../../../modules/home-manager/media.nix
     ../../../modules/home-manager/macbook/dev-tools.nix
+    ../../../modules/home-manager/nix-gc.nix
     ../../../modules/home-manager/kube-segregation.nix
   ];
 
