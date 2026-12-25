@@ -158,6 +158,7 @@ in
               "current-system"
               "halogen-flash"
               "crucible"
+              "jev"
               "iscsi"
             ]
           );
@@ -167,7 +168,7 @@ in
             "current-system"
             "iscsi"
           ];
-          description = "Health checks to run in the post-deployment gate. k3s hosts check route+k3s+current-system (+iscsi where openiscsi.enable); llm01 checks current-system+crucible.";
+          description = "Health checks to run in the post-deployment gate. k3s hosts check route+k3s+current-system (+iscsi where openiscsi.enable); llm01 checks current-system+crucible+jev.";
         };
         halogenWarmupSec = lib.mkOption {
           type = lib.types.int;
@@ -196,6 +197,16 @@ in
             that pre-stages the weights only needs the load window; raise it
             on hosts that fetch at deploy time, or the gate rolls back a deploy
             that is merely still downloading.
+          '';
+        };
+        jevWarmupSec = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 1800;
+          description = ''
+            How long the jev check tolerates jev or its nginx proxy being
+            unhealthy before rolling back a successfully switched generation.
+            The counter is a retry window, not a scheduler warm-up deadline;
+            Jev itself is started with --warmup 0.
           '';
         };
       };

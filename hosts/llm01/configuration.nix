@@ -26,6 +26,7 @@
     ../../modules/nixos/comin.nix
     ../../modules/nixos/comin-health-gate.nix
     ../../modules/nixos/coder-host.nix
+    ../../modules/nixos/jev.nix
     ../../modules/nixos/openiscsi.nix
     halogen-flash.nixosModules.default
     crucible.nixosModules.default
@@ -61,6 +62,7 @@
   cominGitOps.healthGate.checks = [
     "current-system"
     "crucible"
+    "jev"
   ];
   # The service answers /health only once the checkpoint is resident, and a
   # weight load takes minutes, so the gate waits rather than calling a healthy
@@ -79,6 +81,9 @@
   # failure (bad flag or allocation error) waits out the full 4h before the
   # gate rolls back, not minutes.
   cominGitOps.healthGate.crucibleWarmupSec = 14400; # 4h
+  # The store-hosted model still needs image-pull/start time; Jev idle warm-up
+  # is disabled independently with --warmup 0.
+  cominGitOps.healthGate.jevWarmupSec = 1800;
   coderHost.enable = true;
   # The built-in Coder provisioner runs in k3s and reaches llm01's Podman/helper
   # APIs from the LAN; restrict to the cluster network only.
@@ -159,7 +164,15 @@
   # enabled by default (llm01 sets no explicit config), so this rule is
   # load-bearing for the proxy to be reachable from the LAN; it is additive
   # (merges with other modules' openFirewall contributions).
-  networking.firewall.allowedTCPPorts = [ 8731 ];
+  # Crucible remains on 8731. Jev's proxy port is derived from its module
+  # option and is opened only when the proxy is enabled. Other firewall
+  # declarations, including SSH/Comin, 2376/2377, and 9100, remain separate.
+  networking.firewall.allowedTCPPorts = [
+    8731
+  ]
+  ++ lib.optionals config.services.jev.proxyEnable [
+    config.services.jev.proxyPort
+  ];
 
   # System packages (common set comes from system-packages module)
   systemPackages.extraPackages =
@@ -192,12 +205,80 @@
         "render"
         "video"
       ];
+      # Pinned at its existing auto-allocated range; Task 0 audit.
+      # mkForce because the crucible module sets autoSubUidGidRange = true.
+      autoSubUidGidRange = lib.mkForce false;
+      subUidRanges = [
+        {
+          startUid = 231072;
+          count = 65536;
+        }
+      ];
+      subGidRanges = [
+        {
+          startGid = 231072;
+          count = 65536;
+        }
+      ];
+    };
+    # Pinned at its existing auto-allocated range; Task 0 audit.
+    hermes = {
+      autoSubUidGidRange = false;
+      subUidRanges = [
+        {
+          startUid = 165536;
+          count = 65536;
+        }
+      ];
+      subGidRanges = [
+        {
+          startGid = 165536;
+          count = 65536;
+        }
+      ];
+    };
+    # Moved off 100000:65536, which collided with coder's explicit range.
+    javier = {
+      autoSubUidGidRange = false;
+      subUidRanges = [
+        {
+          startUid = 296608;
+          count = 65536;
+        }
+      ];
+      subGidRanges = [
+        {
+          startGid = 296608;
+          count = 65536;
+        }
+      ];
+    };
+    jev = {
+      isSystemUser = true;
+      uid = 27004;
+      group = "jev";
+      autoSubUidGidRange = false;
+      subUidRanges = [
+        {
+          startUid = 362144;
+          count = 65536;
+        }
+      ];
+      subGidRanges = [
+        {
+          startGid = 362144;
+          count = 65536;
+        }
+      ];
     };
   };
 
   users.groups = {
     ollama = {
       gid = 27002;
+    };
+    jev = {
+      gid = 27004;
     };
   };
 
@@ -386,6 +467,16 @@
     ];
   };
 
+  services.jev = {
+    enable = true;
+    user = "jev";
+    podmanHome = "/opt/llm/jev";
+    port = 8017;
+    proxyEnable = true;
+    proxyPort = 8018;
+    threads = 4;
+  };
+
   # Reverse proxy presenting the legacy client port 8731 -> crucible's loopback
   # 8790. crucible's DNS-rebind guard (allowedHosts defaults to loopback names)
   # rejects the client's original Host, so rewrite it to `localhost`. SSE
@@ -393,6 +484,21 @@
   # generations).
   services.nginx = {
     enable = true;
+    commonHttpConfig = lib.mkIf config.services.jev.proxyEnable ''
+      map $http_host $jev_proxy_host_allowed {
+        default 0;
+        "localhost" 1;
+        "localhost:${toString config.services.jev.proxyPort}" 1;
+        "127.0.0.1" 1;
+        "127.0.0.1:${toString config.services.jev.proxyPort}" 1;
+        "llm01.casa.arrieta" 1;
+        "llm01.casa.arrieta:${toString config.services.jev.proxyPort}" 1;
+      }
+      map $http_origin $jev_proxy_origin_allowed {
+        default 0;
+        "" 1;
+      }
+    '';
     virtualHosts."llm01-crucible-proxy" = {
       listen = [
         {
@@ -415,6 +521,28 @@
           proxy_request_buffering off;
           proxy_read_timeout 1h;
           proxy_send_timeout 1h;
+        '';
+      };
+    };
+    virtualHosts."llm01-jev-proxy" = lib.mkIf config.services.jev.proxyEnable {
+      listen = [
+        {
+          addr = "0.0.0.0";
+          port = config.services.jev.proxyPort;
+        }
+      ];
+      extraConfig = ''
+        if ($jev_proxy_host_allowed = 0) { return 403; }
+        if ($jev_proxy_origin_allowed = 0) { return 403; }
+      '';
+      locations."/" = {
+        proxyPass = "http://127.0.0.1:${toString config.services.jev.port}";
+        extraConfig = ''
+          proxy_set_header Host localhost;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_read_timeout 5m;
+          proxy_send_timeout 5m;
         '';
       };
     };

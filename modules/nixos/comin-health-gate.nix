@@ -116,6 +116,53 @@ let
     done
   '';
 
+  # Stop the unit before removing its rootless container. The runuser path is
+  # needed because the health gate runs as root while Podman storage belongs
+  # to the Jev user. Failed starts are cleaned here as well as by systemd.
+  jevCleanup = lib.optionalString (hasCheck "jev" && config.services.jev.enable) ''
+    ${pkgs.systemd}/bin/systemctl stop jev.service >/dev/null 2>&1 || true
+    if [ "${config.services.jev.user}" != "root" ]; then
+      ${pkgs.util-linux}/bin/runuser -u ${config.services.jev.user} -- \
+        env HOME=${config.services.jev.podmanHome} \
+        XDG_RUNTIME_DIR=/run/user/${toString config.users.users.${config.services.jev.user}.uid} \
+        ${config.virtualisation.podman.package}/bin/podman rm -f --ignore jev \
+        >/dev/null 2>&1 || log "jev container cleanup failed"
+    else
+      ${config.virtualisation.podman.package}/bin/podman rm -f --ignore jev \
+        >/dev/null 2>&1 || log "jev container cleanup failed"
+    fi
+  '';
+
+  # A successful switch requires both the loopback endpoint and, when enabled,
+  # the nginx edge. The edge allowlist includes localhost, so use it explicitly.
+  jevCheck = lib.optionalString (hasCheck "jev" && config.services.jev.enable) (
+    let
+      proxyCheck = lib.optionalString config.services.jev.proxyEnable ''
+        ${pkgs.systemd}/bin/systemctl is-active --quiet nginx || return 1
+        ${pkgs.curl}/bin/curl -fsS --max-time 10 -H 'Host: localhost' \
+          http://127.0.0.1:${toString config.services.jev.proxyPort}/health >/dev/null || return 1
+      '';
+    in
+    ''
+      jev_healthy() {
+        ${pkgs.systemd}/bin/systemctl is-active --quiet jev || return 1
+        ${pkgs.curl}/bin/curl -fsS --max-time 10 \
+          http://127.0.0.1:${toString config.services.jev.port}/health >/dev/null || return 1
+        ${proxyCheck}
+        return 0
+      }
+      i=0
+      until jev_healthy; do
+        if [ $i -ge ${toString config.cominGitOps.healthGate.jevWarmupSec} ]; then
+          log "jev not healthy after ${toString config.cominGitOps.healthGate.jevWarmupSec}s warmup — rolling back"
+          rollback_and_suspend "jev unhealthy"
+          exit 0
+        fi
+        ${pkgs.coreutils}/bin/sleep 10; i=$((i + 10))
+      done
+    ''
+  );
+
   # A switch that dies mid-activation (e.g. iscsid.socket refusing to start on
   # a stale node db, seen 2026-08-26 on k8s-node05) leaves home-manager files
   # updated while /run/current-system stays old; a later GC then deletes the
@@ -208,10 +255,17 @@ let
       current=$(${pkgs.coreutils}/bin/readlink /run/current-system)
       prev=$(${config.services.comin.package}/bin/comin status --json 2>/dev/null \
         | ${pkgs.jq}/bin/jq -r --arg cur "$current" '[.store.deployments[] | select(.status == "done" and .generation.out_path != $cur) | .generation.out_path] | .[0] // empty' 2>/dev/null)
+      # Clean up the newly-attempted Jev container BEFORE any rollback switch:
+      # the previous generation may itself enable Jev, and its switch starts
+      # jev.service. Running cleanup after the switch would stop the service
+      # and remove the container the rolled-back generation just started.
+      ${jevCleanup}
       if [ -n "$prev" ] && [ "$prev" != "$current" ] && [ -x "$prev/bin/switch-to-configuration" ]; then
         log "rolling back to $prev ($reason)"
         ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system-profiles/comin --set "$prev"
-        "$prev/bin/switch-to-configuration" switch >> "$LOG" 2>&1
+        if ! "$prev/bin/switch-to-configuration" switch >> "$LOG" 2>&1; then
+          log "rollback switch failed ($reason); continuing cleanup and suspension"
+        fi
       elif [ -n "$prev" ] && [ ! -x "$prev/bin/switch-to-configuration" ]; then
         # Rollback target was garbage-collected (seen 2026-08-21) — switching to
         # it would fail anyway; keep the running system and just suspend.
@@ -230,6 +284,7 @@ let
         log "deployment FAILED: $COMIN_ERROR_MSG — running pre-suspend healing"
         ${routeCheck}
         ${k3sCheck}
+        ${jevCleanup}
         if [ -f "$RETRY_FLAG" ]; then
           ${pkgs.coreutils}/bin/rm -f "$RETRY_FLAG"
           log "already retried after this failure — suspending comin"
@@ -256,6 +311,7 @@ let
     ${k3sCheck}
     ${halogenFlashCheck}
     ${crucibleCheck}
+    ${jevCheck}
     ${iscsiCheck}
     ${currentSystemCheck}
 
