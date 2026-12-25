@@ -22,6 +22,7 @@ in
     ../../../modules/home-manager/media.nix
     ../../../modules/home-manager/macbook/dev-tools.nix
     ../../../modules/home-manager/local-llm.nix
+    ../../../modules/home-manager/local-neutrino.nix
   ];
 
   _module.args.localModels = import ./local-models.nix;
