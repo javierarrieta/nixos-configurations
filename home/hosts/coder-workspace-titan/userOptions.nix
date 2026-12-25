@@ -1,6 +1,6 @@
 # The same workspace dotfiles as ../coder-workspace, for the workspaces Coder
 # provisions on titan (k8s pods, ../k8s-titan coder/templates/dev) rather than in
-# llm01's podman. Everything is shared except how pi reaches halogen.
+# llm01's podman. Everything is shared except how pi reaches halogen and Jev.
 #
 # Why a second flake attribute instead of one config that figures it out at
 # runtime: pi.baseUrl is baked into ~/.pi/agent/models.json by the activation
@@ -35,24 +35,13 @@ base
     # here before this file existed.
     baseUrl = "http://192.168.0.29:8731/v1";
 
-    # The classifier endpoint (2026-12-14). jev runs in this same cluster, so the
-    # in-cluster Service is the route: `apps`/jev, port 80, ClusterIP
-    # (k8s-titan apply/50-apps/jev/jev.yaml). Same-path alternative is the public
-    # default, but that egresses to the ingress and back for a call this file's own
-    # §2b row measures at p95 <= 1 s; the pod-to-service trip is milliseconds.
-    classifier.baseUrl = "http://jev.apps.svc.cluster.local/v1";
-
-    # No keychain here (Linux pod) and no sops-nix (this is a home-manager-only
-    # workspace), so the key is a file in the workspace's persistent home, created
-    # once per workspace. It is runtime state like the MacBooks' keychain entry, and
-    # nothing in Nix verifies it:
-    #
-    #   security find-generic-password -a javier -s jev-classifier -w \
-    #     | coder ssh <workspace> -- 'mkdir -p /home/coder/.config/jev && umask 077 && cat > /home/coder/.config/jev/classifier-key'
-    #
-    # Missing or unreadable file does NOT disable the detector: it registers and then
-    # every hit takes the fail-open "unavailable" path (one notice per session). Prove
-    # it before trusting it with the status probe in the design doc's §6.1 table.
-    classifier.apiKey = "!cat /home/coder/.config/jev/classifier-key";
+    # Jev runs on llm01. This workspace reaches its LAN proxy over the same
+    # mesh route as halogen; the proxy allowlists the LAN IP used here.
+    # llm01's Jev endpoint is unauthenticated. Pi still requires an apiKey
+    # field, so use the same dummy value as the halogen LAN provider. This
+    # keeps secret-routing enabled without sending titan's classifier key
+    # to llm01.
+    classifier.baseUrl = "http://192.168.0.29:8018/v1";
+    classifier.apiKey = "dummy";
   };
 }
