@@ -18,11 +18,5 @@
     nodejs_24
 
     codex-cli-nix.packages.${pkgs.stdenv.hostPlatform.system}.default
-
-    unstablePkgs.esphome
-    unstablePkgs.platformio
-
-    unstablePkgs.bruno
-    unstablePkgs.bruno-cli
   ];
 }
