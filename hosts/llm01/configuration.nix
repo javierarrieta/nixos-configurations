@@ -510,6 +510,9 @@
           port = 8731;
         }
       ];
+      extraConfig = ''
+        access_log syslog:server=unix:/dev/log;
+      '';
       locations."/" = {
         proxyPass = "http://127.0.0.1:${toString config.services.crucible.port}";
         # client_max_body_size lifted from nginx's 1m default: pi inlines
@@ -536,6 +539,7 @@
         }
       ];
       extraConfig = ''
+        access_log syslog:server=unix:/dev/log;
         if ($jev_proxy_host_allowed = 0) { return 403; }
         if ($jev_proxy_origin_allowed = 0) { return 403; }
       '';
