@@ -241,3 +241,23 @@ actually unblocked the decision.
   paste all of it" is not.
 - **If blocked, say what is blocking and ask for exactly one item**, and give the decision
   rule so the operator can proceed without waiting.
+
+## macOS — Touch ID sudo on the MacBook Pro (laptop)
+
+Written 2026-12-26 after a "I don't have permission" report on the MacBook Pro
+(`Mac17,9`, M5 Pro) turned out to be a wrong password, not a permission problem.
+
+- **Touch ID sudo is enabled** on this laptop: `/etc/pam.d/sudo` starts with
+  `auth sufficient pam_tid.so`; the pre-change file is backed up at
+  `/etc/pam.d/sudo.bak`. If a macOS update ever rewrites that file and the finger
+  prompt stops appearing, re-add the line (first line of the `auth` block).
+- **It does not work over SSH.** Remote `sudo` still prompts for the password;
+  Touch ID is only reachable on the physical machine.
+- **"Permission denied" here means the wrong password, not missing rights.** The
+  account is a normal `admin` member; `/etc/pam.d/sudo` has no SIP `restricted`
+  flag. The log line that proves it is
+  `opendirectoryd ... ODRecordVerifyPassword failed ... ODErrorCredentialsInvalid`
+  (visible via `log show --predicate 'process == "opendirectoryd"'`).
+- **`visudo` is the wrong tool** for this: it edits `/etc/sudoers`, and run without
+  `sudo` it fails with "Permission denied" — which looks exactly like the mystery
+  above but is a separate, harmless mistake.
