@@ -203,6 +203,11 @@ export default function (pi: ExtensionAPI) {
 		// ── Get the relevant diff ───────────────────────────────────────────
 
 		let diff = "";
+		// Which version of the repository the SOPS validation reads: the staged
+		// index for a normal commit, HEAD for push, and the working tree where
+		// the command itself will stage the working content (`commit -a` or a
+		// pending `git add` in the same command line).
+		let contentSource: "working" | "index" | "head" = "working";
 
 		if (gitAction === "commit") {
 			// For `git commit -a` / `--all`, include unstaged tracked changes too
@@ -212,10 +217,12 @@ export default function (pi: ExtensionAPI) {
 					execGit(["diff", "--no-color"], commandCwd),
 				]);
 				diff = (staged.stdout || "") + "\n" + (unstaged.stdout || "");
+				contentSource = "working";
 			} else {
 				const result = await execGit(["diff", "--cached", "--no-color"], commandCwd);
 				if (result.code !== 0) return;
 				diff = result.stdout;
+				contentSource = "index";
 			}
 
 			// If staged diff is empty but git add is in the command,
@@ -225,9 +232,11 @@ export default function (pi: ExtensionAPI) {
 				const addFiles = extractGitAddFiles(command);
 				if (addFiles.length > 0) {
 					diff = buildDiffFromFiles(addFiles, commandCwd);
+					contentSource = "working";
 				}
 			}
 		} else {
+			contentSource = "head";
 			// Push — check unpushed commits against upstream
 			const result = await execGit(["diff", "@{u}..HEAD", "--no-color"], commandCwd);
 			if (result.code !== 0) {
@@ -272,7 +281,11 @@ export default function (pi: ExtensionAPI) {
 
 		// ── Phase 1: Regex scan ─────────────────────────────────────────────
 
-		const secretFindings = scanDiffForSecrets(diff, { root: repoRoot, cwd: commandCwd });
+		const secretFindings = scanDiffForSecrets(diff, {
+			root: repoRoot,
+			cwd: commandCwd,
+			source: contentSource,
+		});
 		const fileFindings = scanFileNames(diff);
 		const allFindings = [...secretFindings, ...fileFindings];
 

@@ -4,6 +4,7 @@
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -273,6 +274,12 @@ export interface ScanOptions {
 	root?: string;
 	/** Command working directory, a fallback for paths passed to `git add`. */
 	cwd?: string;
+	/**
+	 * Which version of the repository the SOPS validation must read. Commit
+	 * uses the staged index for ordinary commits and the working tree for
+	 * `commit -a` or a not-yet-run `git add`; push uses HEAD.
+	 */
+	source?: "working" | "index" | "head";
 }
 
 interface SopsFileMetadata {
@@ -427,23 +434,60 @@ function parseSopsMetadata(content: string): SopsFileMetadata {
 	return { valid: hasMac && hasVersion && hasEnc && recipients.length > 0, recipients };
 }
 
-function findSopsConfigFile(startDir: string): string | undefined {
+function isWithinRoot(root: string, absPath: string): boolean {
+	const rel = relative(root, absPath);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Read a file from the same version of the repo the diff comes from. */
+function readSourceFile(absPath: string, options: ScanOptions): string | undefined {
+	const source = options.source ?? "working";
+	if (source === "working") {
+		try {
+			if (existsSync(absPath) && statSync(absPath).isFile()) return readFileSync(absPath, "utf8");
+		} catch {
+			// Fall through -- validation fails closed on an unreadable file.
+		}
+		return undefined;
+	}
+	if (!options.root) return undefined;
+	const root = resolve(options.root);
+	if (!isWithinRoot(root, absPath)) return undefined;
+	const rel = relative(root, absPath).split(sep).join("/");
+	const spec = source === "index" ? `:${rel}` : `HEAD:${rel}`;
+	try {
+		return execFileSync("git", ["show", spec], {
+			cwd: root,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			maxBuffer: 16 * 1024 * 1024,
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+function findSopsConfigFile(startDir: string, options: ScanOptions): string | undefined {
+	const stopDir = options.root ? resolve(options.root) : undefined;
 	let dir = resolve(startDir);
 	for (;;) {
 		const candidate = join(dir, ".sops.yaml");
-		if (existsSync(candidate)) return candidate;
+		if (readSourceFile(candidate, options) !== undefined) return candidate;
+		if (stopDir && dir === stopDir) return undefined;
 		const parent = dirname(dir);
 		if (parent === dir) return undefined;
 		dir = parent;
 	}
 }
 
-function expectedAgeRecipientsForFile(absFile: string): string[] | undefined {
-	const configFile = findSopsConfigFile(dirname(absFile));
+function expectedAgeRecipientsForFile(absFile: string, options: ScanOptions): string[] | undefined {
+	const configFile = findSopsConfigFile(dirname(absFile), options);
 	if (!configFile) return undefined;
+	const configText = readSourceFile(configFile, options);
+	if (configText === undefined) return undefined;
 	let rules: SopsCreationRule[];
 	try {
-		rules = parseSopsConfig(readFileSync(configFile, "utf8"));
+		rules = parseSopsConfig(configText);
 	} catch {
 		return undefined;
 	}
@@ -494,47 +538,50 @@ export function validateSopsFileForDiff(
 ): boolean {
 	if (!file) return false;
 	const paths = candidateFilePaths(file, options);
-	let content: string | undefined = workingContent;
+	let content: string | undefined;
 	let absFile: string | undefined;
 	for (const p of paths) {
-		try {
-			if (existsSync(p) && statSync(p).isFile()) {
-				content = readFileSync(p, "utf8");
-				absFile = p;
-				break;
-			}
-		} catch {
-			// Try the next candidate; validation fails closed if none is readable.
+		const candidate = readSourceFile(p, options);
+		if (candidate !== undefined) {
+			content = candidate;
+			absFile = p;
+			break;
 		}
 	}
-	if (!content) return false;
+	if (content === undefined && (options.source ?? "working") === "working") {
+		content = workingContent;
+		absFile = paths[0];
+	}
+	if (content === undefined) return false;
 	absFile ??= paths[0];
 	if (!absFile) return false;
 
 	const metadata = parseSopsMetadata(content);
 	if (!metadata.valid) return false;
-	const expected = expectedAgeRecipientsForFile(absFile);
+	const expected = expectedAgeRecipientsForFile(absFile, options);
 	if (!expected || expected.length === 0) return false;
 	return sameRecipientSet(metadata.recipients, expected);
 }
 
 function isSopsEncryptedValue(rawValue: string): boolean {
-	let value = rawValue.trim();
+	const value = rawValue.trim();
 	if (!value) return false;
+	let inner: string;
+	let rest = "";
 	if (value.startsWith('"')) {
-		const match = value.match(/^"((?:[^"\\]|\\.)*)"/);
+		const match = value.match(/^"((?:[^"\\]|\\.)*)"([\s\S]*)$/);
 		if (!match) return false;
-		value = match[1];
+		inner = match[1];
+		rest = match[2];
 	} else if (value.startsWith("'")) {
-		const match = value.match(/^'([^']*)'/);
+		const match = value.match(/^'([^']*)'([\s\S]*)$/);
 		if (!match) return false;
-		value = match[1];
+		inner = match[1];
+		rest = match[2];
 	} else {
-		const comment = value.search(/\s#/);
-		if (comment >= 0) value = value.slice(0, comment).trim();
-		value = value.replace(/,$/, "").trim();
+		inner = value.replace(/,$/, "").trim();
 	}
-	return SOPS_ENC_RE.test(value);
+	return SOPS_ENC_RE.test(inner) && /^\s*,?\s*$/.test(rest);
 }
 
 /**

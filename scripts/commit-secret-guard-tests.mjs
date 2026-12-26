@@ -77,6 +77,55 @@ function findingsFor(content, cfg, options = {}) {
 	}
 }
 
+function runGit(cwd, args) {
+	const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+	if (result.status !== 0) {
+		throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+	}
+	return result.stdout;
+}
+
+function commitIn(cwd, message) {
+	runGit(cwd, ["-c", "user.name=commit-guard-test", "-c", "user.email=test@example.invalid", "commit", "-qm", message]);
+}
+
+function stagedFindings(stagedContent, workingContent) {
+	const root = mkdtempSync(join(tmpdir(), "commit-guard-index-"));
+	try {
+		mkdirSync(join(root, "secrets"), { recursive: true });
+		writeFileSync(join(root, ".sops.yaml"), SOPS_CFG);
+		writeFileSync(join(root, "secrets/test.yaml"), stagedContent);
+		spawnSync("git", ["init", "-q"], { cwd: root });
+		runGit(root, ["add", ".sops.yaml", "secrets/test.yaml"]);
+		// Unstaged edit after `git add`: the commit (and diff) still use the index.
+		writeFileSync(join(root, "secrets/test.yaml"), workingContent);
+		const diff = runGit(root, ["diff", "--cached", "--no-color", "--unified=0"]);
+		return scanner.scanDiffForSecrets(diff, { root, source: "index" });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+function headFindings(committedContent, workingContent) {
+	const root = mkdtempSync(join(tmpdir(), "commit-guard-head-"));
+	try {
+		mkdirSync(join(root, "secrets"), { recursive: true });
+		writeFileSync(join(root, ".sops.yaml"), SOPS_CFG);
+		spawnSync("git", ["init", "-q"], { cwd: root });
+		runGit(root, ["add", ".sops.yaml"]);
+		commitIn(root, "base");
+		writeFileSync(join(root, "secrets/test.yaml"), committedContent);
+		runGit(root, ["add", "secrets/test.yaml"]);
+		commitIn(root, "secret");
+		// Dirty working tree after the commit: HEAD still holds committedContent.
+		writeFileSync(join(root, "secrets/test.yaml"), workingContent);
+		const diff = runGit(root, ["diff", "HEAD~1..HEAD", "--no-color", "--unified=0"]);
+		return scanner.scanDiffForSecrets(diff, { root, source: "head" });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
 console.log("\ncommit secret guard: SOPS ciphertext acceptance");
 {
 	const enc = "ENC[AES256_GCM,data:abc,iv:def,tag:ghi,type:str]";
@@ -114,6 +163,42 @@ console.log("\ncommit secret guard: SOPS ciphertext acceptance");
 	check(
 		"a non-ciphertext password line in a file that names .sops.yaml is blocked",
 		findingsFor(`apiVersion: v1\nkind: Secret\ndata:\n    ${plainKey}: ${plainValue}\n`).length > 0,
+	);
+	check(
+		"double-quoted ciphertext with trailing plaintext is blocked",
+		findingsFor(sopsYaml([["password", `"${enc}" ${plainValue}`]])).length > 0,
+	);
+	check(
+		"single-quoted ciphertext with trailing plaintext is blocked",
+		findingsFor(sopsYaml([["password", `'${enc}' ${plainValue}`]])).length > 0,
+	);
+	check(
+		"ciphertext with a same-line password comment is blocked",
+		findingsFor(sopsYaml([["password", `${enc} # ${plainKey}=${plainValue}`]])).length > 0,
+	);
+}
+
+console.log("\ncommit secret guard: validation reads the version being committed or pushed");
+{
+	const enc = "ENC[AES256_GCM,data:abc,iv:def,tag:ghi,type:str]";
+	const valid = sopsYaml([["password", enc]]);
+	const noMetadata = sopsYaml([["password", enc]], undefined, { omitMetadata: true });
+
+	check(
+		"staged ciphertext without metadata is blocked even when the working copy is valid",
+		stagedFindings(noMetadata, valid).length > 0,
+	);
+	check(
+		"staged valid ciphertext is allowed even when the working copy lacks metadata",
+		stagedFindings(valid, noMetadata).length === 0,
+	);
+	check(
+		"committed ciphertext without metadata is blocked even when the working copy is valid",
+		headFindings(noMetadata, valid).length > 0,
+	);
+	check(
+		"committed valid ciphertext is allowed even when the working copy lacks metadata",
+		headFindings(valid, noMetadata).length === 0,
 	);
 }
 
