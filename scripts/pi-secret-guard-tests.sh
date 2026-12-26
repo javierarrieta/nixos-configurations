@@ -16,7 +16,10 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 GUARD="$REPO/modules/home-manager/pi/extensions/sops-routing-guard.ts"
 COMPACTION="$REPO/modules/home-manager/pi/extensions/compaction-summarizer.ts"
 SECRET_ROUTING="$REPO/modules/home-manager/pi/extensions/secret-routing.ts"
+COMMIT_GUARD="$REPO/modules/home-manager/pi/extensions/pi-secret-guard.ts"
+COMMIT_GUARD_SCANNER="$REPO/modules/home-manager/pi/extensions/pi-secret-guard-scanner.ts"
 TESTS="$REPO/scripts/pi-secret-guard-tests.mjs"
+COMMIT_TESTS="$REPO/scripts/commit-secret-guard-tests.mjs"
 
 if [ ! -f "$GUARD" ]; then
   echo "guard extension not found at $GUARD" >&2
@@ -30,6 +33,16 @@ fi
 
 if [ ! -f "$SECRET_ROUTING" ]; then
   echo "detector extension not found at $SECRET_ROUTING" >&2
+  exit 1
+fi
+
+if [ ! -f "$COMMIT_GUARD" ]; then
+  echo "commit guard extension not found at $COMMIT_GUARD" >&2
+  exit 1
+fi
+
+if [ ! -f "$COMMIT_GUARD_SCANNER" ]; then
+  echo "commit guard scanner not found at $COMMIT_GUARD_SCANNER" >&2
   exit 1
 fi
 
@@ -156,4 +169,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-GUARD_PATH="$GUARD" COMPACTION_PATH="$COMPACTION" SECRET_ROUTING_PATH="$SECRET_ROUTING" PI_MODULE="$MODULE" "$BUN" "$TESTS"
+STATUS=0
+GUARD_PATH="$GUARD" COMPACTION_PATH="$COMPACTION" SECRET_ROUTING_PATH="$SECRET_ROUTING" PI_MODULE="$MODULE" "$BUN" "$TESTS" || STATUS=$?
+COMMIT_GUARD_PATH="$COMMIT_GUARD" SCANNER_PATH="$COMMIT_GUARD_SCANNER" PI_MODULE="$MODULE" "$BUN" "$COMMIT_TESTS" || STATUS=$?
+exit "$STATUS"

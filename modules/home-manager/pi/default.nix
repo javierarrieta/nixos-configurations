@@ -426,15 +426,10 @@ let
       # extra API key, no extra provider, and nothing runs unless a commit or push
       # is attempted.
       #
-      # Worth knowing before bumping the pin: it imports its values from the old
-      # package name, `@mariozechner/pi-coding-agent`, and an extension that fails
-      # to load exits the run rather than warning. It works because pi still maps
-      # that name to its own entry (dist/core/extensions/loader.js:74 in 1.7.0).
-      # Its peerDependency on the same old name is never solved -- managed npm
-      # packages install with `--legacy-peer-deps`, see the pi-review note above --
-      # so the alias is the only thing that has to hold, and it is the one thing a
-      # future pi might drop.
-      "npm:pi-secret-guard@1.2.15"
+      # Vendored under ./extensions/pi-secret-guard.ts rather than pinned from npm:
+      # upstream 1.2.15's Generic Password Assignment rule hard-blocked encrypted
+      # password values in SOPS-encrypted Kubernetes Secrets. The local copy is the
+      # same extension with a narrow SOPS validation exemption.
     ];
   };
 
@@ -928,11 +923,20 @@ let
   # one list of providers in the system, not two that a switch must keep in step.
   piExtensionNames = [
     "compaction-summarizer.ts"
+    # The outbound commit/push guard, vendored from pi-secret-guard@1.2.15 with a
+    # SOPS-aware exemption; see its header for the validation rules.
+    "pi-secret-guard.ts"
     # The detector. It registers nothing unless models.json carries
     # `providers.typesafe`, so loading it on every host is inert (design doc §6.1).
     "secret-routing.ts"
     "sops-routing-guard.ts"
   ];
+
+  # Helper modules installed beside the extensions but NOT linked into
+  # ~/.pi/agent/extensions (pi would try to load them as extension entry points).
+  # They live in the same store directory so sibling imports resolve after pi's
+  # realpath canonicalization; see piExtensionStoreDir below.
+  piExtensionHelperNames = [ "pi-secret-guard-scanner.ts" ];
 
   # Extensions this repo declared and no longer does, named so the activation can
   # delete them. The startup pruner only *reports* undeclared extensions -- right
@@ -973,7 +977,7 @@ let
         p = ./extensions/${n};
       in
       ''cp ${p} "$out/${n}"''
-    ) piExtensionNames
+    ) (piExtensionNames ++ piExtensionHelperNames)
   );
 
   # Extensions another tool owns: it installs them and it updates them in place,
