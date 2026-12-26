@@ -20,4 +20,8 @@
   (including `reasoning`), and `compare` reports pass@1 Wilson CIs and exact
   McNemar p-values. `self-test` validates every task: starter fails, reference
   passes. Run each arm against the loaded halogen profile with identical
-  `--thinking`; use `run --resume` for long suites.
+  `--thinking`; use `run --resume` for long suites. For the standardized
+  BigCodeBench-Hard suite use `scripts/import-bigcodebench-hard.py` and the
+  instructions in `scripts/bigcodebench-hard/README.md`; its grader runs under
+  the pinned Python 3.10 venv via `QBENCH_GRADER_PYTHON`, not the default
+  `python3`.
