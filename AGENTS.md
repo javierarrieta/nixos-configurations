@@ -393,8 +393,8 @@ logs were misread. Measured facts, so the next one starts here:
   is deliberately **not** the fleet password (`users/javier_password_hash` in
   `secrets.yaml`) -- see `modules/nixos/sops-base.nix`, whose whole point is that titan's
   loss must not open every other machine. It is valid for the OVH IP-KVM console and for
-  `sudo` only (titan force-enables `security.sudo.wheelNeedsPassword` via `lib.mkForce`,
-  overriding the fleet's passwordless default). It will **never** work at an SSH password
+  `sudo` on titan. Full NixOS hosts set `security.sudo.wheelNeedsPassword = true`, so `sudo`
+  prompts for the host's configured password. It will **never** work at an SSH password
   prompt --
   `PasswordAuthentication = false` there is by design, not a regression.
 - **PAM log interpretation.** `auth could not identify password for [javier]` is logged

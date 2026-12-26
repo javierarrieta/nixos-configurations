@@ -63,10 +63,6 @@ in
   sopsBase.javierPasswordSecret = "users/javier_password_hash_titan";
   sopsBase.javierPasswordSopsFile = ../../secrets/titan.yaml;
 
-  # common/users.nix turns the sudo password off fleet-wide. A box reachable from the
-  # internet should not hand root to whoever lands a shell as javier, so it comes back
-  # here. mkForce because the common module assigns it unconditionally.
-  security.sudo.wheelNeedsPassword = lib.mkForce true;
   nixSweep.enable = true;
 
   networking.hostName = vars.hostname;
