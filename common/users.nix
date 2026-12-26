@@ -66,7 +66,7 @@
     openssh.authorizedKeys.keys = import ./ssh-keys.nix;
   };
 
-  security.sudo.wheelNeedsPassword = false;
+  security.sudo.wheelNeedsPassword = true;
 
   systemd.tmpfiles.rules = [
     "d /home/javier/.ssh 0700 javier javier -"
