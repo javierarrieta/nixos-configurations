@@ -2189,6 +2189,51 @@ console.log("\ndetector: path-shaped output is not an entropy hit");
 		JSON.stringify({ calls: h.classifierCalls().length, adjudications: entriesOf(h, "secret-routing.adjudicate") }),
 	);
 
+	// Nix store paths contain a content-addressed hash, not a credential. Mask only
+	// that hash for the entropy pass; the original text and all other signals remain.
+	const nixStore = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-example-package";
+	const nix = detectorHarness(REMOTE);
+	await nix.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	nix.setClassifier(CLASSIFIER, classifiedClean());
+	const nixPatch = await nix.result("bash", textBlock(nixStore));
+	check(
+		"a Nix store hash does not create an entropy hit",
+		lastScan(nix).data.hit === null && lastScan(nix).data.hits === 0,
+		JSON.stringify(lastScan(nix)),
+	);
+	check(
+		"Nix store output is left intact without adjudication or taint",
+		nixPatch === undefined && nix.classifierCalls().length === 0 && !sessionTaint(nix.ctx).tainted,
+		JSON.stringify({ patch: nixPatch, calls: nix.classifierCalls().length, taint: sessionTaint(nix.ctx) }),
+	);
+
+	// Masking the hash must not mask the rest of the result: a credential-shaped
+	// signal beside the path still reaches the classifier.
+	const mixed = detectorHarness(REMOTE);
+	await mixed.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	mixed.setClassifier(CLASSIFIER, classifiedClean());
+	const mixedPatch = await mixed.result("bash", textBlock(`${nixStore}\napi_key = "sk-test"`));
+	check(
+		"a Nix store path does not hide a credential signal beside it",
+		lastScan(mixed).data.hit === "api-key" && mixed.classifierCalls().length === 1 && mixedPatch === undefined,
+		JSON.stringify({ scan: lastScan(mixed), calls: mixed.classifierCalls().length, patch: mixedPatch }),
+	);
+
+	// Masking the hash must not dilate an entropy-only token sharing the path
+	// component: zeros would pull its run below the threshold.
+	const sameComponent = detectorHarness(REMOTE);
+	await sameComponent.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	sameComponent.setClassifier(CLASSIFIER, classifiedClean());
+	const sameComponentPatch = await sameComponent.result(
+		"bash",
+		textBlock("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-aB3dF6hJ9kL2mN5pQ8rS1tU4vW7xY0z9"),
+	);
+	check(
+		"an entropy-only token in a Nix store path component still adjudicates",
+		lastScan(sameComponent).data.hit === "high-entropy" && sameComponent.classifierCalls().length === 1 && sameComponentPatch === undefined,
+		JSON.stringify({ scan: lastScan(sameComponent), calls: sameComponent.classifierCalls().length, patch: sameComponentPatch }),
+	);
+
 	// Do not fix the false positive by disabling entropy detection: a run without
 	// path separators still has to reach the classifier.
 	const control = detectorHarness(REMOTE);

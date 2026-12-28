@@ -168,6 +168,11 @@ const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/;
 /** Long base64/hex-looking runs, for the entropy check. A slash is both a path
  * separator and a standard-base64 character; `isEntropyHit` decides between them. */
 const ENTROPY_RUN = /[A-Za-z0-9+/=_-]{32,}/;
+/** A Nix store hash is a content address, not a credential. Mask only the hash
+ * during entropy scanning with spaces (outside ENTROPY_RUN), so the hash cannot
+ * dilute the entropy of an adjacent token in the same path component; the path
+ * and every other signal keep their original offsets and text. */
+const NIX_STORE_HASH = /(\/nix\/store\/)[0-9abcdfghijklmnpqrsvwxyz]{32}(?=-)/g;
 /** 4.0 bits per character is high for base64 of prose or a hash, low for random key material. */
 const ENTROPY_THRESHOLD = 4.0;
 
@@ -285,7 +290,8 @@ function collectHits(text: string): Hit[] {
 			hits.push({ index: match.index ?? 0, length: match[0].length, signal });
 		}
 	}
-	for (const match of text.matchAll(new RegExp(ENTROPY_RUN.source, "g"))) {
+	const entropyText = text.replace(NIX_STORE_HASH, (_match, prefix: string) => prefix + " ".repeat(32));
+	for (const match of entropyText.matchAll(new RegExp(ENTROPY_RUN.source, "g"))) {
 		const run = match[0];
 		if (isEntropyHit(run)) {
 			hits.push({ index: match.index ?? 0, length: run.length, signal: "high-entropy" });
