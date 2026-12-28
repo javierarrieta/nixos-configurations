@@ -149,11 +149,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798050954,
-        "narHash": "sha256-bU+0z3d/lThoyucUvERpJYoa3Zl9f9oNqnqQ8p8m5Tw=",
+        "lastModified": 1798442657,
+        "narHash": "sha256-Tanb0LdneBrCo3HLIZhZh/JEGVVy/2JQ3AZsAxaKaFM=",
         "owner": "javierarrieta",
         "repo": "crucible-strix-halo-flake",
-        "rev": "22217919cde8ff3a5b91c78ffd322e7314231c01",
+        "rev": "a9d7bfd27573d0ee37f07bf3ae452c7fb6b6c3a9",
         "type": "github"
       },
       "original": {
