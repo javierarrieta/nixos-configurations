@@ -210,6 +210,7 @@ let revertingModel = false;
  * `.pin` is written by the router (phase 2) and only read here, for the footer.
  */
 const TAINT_ENTRY = "secret-routing.taint";
+const ADJUDICATE_ENTRY = "secret-routing.adjudicate";
 const CLEAR_ENTRY = "secret-routing.clear";
 const PIN_ENTRY = "secret-routing.pin";
 /** The router's provider id. Hardcoded, and asserted absent from models.json (design doc §8). */
@@ -221,7 +222,16 @@ type EntryLike = {
 	id?: string;
 	type?: string;
 	customType?: string;
-	data?: { reason?: string; from?: ModelRef; pin?: string };
+	data?: {
+		reason?: string;
+		from?: ModelRef;
+		pin?: string;
+		contentHash?: string;
+		contentHashes?: string[];
+		withheld?: boolean;
+		verdict?: string;
+		cause?: string;
+	};
 	message?: { role?: string; provider?: string; model?: string; content?: unknown };
 	// `model_change` carries the selected model, under a different field name from the
 	// assistant message's (`modelId` vs `model`) -- see `dispatchedProvider`.
@@ -815,6 +825,65 @@ export function sessionTaint(ctx: ExtensionContext): TaintState {
 	return state;
 }
 
+/**
+ * Fingerprints of content approved by an operator clear on the current branch.
+ * The clear command copies them from taint and adjudication entries; no content
+ * bytes are stored in the ledger. An unreadable branch yields no approvals, so
+ * the detector keeps its fail-closed behavior.
+ */
+export function clearedContentHashes(ctx: ExtensionContext): ReadonlySet<string> {
+	let branch: unknown;
+	try {
+		branch = ctx.sessionManager.getBranch();
+	} catch {
+		return new Set();
+	}
+	if (!Array.isArray(branch)) return new Set();
+	const hashes = new Set<string>();
+	for (const entry of branch as EntryLike[]) {
+		if (entry?.type !== "custom" || entry.customType !== CLEAR_ENTRY) continue;
+		const approved = entry.data?.contentHashes;
+		if (!Array.isArray(approved)) continue;
+		for (const hash of approved) {
+			if (typeof hash === "string") hashes.add(hash);
+		}
+	}
+	return hashes;
+}
+
+/**
+ * Collect the content fingerprints covered by the next clear. Later results can
+ * be withheld without adding another taint entry, so include their adjudication
+ * entries as well as the first taint.
+ */
+function contentHashesForClear(ctx: ExtensionContext): string[] {
+	let branch: unknown;
+	try {
+		branch = ctx.sessionManager.getBranch();
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(branch)) return [];
+	const hashes = new Set<string>();
+	for (const entry of branch as EntryLike[]) {
+		if (entry?.type !== "custom") continue;
+		const data = entry.data;
+		if (entry.customType === TAINT_ENTRY) {
+			if (typeof data?.contentHash === "string") hashes.add(data.contentHash);
+			continue;
+		}
+		if (entry.customType !== ADJUDICATE_ENTRY || !data || typeof data.contentHash !== "string") continue;
+		const secretDecision =
+			data.withheld === true ||
+			data.verdict === "secret" ||
+			data.verdict === "budget exceeded" ||
+			data.verdict === "turn budget exceeded" ||
+			data.cause === "throw";
+		if (secretDecision) hashes.add(data.contentHash);
+	}
+	return [...hashes];
+}
+
 /** The last pin on the branch. Only this file writes the footer; the router asks for a refresh. */
 function currentPin(ctx: ExtensionContext): string | undefined {
 	let branch: unknown;
@@ -1095,14 +1164,16 @@ export default function (pi: ExtensionAPI) {
 	 * It writes a `secret-routing.clear` entry rather than clearing a flag. That is a
 	 * deliberate change from the first version, which was live-only: the router in
 	 * phase 2 derives on every request, so a clear that lived in memory would be undone
-	 * by the next request rather than by the next restart. What it does NOT do is reach
-	 * compaction: the summarizer uses the conservative arm, which ignores clears, so a
-	 * cleared session's transcript is still gated when it is compacted. And a resume
-	 * warns again, because the transcript still holds the material.
+	 * by the next request rather than by the next restart. It also carries content
+	 * fingerprints so the detector can release those reads without disabling detection
+	 * for other content. What it does NOT do is reach compaction: the summarizer uses
+	 * the conservative arm, which ignores clears, so a cleared session's transcript is
+	 * still gated when it is compacted. And a resume warns again, because the transcript
+	 * still holds the material.
 	 */
 	pi.registerCommand("secret-guard-clear", {
 		description:
-			"Clear this session's secret-guard taint after confirming the trigger was a false positive (operator only; compaction stays gated)",
+			"Clear this session's secret-guard taint and release recorded reads after confirming a false positive (operator only; compaction stays gated)",
 			handler: async (_args: string, ctx: ExtensionContext) => {
 				const state = sessionTaint(ctx);
 				if (!state.tainted) {
@@ -1122,8 +1193,8 @@ export default function (pi: ExtensionAPI) {
 				const ok = await ctx.ui.confirm(
 					"Clear secret taint?",
 					`secret-guard tainted this session because: ${state.trigger ?? "the recorded reason is unknown"}.\n` +
-						"Clearing unblocks remote model routing for this session: a secret-routing.clear\n" +
-						"entry is written, so the guard keeps it. Compaction re-reads the transcript and\n" +
+						"Clearing unblocks remote model routing and releases the recorded withheld reads.\n" +
+						"Other content remains guarded. Compaction re-reads the transcript and\n" +
 						"stays gated, and a resume warns again. Confirm only if the triggering call did not\n" +
 						"actually read a secret (for example the AGENTS.md `coder external-auth access-token`\n" +
 						"probe, which the guard taints deliberately -- see the design doc §9 bullet 5).",
@@ -1133,11 +1204,17 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				const was = state.trigger;
-				// The ledger is the truth: append the reset; the next fold sees it.
-				pi.appendEntry(CLEAR_ENTRY, {});
+				// The ledger is the truth: append the reset and the content approvals;
+				// the next fold and the detector both see them.
+				const contentHashes = contentHashesForClear(ctx);
+				pi.appendEntry(CLEAR_ENTRY, contentHashes.length > 0 ? { contentHashes } : {});
 				updateStatus(ctx);
+				const releaseNote =
+					contentHashes.length > 0
+						? " Recorded detector reads are released; other content remains guarded."
+						: " No content fingerprints were recorded, so no detector read was released; use a local model or /new to read it.";
 				ctx.ui.notify(
-					`secret-guard: taint cleared by operator command. It was: ${was ?? "reason unknown"}. The clear is ` +
+					`secret-guard: taint cleared by operator command. It was: ${was ?? "reason unknown"}.${releaseNote} The clear is ` +
 						`recorded on this branch, so the guard keeps it; compaction still reads the transcript and ` +
 						`stays gated, and a resume warns again.`,
 					"warning",

@@ -18,7 +18,8 @@
  *
  * A withheld result is re-imposed at request time by a `context_with_system` re-scan, so a
  * second extension that restores the original text cannot put it back in an outgoing
- * request whatever order the two `tool_result` handlers ran in (design doc §7).
+ * request whatever order the two `tool_result` handlers ran in (design doc §7). An operator
+ * clear releases matching fingerprints and turns their placeholders into retryable notices.
  *
  * WHY A PREFILTER AND NOT A CLASSIFIER CALL PER RESULT
  *
@@ -56,7 +57,13 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
-import { dispatchedProvider, localProviderInfo, providerIsLocal, sessionTaint } from "./sops-routing-guard.ts";
+import {
+	clearedContentHashes,
+	dispatchedProvider,
+	localProviderInfo,
+	providerIsLocal,
+	sessionTaint,
+} from "./sops-routing-guard.ts";
 
 /** The scan log's entry type. Read by nothing -- it is the measurement, not state. */
 const SCAN_ENTRY = "secret-routing.scan";
@@ -331,6 +338,12 @@ function textOf(content: unknown): string {
 	return parts.join("\n");
 }
 
+/** A non-secret identity for the exact result content and its payload metadata. */
+function contentFingerprint(content: unknown, details?: unknown, structuredContent?: unknown): string {
+	const identity = JSON.stringify([content, details ?? null, structuredContent ?? null]);
+	return createHash("sha256").update(identity).digest("hex");
+}
+
 /**
  * The placeholder a withheld result is replaced with.
  *
@@ -351,6 +364,9 @@ function placeholderText(reason: string): string {
 function withheld(reason: string): { content: Array<{ type: "text"; text: string }> } {
 	return { content: [{ type: "text", text: placeholderText(reason) }] };
 }
+
+const RELEASED_TEXT =
+	"[secret-routing] result released by /secret-guard-clear. The operator approved this content; re-read it if needed.";
 
 export default function (pi: ExtensionAPI) {
 	// The enable signal is the file, not a runtime flag: Nix's `pi.classifier` path emits
@@ -399,15 +415,16 @@ export default function (pi: ExtensionAPI) {
 	 * is the only identity it can use: the placeholder marker is exactly what a restoring
 	 * handler removes, so the marker is absent in the one case the defence exists for.
 	 *
-	 * Cleared nowhere, deliberately -- not even at `session_start`. `/resume` and `/fork`
-	 * replace the session without replacing the extension instance, and those transcripts
-	 * carry the placeholder this map owns, so a clear there would blind the re-scan exactly
-	 * where it is needed. A `/reload` re-runs the factory and so starts with an empty map
-	 * whatever this code does; the transcript still holds the placeholder, which leaves only
-	 * a handler restoring text it never withheld. Not capped either: one entry per
-	 * *withheld* result, not per scanned one (§9 bullet 16).
+	 * Entries survive `/resume` and `/fork`, because those transcripts carry the placeholder
+	 * this map owns. A matching operator clear marks only entries whose content fingerprint
+	 * was approved as released; session replacement alone does not clear them. Released
+	 * entries retain their reason and hash so every request can rewrite the old placeholder
+	 * without retaining the content bytes. A `/reload` starts with an empty map, leaving the
+	 * transcript placeholder in place. Not capped: one entry per *withheld* result, not per
+	 * scanned one (§9 bullet 16).
 	 */
-	const withheldResults = new Map<string, string>();
+	type WithheldResult = { reason: string; contentHash?: string; released?: boolean };
+	const withheldResults = new Map<string, WithheldResult>();
 
 	// Adjudications queue for a slot. pi runs tool calls in parallel, so a single turn
 	// can carry many hit-bearing results and MAX_CONCURRENT is what bounds the burst.
@@ -453,11 +470,15 @@ export default function (pi: ExtensionAPI) {
 	 * is not written again -- otherwise a busy sweep adds one entry per withheld result,
 	 * and the growth §9 bullet 16 accepts is for measurement, not for repetition.
 	 */
-	function appendTaint(ctx: ExtensionContext, reason: string): void {
+	function appendTaint(ctx: ExtensionContext, reason: string, contentHash?: string): void {
 		if (sessionTaint(ctx).tainted) return;
 		// `from` is the *dispatched* model, never the selected one: under a virtual model
 		// `ctx.model` is the router, and a revert target has to name something that ran.
-		pi.appendEntry(TAINT_ENTRY, { reason, from: dispatchedProvider(ctx) });
+		pi.appendEntry(TAINT_ENTRY, {
+			reason,
+			from: dispatchedProvider(ctx),
+			...(contentHash !== undefined ? { contentHash } : {}),
+		});
 	}
 
 	function notifyUnavailableOnce(ctx: ExtensionContext, why: string): void {
@@ -605,6 +626,21 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	/** Mark matching entries released, retaining their metadata to rewrite old placeholders. */
+	function releaseWithheld(contentHash: string | undefined): void {
+		if (contentHash === undefined) return;
+		for (const result of withheldResults.values()) {
+			if (result.contentHash === contentHash) result.released = true;
+		}
+	}
+
+	/** Whether released entries may currently be restored, and mark newly cleared ones. */
+	function releaseClearedResults(ctx: ExtensionContext): boolean {
+		if (withheldResults.size === 0 || sessionTaint(ctx).tainted) return false;
+		for (const contentHash of clearedContentHashes(ctx)) releaseWithheld(contentHash);
+		return true;
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		// Fresh session, fresh counters: the memo is per-session by design, and the
 		// per-turn budget has no turn behind it yet.
@@ -653,6 +689,7 @@ export default function (pi: ExtensionAPI) {
 		// Hoisted out of the `try` so the catch can report how far the scan got. A `const` inside
 		// the block is not in scope in the handler that has to log the failure.
 		let hitsSeen = 0;
+		let contentHash: string | undefined;
 		// Set once an entry has claimed this result's withhold. The catch below writes a second entry
 		// for the same result when a later step throws, and that entry must not claim a withhold the
 		// first one already claimed: `withheld` counts results, not log lines. An entry is not enough
@@ -660,6 +697,7 @@ export default function (pi: ExtensionAPI) {
 		let withholdRecorded = false;
 		try {
 			const text = textOf(event.content);
+			contentHash = contentFingerprint(event.content, event.details, event.structuredContent);
 			const started = performance.now();
 			const scan = scanText(text);
 			const ms = Math.round((performance.now() - started) * 1000) / 1000;
@@ -690,6 +728,11 @@ export default function (pi: ExtensionAPI) {
 			if (scan.veto !== undefined || scan.hits.length === 0) return undefined;
 
 			const verdict = await adjudicate(ctx, text, scan.hits);
+			const cleared =
+				verdict.outcome === "secret" &&
+				contentHash !== undefined &&
+				!sessionTaint(ctx).tainted &&
+				clearedContentHashes(ctx).has(contentHash);
 			// The withhold is decided here, before the entry is written, because the entry is the only
 			// place a withhold is recorded at all: log it after the outcome and the record of what
 			// changed the transcript ends up in a different log from the decision that changed it.
@@ -702,7 +745,7 @@ export default function (pi: ExtensionAPI) {
 			// over `verdict: "secret"`, not over this field, and the field is not a subset of that
 			// population either: a budget decision carries a different verdict string and spends no
 			// classifier call.
-			const willWithhold = verdict.outcome === "secret" && !local;
+			const willWithhold = verdict.outcome === "secret" && !local && !cleared;
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, {
 					tool: event.toolName,
@@ -717,6 +760,8 @@ export default function (pi: ExtensionAPI) {
 					// The provider this result would have gone to. On every entry, not only a
 					// withheld one: the false-positive sample has to be reviewable per destination.
 					provider: dispatched?.provider ?? null,
+					...(contentHash !== undefined ? { contentHash } : {}),
+					...(cleared ? { cleared: true } : {}),
 					...(willWithhold ? { withheld: true } : {}),
 					...(verdict.hits !== undefined ? { hits: verdict.hits } : {}),
 					...(verdict.cached ? { cached: true } : {}),
@@ -747,6 +792,10 @@ export default function (pi: ExtensionAPI) {
 				return undefined;
 			}
 			if (verdict.outcome === "clean") return undefined;
+			if (cleared) {
+				releaseWithheld(contentHash);
+				return undefined;
+			}
 
 			const reason =
 				verdict.budget === "hits"
@@ -754,7 +803,7 @@ export default function (pi: ExtensionAPI) {
 					: verdict.budget === "turn"
 						? `the ${scan.hit} signal in a ${event.toolName} result, past this turn's ${MAX_PER_TURN}-adjudication budget`
 						: `the ${scan.hit} signal in a ${event.toolName} result`;
-			appendTaint(ctx, reason);
+			appendTaint(ctx, reason, contentHash);
 
 			if (local) {
 				ctx.ui.notify(
@@ -773,7 +822,7 @@ export default function (pi: ExtensionAPI) {
 					"have the operator clear a false positive with /secret-guard-clear.",
 				"warning",
 			);
-			withheldResults.set(event.toolCallId, reason);
+			withheldResults.set(event.toolCallId, { reason, contentHash });
 			return withheld(reason);
 		} catch {
 			// A throw is fail-open unless it is caught here: pi logs an extension error and
@@ -794,7 +843,7 @@ export default function (pi: ExtensionAPI) {
 			// instead, the same direction the guard takes when its own `appendEntry` throws.
 			let recorded = true;
 			try {
-				appendTaint(ctx, reason);
+				appendTaint(ctx, reason, contentHash);
 			} catch {
 				recorded = false;
 			}
@@ -852,7 +901,7 @@ export default function (pi: ExtensionAPI) {
 			// against a later `tool_result` handler that restores the original text -- the exact
 			// load order §7 exists for (S5b: no load order of a `tool_result` handler puts the
 			// withheld bytes in a request).
-			withheldResults.set(event.toolCallId, reason);
+			withheldResults.set(event.toolCallId, { reason, contentHash });
 			return withheld(reason);
 		}
 	});
@@ -863,24 +912,57 @@ export default function (pi: ExtensionAPI) {
 	 * Runs after every `context` handler, on the list the request will actually carry, so
 	 * it does not care what order the `tool_result` handlers ran in: a later handler that
 	 * re-emitted the original text is overwritten here, at the only point that decides
-	 * what leaves the machine. No adjudication, no prefilter -- one map lookup per message.
+	 * what leaves the machine. No adjudication or prefilter; released entries also check
+	 * the content fingerprint so a restoring handler cannot substitute different bytes.
 	 *
 	 * Copy-on-write: the changed messages are new objects, so the session's own entries are
-	 * never mutated out from under it. A message that already carries the placeholder, and
-	 * a request with nothing withheld, are left alone (`undefined` means "no change").
+	 * never mutated out from under it. An unreleased message that already carries its
+	 * placeholder, and a request with nothing withheld, are left alone (`undefined` means
+	 * "no change"). A released placeholder becomes the retryable release notice.
 	 */
-	pi.on("context_with_system", async (event) => {
+	pi.on("context_with_system", async (event, ctx) => {
+		const releasesActive = releaseClearedResults(ctx);
 		if (withheldResults.size === 0) return undefined;
 		let changed = false;
 		const messages = event.messages.map((message) => {
-			const candidate = message as { role?: string; toolCallId?: string; content?: unknown };
+			const candidate = message as {
+				role?: string;
+				toolCallId?: string;
+				content?: unknown;
+				details?: unknown;
+				structuredContent?: unknown;
+			};
 			if (candidate?.role !== "toolResult" || typeof candidate.toolCallId !== "string") return message;
-			const reason = withheldResults.get(candidate.toolCallId);
-			if (reason === undefined) return message;
-			const text = placeholderText(reason);
-			if (textOf(candidate.content) === text) return message;
+			const withheldResult = withheldResults.get(candidate.toolCallId);
+			if (withheldResult === undefined) return message;
+			const text = placeholderText(withheldResult.reason);
+			const candidateText = textOf(candidate.content);
+			const replacement = (replacementText: string) => ({
+				...message,
+				content: [{ type: "text" as const, text: replacementText }],
+				details: undefined,
+				structuredContent: undefined,
+			});
+			if (releasesActive && withheldResult.released === true) {
+				if (candidateText === text) {
+					changed = true;
+					return replacement(RELEASED_TEXT);
+				}
+				if (candidateText === RELEASED_TEXT) {
+					if (candidate.details === undefined && candidate.structuredContent === undefined) return message;
+					changed = true;
+					return replacement(RELEASED_TEXT);
+				}
+				if (
+					withheldResult.contentHash !== undefined &&
+					contentFingerprint(candidate.content, candidate.details, candidate.structuredContent) === withheldResult.contentHash
+				) {
+					return message;
+				}
+			}
+			if (candidateText === text) return message;
 			changed = true;
-			return { ...message, content: [{ type: "text" as const, text }] };
+			return replacement(text);
 		});
 		return changed ? { messages } : undefined;
 	});
