@@ -302,6 +302,13 @@ let
       # 26214 was 10% of the 262144-token window.
       reserveTokens = 39321;
     };
+    subagents = {
+      modelScope = {
+        enforce = true;
+        strict = true;
+        agents.reviewer.allow = [ "inherit" ];
+      };
+    };
     # Model whitelist: every self-hosted provider this flake declares, plus the
     # scoped remote models above. Everything else pi can reach leaves the /model
     # list and the Ctrl+P cycle.
@@ -1073,10 +1080,18 @@ in
             # non-canonical file self-heals on the first switch instead of
             # reporting itself as changed forever after.
             if [ -f "$_target" ]; then
-              if ! $_pi_jq -s -S '.[0] * .[1]' "$_target" "$_declared" > "$_tmp"; then
+              # Replace a declared model scope as a unit so a legacy global
+              # allow list cannot survive when a reviewer-only scope exists.
+              if ! $_pi_jq -s -S '.[0] as $existing | .[1] as $declared | ($existing * $declared) | if $declared.subagents?.modelScope == null then . else .subagents.modelScope = $declared.subagents.modelScope end' "$_target" "$_declared" > "$_tmp"; then
                 rm -f "$_tmp"
-                echo "piAgentConfig: failed to merge $_target, leaving it untouched" >&2
-                return 0
+                # A declared scope must never silently leave an old scope active.
+                # Only an explicitly absent scope retains best-effort behavior.
+                if $_pi_jq -e '.subagents.modelScope == null' "$_declared" >/dev/null 2>&1; then
+                  echo "piAgentConfig: failed to merge $_target, leaving it untouched" >&2
+                  return 0
+                fi
+                echo "piAgentConfig: failed to merge $_target with a declared subagents.modelScope; aborting activation" >&2
+                return 1
               fi
             else
               if ! $_pi_jq -S . "$_declared" > "$_tmp"; then
