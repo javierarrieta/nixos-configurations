@@ -1501,20 +1501,18 @@ Marked **accepted**, **mitigated**, or **deferred**, as in 2026-12-02.
     numbers exist —
     and it must be taken before the router ships, because phase 2 adds no logging but inherits
     every entry.
-17. **The re-scan's memory of what it withheld is module state, so a `/reload` starts without
-    it.** §7's defence re-imposes the placeholder at request time, and it identifies a withheld
-    result by `toolCallId` — the placeholder marker cannot serve, because a handler that
-    restores the text is precisely one that removed the marker. That map lives in the extension
-    instance, so `/reload` re-runs the factory and it begins empty. What this does **not** cost:
-    the placeholder is already in the transcript, so every ordinary request stays gated, and
-    `/resume` and `/fork` keep the instance (the map is deliberately not cleared at
-    `session_start`, or the defence would go blind on the transcripts it exists for). What is
-    left is narrow: a handler that restores bytes it did not withhold — against the transcript,
-    or from its own out-of-band copy — for a result withheld before the reload. **Accepted** for
-    phase 1: nobody ships such a handler today, and the alternative is a ledger entry per
-    withheld result plus a fold on the request path, which trades a hot-path cost and byte
-    growth for a case with no implementation. Revisit it if a second extension that touches
-    `tool_result` content arrives.
+17. **The re-scan map is rebuilt from the ledger at `session_start`, so a `/reload` or fresh
+    resume recovers it for withheld results written after this change.** §7's defence re-imposes
+    the placeholder at request time, and it identifies a withheld result by `toolCallId` — the
+    placeholder marker cannot serve, because a handler that restores the text is precisely one
+    that removed the marker. Each withheld `secret-routing.adjudicate` entry records
+    `toolCallId`, `withheldReason` and `contentHash`; `session_start` reconstructs the map from
+    the current branch, so both request-time re-imposition and an operator release rewrite
+    survive a reload. `/resume` and `/fork` also keep the instance, and reconstruction refreshes
+    it from their branch. What remains narrow: entries written before those fields existed (or
+    whose ledger write failed) cannot be reconstructed, so a handler restoring bytes it did not
+    withhold for a pre-change result remains outside the defense. **Accepted** for legacy
+    transcripts; new withheld results carry the fields.
 
 18. **A veto suppresses the taint as well as the adjudication, for the whole result.** The
     veto set is tested before any hit (`scanText`), and a vetoed result returns before

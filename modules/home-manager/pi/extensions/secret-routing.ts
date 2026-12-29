@@ -338,9 +338,9 @@ function textOf(content: unknown): string {
 	return parts.join("\n");
 }
 
-/** A non-secret identity for the exact result content and its payload metadata. */
-function contentFingerprint(content: unknown, details?: unknown, structuredContent?: unknown): string {
-	const identity = JSON.stringify([content, details ?? null, structuredContent ?? null]);
+/** A non-secret identity for the model-visible result content. */
+function contentFingerprint(content: unknown): string {
+	const identity = JSON.stringify(content);
 	return createHash("sha256").update(identity).digest("hex");
 }
 
@@ -416,12 +416,12 @@ export default function (pi: ExtensionAPI) {
 	 * handler removes, so the marker is absent in the one case the defence exists for.
 	 *
 	 * Entries survive `/resume` and `/fork`, because those transcripts carry the placeholder
-	 * this map owns. A matching operator clear marks only entries whose content fingerprint
-	 * was approved as released; session replacement alone does not clear them. Released
-	 * entries retain their reason and hash so every request can rewrite the old placeholder
-	 * without retaining the content bytes. A `/reload` starts with an empty map, leaving the
-	 * transcript placeholder in place. Not capped: one entry per *withheld* result, not per
-	 * scanned one (§9 bullet 16).
+	 * this map owns. `/reload` starts with an empty map, so `session_start` rebuilds entries
+	 * from the ledger fields on withheld adjudication records. A matching operator clear
+	 * marks only entries whose content fingerprint was approved as released; session
+	 * replacement alone does not clear them. Released entries retain their reason and hash
+	 * so every request can rewrite the old placeholder without retaining the content bytes.
+	 * Not capped: one entry per *withheld* result, not per scanned one (§9 bullet 16).
 	 */
 	type WithheldResult = { reason: string; contentHash?: string; released?: boolean };
 	const withheldResults = new Map<string, WithheldResult>();
@@ -641,6 +641,32 @@ export default function (pi: ExtensionAPI) {
 		return true;
 	}
 
+	/** Rebuild withheld entries from the branch ledger after reload or a fresh resume. */
+	function restoreWithheldResults(ctx: ExtensionContext): void {
+		let branch: unknown;
+		try {
+			branch = ctx.sessionManager.getBranch();
+		} catch {
+			return;
+		}
+		if (!Array.isArray(branch)) return;
+		for (const raw of branch) {
+			const entry = raw as {
+				type?: string;
+				customType?: string;
+				data?: { withheld?: boolean; toolCallId?: string; withheldReason?: string; contentHash?: string };
+			};
+			if (entry?.type !== "custom" || entry.customType !== ADJUDICATE_ENTRY) continue;
+			const data = entry.data;
+			if (!data || data.withheld !== true) continue;
+			if (typeof data.toolCallId !== "string" || typeof data.withheldReason !== "string") continue;
+			withheldResults.set(data.toolCallId, {
+				reason: data.withheldReason,
+				...(typeof data.contentHash === "string" ? { contentHash: data.contentHash } : {}),
+			});
+		}
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		// Fresh session, fresh counters: the memo is per-session by design, and the
 		// per-turn budget has no turn behind it yet.
@@ -649,6 +675,7 @@ export default function (pi: ExtensionAPI) {
 		admittedThisTurn = 0;
 		memo.clear();
 		servedModel = undefined;
+		restoreWithheldResults(ctx);
 		// A detector that failed to load is otherwise indistinguishable from a clean
 		// session: pi logs a failed extension and loads the rest. One line per session
 		// makes the two states different.
@@ -697,7 +724,7 @@ export default function (pi: ExtensionAPI) {
 		let withholdRecorded = false;
 		try {
 			const text = textOf(event.content);
-			contentHash = contentFingerprint(event.content, event.details, event.structuredContent);
+			contentHash = contentFingerprint(event.content);
 			const started = performance.now();
 			const scan = scanText(text);
 			const ms = Math.round((performance.now() - started) * 1000) / 1000;
@@ -746,6 +773,12 @@ export default function (pi: ExtensionAPI) {
 			// population either: a budget decision carries a different verdict string and spends no
 			// classifier call.
 			const willWithhold = verdict.outcome === "secret" && !local && !cleared;
+			const reason =
+				verdict.budget === "hits"
+					? `a ${event.toolName} result with ${verdict.hits} distinct secret-shaped hits, over the ${MAX_WINDOWS}-window budget`
+					: verdict.budget === "turn"
+						? `the ${scan.hit} signal in a ${event.toolName} result, past this turn's ${MAX_PER_TURN}-adjudication budget`
+						: `the ${scan.hit} signal in a ${event.toolName} result`;
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, {
 					tool: event.toolName,
@@ -762,7 +795,7 @@ export default function (pi: ExtensionAPI) {
 					provider: dispatched?.provider ?? null,
 					...(contentHash !== undefined ? { contentHash } : {}),
 					...(cleared ? { cleared: true } : {}),
-					...(willWithhold ? { withheld: true } : {}),
+					...(willWithhold ? { withheld: true, toolCallId: event.toolCallId, withheldReason: reason } : {}),
 					...(verdict.hits !== undefined ? { hits: verdict.hits } : {}),
 					...(verdict.cached ? { cached: true } : {}),
 					...(verdict.why ? { why: verdict.why } : {}),
@@ -797,12 +830,6 @@ export default function (pi: ExtensionAPI) {
 				return undefined;
 			}
 
-			const reason =
-				verdict.budget === "hits"
-					? `a ${event.toolName} result with ${verdict.hits} distinct secret-shaped hits, over the ${MAX_WINDOWS}-window budget`
-					: verdict.budget === "turn"
-						? `the ${scan.hit} signal in a ${event.toolName} result, past this turn's ${MAX_PER_TURN}-adjudication budget`
-						: `the ${scan.hit} signal in a ${event.toolName} result`;
 			appendTaint(ctx, reason, contentHash);
 
 			if (local) {
@@ -850,6 +877,7 @@ export default function (pi: ExtensionAPI) {
 			// The throw path writes an adjudication entry too. Without it the results that never
 			// reached a verdict are absent from the same log their denominator lives in, and every
 			// rate in §2b is computed over a population with the failures quietly removed.
+			const willWithholdHere = !withholdRecorded && (!local || !recorded);
 			try {
 				pi.appendEntry(ADJUDICATE_ENTRY, {
 					tool: event.toolName,
@@ -862,6 +890,8 @@ export default function (pi: ExtensionAPI) {
 					// leaves it out of that denominator.
 					cause: "throw",
 					why: "detector threw before a verdict",
+					toolCallId: event.toolCallId,
+					...(contentHash !== undefined ? { contentHash } : {}),
 					...(hitsSeen > 0 ? { hits: hitsSeen } : {}),
 					// The withhold this path is about to perform, recorded on the entry that documents it --
 					// unless an earlier entry already claimed it. `!local || !recorded` is exactly the
@@ -869,7 +899,7 @@ export default function (pi: ExtensionAPI) {
 					// entry above already carried the field, which a local dispatch never does. Claiming it
 					// twice would make `withheld` an entry count; not claiming it here when nothing else did
 					// would leave a withheld read counted as zero.
-					...(!withholdRecorded && (!local || !recorded) ? { withheld: true } : {}),
+					...(willWithholdHere ? { withheld: true, withheldReason: reason } : {}),
 					...(recorded ? {} : { taintEntryWritten: false }),
 				});
 			} catch {
@@ -955,7 +985,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (
 					withheldResult.contentHash !== undefined &&
-					contentFingerprint(candidate.content, candidate.details, candidate.structuredContent) === withheldResult.contentHash
+					contentFingerprint(candidate.content) === withheldResult.contentHash
 				) {
 					return message;
 				}

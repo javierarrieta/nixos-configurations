@@ -2671,6 +2671,64 @@ console.log("\ndetector: one clear covers every withheld result (issue #233)");
 	check("the cleared results do not re-taint the session", !sessionTaint(h.ctx).tainted);
 }
 
+console.log("\ndetector: clear release ignores volatile tool details (issue #233)");
+{
+	const h = detectorHarness(REMOTE);
+	await h.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	const first = await h.result("bash", textBlock(SECRET_TEXT), {
+		details: { fullOutputPath: "/tmp/pi-bash-first.txt" },
+	});
+	check("the bash result is withheld before the clear", Array.isArray(first?.content), JSON.stringify(first));
+	await h.runCommand("secret-guard-clear");
+	const retried = await h.result("bash", textBlock(SECRET_TEXT), {
+		details: { fullOutputPath: "/tmp/pi-bash-second.txt" },
+	});
+	check("a cleared bash re-read with a fresh temp path is allowed", retried === undefined, JSON.stringify(retried));
+	check("the re-read does not re-taint the session", !sessionTaint(h.ctx).tainted);
+}
+
+console.log("\ndetector: a cleared placeholder is rewritten after reload (issue #233)");
+{
+	const first = detectorHarness(REMOTE);
+	await first.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	const sweep = Array.from({ length: 24 }, (_, i) => `token = "p${i}"`).join("\n");
+	const patch = await first.result("read", textBlock(sweep));
+	const id = first.lastResultEvent().toolCallId;
+	await first.runCommand("secret-guard-clear");
+	const placeholder = { role: "toolResult", toolCallId: id, toolName: "read", content: patch.content, isError: false };
+	const second = detectorHarness(REMOTE);
+	await second.start("resume", [...first.appended(), { message: placeholder }]);
+	const released = await second.contextWithSystem([placeholder]);
+	check(
+		"the cleared placeholder is rewritten in a fresh extension instance",
+		released !== undefined && /released/i.test(JSON.stringify(released)) && !/Do not retry/.test(JSON.stringify(released)),
+		JSON.stringify(released),
+	);
+}
+
+console.log("\ndetector: a clear releases a throw-withheld read from a tainted session (issue #233)");
+{
+	const h = detectorHarness(REMOTE);
+	await h.start("startup", [{ message: { role: "assistant", content: [] } }]);
+	h.setClassifier(CLASSIFIER, classifiedSecret());
+	await h.result("read", textBlock(SECRET_TEXT));
+	const findOfType = h.ctx.modelRegistry.findOfType;
+	h.ctx.modelRegistry.findOfType = () => {
+		throw new Error("stub: registry exploded");
+	};
+	const thrownText = `${SECRET_TEXT}\nsecond marker`;
+	const thrown = await h.result("read", textBlock(thrownText));
+	check("the already-tainted throw result is withheld", Array.isArray(thrown?.content), JSON.stringify(thrown));
+	h.ctx.modelRegistry.findOfType = findOfType;
+	await h.runCommand("secret-guard-clear");
+	const clear = entriesOf(h, "secret-routing.clear").at(-1);
+	check("the clear includes the throw-withheld fingerprint", clear?.data.contentHashes?.length === 2, JSON.stringify(clear?.data));
+	const reread = await h.result("read", textBlock(thrownText));
+	check("re-reading the throw-withheld content is allowed", reread === undefined, JSON.stringify(reread));
+	check("and does not re-taint the session", !sessionTaint(h.ctx).tainted);
+}
+
 console.log("\ndetector: a legacy clear explains unreleased reads (issue #233)");
 {
 	const h = detectorHarness(REMOTE);
