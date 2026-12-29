@@ -235,7 +235,9 @@ export function summarise(sessions, labels = {}, thresholds = THRESHOLDS) {
 	const secretVerdicts = adjudications.filter((a) => a.verdict === "secret" && a.cached !== true);
 	const cachedSecrets = adjudications.filter((a) => a.verdict === "secret" && a.cached === true);
 	const withheld = adjudications.filter((a) => a.withheld === true);
-	const budgetWithholds = adjudications.filter((a) => CLASSIFIER_FREE_VERDICTS.has(a.verdict));
+	// An operator-cleared budget re-read passed instead of being withheld; keep the
+	// original verdict for audit, but do not count it as another withhold.
+	const budgetWithholds = adjudications.filter((a) => CLASSIFIER_FREE_VERDICTS.has(a.verdict) && a.cleared !== true);
 	const labelled = secretVerdicts.filter((a) => labelFor(a) === "fp" || labelFor(a) === "tp");
 	const falsePositives = labelled.filter((a) => labelFor(a) === "fp").length;
 
