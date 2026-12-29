@@ -356,9 +356,16 @@ sudo sh -c 'umask 077; age-keygen -o /run/titan-key.in'
 sudo age-keygen -y /run/titan-key.in
 
 # 2. on a workstation holding an admin key — put that age1… in .sops.yaml under the
-#    ^secrets/titan\.yaml$ rule (replacing the old titan line), then re-encrypt:
+#    ^secrets/titan\.yaml$ rule (replacing the old titan line), then apply the new
+#    recipient list and rotate the SOPS data key:
 sops updatekeys secrets/titan.yaml -y
-#    verify 5 recipients, unchanged plaintext, secrets.yaml untouched; PR both files.
+sops rotate -i secrets/titan.yaml
+#    `rotate` does not read recipients from .sops.yaml; `updatekeys` applies the new
+#    recipient list, then `rotate` re-encrypts under a fresh data key. `updatekeys`
+#    alone preserves the data key, so a removed recipient could still decrypt with
+#    the old key recovered from git history.
+#    verify the new recipient replaced the old one, plaintext unchanged,
+#    secrets.yaml untouched; PR both files.
 
 # 3. back on titan — the script needs a working tree, and comin's checkout is a BARE repo
 #    with no files in it, so clone one. /run is tmpfs, so it leaves nothing on the disk.
@@ -371,6 +378,14 @@ sudo sh /run/nixcfg/scripts/titan-age-key-swap.sh \
 `--repo` is mandatory: the auto-detect cannot work, since neither comin's bare repo nor a
 fresh clone has a fixed location. A persistent checkout (`/root/nixos-configurations`) works
 just as well — it holds only encrypted secrets.
+
+**Rotating the data key does not rotate the credentials.** It stops a removed recipient from
+decrypting versions committed after the rotation, but any secret value already committed
+under the old data key is still recoverable from git history with the removed recipient's
+key. To revoke a removed recipient's access to existing credentials, rotate the values
+themselves (`k3s_token_titan`, `ssh_keys/titan_host_private`, `wireguard.titan_private_key`,
+`network_env`/`minio_env` credentials, `javier_password_hash_titan`) after the data-key
+rotation.
 
 The script stops `comin` for the duration and restarts it if it was running. A concurrent
 `switch-to-configuration` that reads the key file mid-`cp` fails to decrypt in a way that is
