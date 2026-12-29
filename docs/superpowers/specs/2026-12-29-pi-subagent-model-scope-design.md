@@ -53,6 +53,13 @@ leaves other agent names unchanged. A reviewer launch that supplies an explicit
 `model` is rejected unless that model is allowed. Omitting `model` preserves the
 normal inherited-model behavior.
 
+Activation must replace the complete declared `subagents.modelScope` subtree
+when merging the declared settings with the existing writable `settings.json`.
+The existing recursive merge must not leave a legacy global `allow` list or
+other old scope rules in the effective configuration when a declared scope
+exists; unrelated settings remain preserved. If no declared scope exists,
+activation leaves the existing settings unchanged.
+
 ### D3 — meaning of `inherit`
 
 `inherit` means the current parent session model at launch time. It prevents an
@@ -67,7 +74,9 @@ explicitly rather than inferred.
 
 ### D4 — no other configuration changes
 
-Do not add a dispatch wrapper, edit `modules/home-manager/pi/AGENTS.md`, change
+The activation-merge adjustment in D2 is part of this change; no other
+configuration changes are authorized. Do not add a dispatch wrapper, edit
+`modules/home-manager/pi/AGENTS.md`, change
 `piZdrRemoteModels`, change `piScopedRemoteModels`, or alter the parent default
 `llm01-halogen/halogen-current`. No push, PR, merge, Nix switch, or live model
 change is authorized by this spec.
@@ -76,9 +85,11 @@ change is authorized by this spec.
 
 | File | Change |
 | --- | --- |
-| `modules/home-manager/pi/default.nix` | Add the reviewer-only `subagents.modelScope` block to `piSettings`. |
+| `modules/home-manager/pi/default.nix` | Add the reviewer-only `subagents.modelScope` block to `piSettings` and replace the existing scope subtree during activation merge. |
 | `scripts/pi-subagent-model-scope-tests.mjs` | New focused regression test for allowed inheritance and rejected explicit overrides. |
 | `scripts/pi-subagent-model-scope-tests.sh` | New test entry point that resolves the pinned pi-subagents runtime and runs the test with Bun. |
+| `.github/workflows/verify.yml` | Run the new model-scope regression test in the existing `pi-guard` CI job with the pinned runtime. |
+| `docs/superpowers/plans/2026-12-29-pi-subagent-model-scope-implementation.md` | Implementation plan for the policy, regression tests, CI wiring, and verification. |
 | `docs/superpowers/specs/2026-12-29-pi-subagent-model-scope-design.md` | This design record. |
 
 ## 4. Verification
@@ -88,13 +99,14 @@ change is authorized by this spec.
    implementation and confirm it fails because the override is currently
    accepted; after the policy is added, the same test must pass. The test must
    also prove that an inherited reviewer launch remains allowed.
-2. Run `scripts/pi-secret-guard-tests.sh`; the baseline is 429 tests plus 20
-   commit-guard tests, all passing.
+2. Run `scripts/pi-secret-guard-tests.sh`; the baseline at the 2026-12-29 #265
+   merge is 444 secret-guard tests plus 20 commit-guard tests, all passing.
 3. Run the new model-scope test entry point and confirm both positive and
    negative cases pass.
-4. Evaluate or render the pi settings with Nix and confirm the generated JSON
+4. Evaluate or render the pi settings with Nix and run the regression test with
+   a fixture containing a legacy global scope. Confirm the effective merged JSON
    contains exactly the reviewer-scoped `modelScope` block and no global model
-   override.
+   override, while unrelated settings remain preserved.
 5. Review the final diff for unintended changes to model catalogs, secret
    routing, global instructions, or live deployment files.
 
