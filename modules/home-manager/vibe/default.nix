@@ -85,10 +85,44 @@ let
     sopsKeysPath
   ];
 
+  reviewerAgent = {
+    agent_type = "agent";
+    display_name = "Reviewer";
+    description = "Approval-gated maintainer review of the current Git changes.";
+    instructions = ''
+      Review the current Git changes as a maintainer.
+
+      First inspect the repository instructions, git status, and the complete
+      diff. Read the surrounding implementation and relevant tests before
+      judging a change. Look for correctness bugs, security problems,
+      regressions, missing tests, and inconsistencies with the repository's
+      conventions. Prioritize actionable findings over style preferences.
+
+      Report each finding with severity, a concise explanation, and an exact
+      file and line reference when possible. If there are no findings, say so
+      and mention any remaining testing uncertainty.
+
+      Shell access is approval-gated rather than read-only. Do not edit,
+      create, delete, stage, commit, push, or otherwise mutate files as part
+      of the review. Do not treat the absence of a test as a defect when the
+      change is configuration-only unless the behavior is unvalidated or
+      risky.
+    '';
+    disabled_tools = [
+      "edit"
+      "write_file"
+    ];
+    tools = {
+      bash = {
+        permission = "ask";
+      };
+    };
+  };
+
   vibeConfig = {
-    # Match Pi's operator-in-the-loop workflow. Edits may be proposed, but
-    # commands and sensitive reads should remain visible decisions.
-    default_approval_policy = "ask";
+    # Auto-run calls Vibe classifies as safe while keeping risky commands and
+    # sensitive reads as visible decisions.
+    default_approval_policy = "smart-approve";
 
     # Home Manager owns the installed version; Vibe must not mutate itself.
     enable_update_checks = false;
@@ -144,10 +178,15 @@ in
   # precedence over this global setting and must chain these hooks itself.
   programs.git.settings.core.hooksPath = "${userOptions.userHome}/.config/git/hooks";
 
+  # Vibe's native agent profile is the portable equivalent of Pi's one-shot
+  # review extension. It is opt-in via `/agent reviewer` or `vibe --agent
+  # reviewer`; the normal coding agent remains the default. File-editing tools
+  # are disabled; bash remains approval-gated rather than read-only.
   # Vibe writes credentials, sessions and mutable state under ~/.vibe. Only the
   # declarative config is managed here, so `vibe --setup` remains usable.
   home.file = {
     ".vibe/config.toml".source = tomlFormat.generate "vibe-config.toml" vibeConfig;
+    ".vibe/agents/reviewer.toml".source = tomlFormat.generate "vibe-reviewer.toml" reviewerAgent;
   }
   // gitHookFiles;
 }
