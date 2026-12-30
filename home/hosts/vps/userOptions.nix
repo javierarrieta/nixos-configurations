@@ -1,6 +1,7 @@
 {
   username = "javier";
   userHome = "/home/javier";
+  codeDir = "/home/javier/code";
   gitName = "Javier Arrieta";
   gitEmail = "javier@techdelivery.es";
   gitDefaultBranch = "main";
