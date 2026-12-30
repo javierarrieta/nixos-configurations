@@ -159,5 +159,39 @@ if ! (
 fi
 cmp -s "$NO_SCOPE_MALFORMED" "$TMP_DIR/no-scope-malformed-expected.json"
 
+# Missing target + declared scope: a copy failure must abort, not skip the scope.
+FAIL_COPY_JQ="$TMP_DIR/fail-copy-jq"
+printf '%s\n' \
+  '#!/bin/bash' \
+  'if [ "$1" = "-S" ] && [ "$2" = "." ]; then exit 1; fi' \
+  "exec \"$JQ\" \"\$@\"" > "$FAIL_COPY_JQ"
+chmod +x "$FAIL_COPY_JQ"
+
+MISSING_TARGET="$TMP_DIR/missing-target.json"
+if (
+  set -u
+  _pi_jq="$FAIL_COPY_JQ"
+  . "$TMP_DIR/merge-function.sh"
+  _merge_pi_json "$SETTINGS" "$MISSING_TARGET"
+) >"$TMP_DIR/missing-target.log" 2>&1; then
+  echo "copy failure with a missing target and declared model scope must abort activation" >&2
+  cat "$TMP_DIR/missing-target.log" >&2
+  exit 1
+fi
+[ ! -e "$MISSING_TARGET" ]
+
+MISSING_NO_SCOPE="$TMP_DIR/missing-no-scope.json"
+if ! (
+  set -u
+  _pi_jq="$FAIL_COPY_JQ"
+  . "$TMP_DIR/merge-function.sh"
+  _merge_pi_json "$NO_SCOPE_DECLARED" "$MISSING_NO_SCOPE"
+) >"$TMP_DIR/missing-no-scope.log" 2>&1; then
+  echo "copy failure without a declared scope must remain best-effort" >&2
+  cat "$TMP_DIR/missing-no-scope.log" >&2
+  exit 1
+fi
+[ ! -e "$MISSING_NO_SCOPE" ]
+
 PI_SUBAGENTS_DIR="$MODULE" PI_SETTINGS_JSON="$EFFECTIVE_SETTINGS" \
   "$BUN" test "$REPO/scripts/pi-subagent-model-scope-tests.mjs"

@@ -1096,8 +1096,14 @@ in
             else
               if ! $_pi_jq -S . "$_declared" > "$_tmp"; then
                 rm -f "$_tmp"
-                echo "piAgentConfig: cannot read the declared $_declared, leaving it untouched" >&2
-                return 0
+                # A declared scope must be installed; only an explicitly absent
+                # scope keeps the best-effort behavior.
+                if $_pi_jq -e '.subagents.modelScope == null' "$_declared" >/dev/null 2>&1; then
+                  echo "piAgentConfig: cannot read the declared $_declared, leaving it untouched" >&2
+                  return 0
+                fi
+                echo "piAgentConfig: cannot install the declared $_declared with a declared subagents.modelScope; aborting activation" >&2
+                return 1
               fi
             fi
             chmod 0644 "$_tmp"
