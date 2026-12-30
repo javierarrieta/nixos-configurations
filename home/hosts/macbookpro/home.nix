@@ -19,6 +19,7 @@ in
 {
   imports = [
     ../../../modules/home-manager/base.nix
+    ../../../modules/home-manager/vibe
     ../../../modules/home-manager/editors.nix
     ../../../modules/home-manager/term.nix
     ../../../modules/home-manager/media.nix

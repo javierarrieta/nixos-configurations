@@ -14,6 +14,8 @@ let
 in
 base
 // {
+  codeDir = base.codeDir;
+
   # Merged per-key rather than with a plain `//` on the whole attrset: `//` would
   # replace `pi` wholesale and drop any future `pi.enable` the base grows, which is
   # exactly the kind of silent loss this file exists to prevent.

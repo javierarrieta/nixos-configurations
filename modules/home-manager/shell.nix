@@ -17,9 +17,9 @@ let
   # (coder-templates `templates/podman-template/main.tf`, k8s-titan
   # `coder/templates/dev/main.tf`), so a `git clone` from the landing directory has
   # no ~/code to drop into. Found 2026-10-19: `hm-pull`/`hm-update` failed in every
-  # coder workspace because CODE_DIR was hardcoded to $HOME/code. Override per host
-  # with `codeDir` in that host's userOptions.nix.
-  codeDir = userOptions.codeDir or "${userOptions.userHome}/code";
+  # coder workspace because CODE_DIR was hardcoded to $HOME/code. Every host
+  # declares its layout explicitly in userOptions.nix.
+  codeDir = userOptions.codeDir;
   # Home Manager is applied from the pushed repo rather than a local checkout, so
   # `hm-apply` works on a machine that has no $CODE_DIR/nixos-configurations at
   # all, and always builds the commit GitHub actually has (nix fetches that flake's
