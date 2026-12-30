@@ -304,5 +304,15 @@ jobs:
           echo "bun: $BUN"
           echo "BUN=$BUN/bin/bun" >> "$GITHUB_ENV"
 
+      - name: Install pinned pi-subagents test runtime
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pi-subagents" \
+            --ignore-scripts --legacy-peer-deps --no-audit --no-fund \
+            pi-subagents@0.76.0
+          echo "PI_SUBAGENTS_DIR=$RUNNER_TEMP/pi-subagents/node_modules/pi-subagents" >> "$GITHUB_ENV"
+
       - name: Behavioural tests (guard + compaction summarizer + detector)
         run: ./scripts/pi-secret-guard-tests.sh
+
+      - name: Model-scope behavioural tests
+        run: ./scripts/pi-subagent-model-scope-tests.sh
