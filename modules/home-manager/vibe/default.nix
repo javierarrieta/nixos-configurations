@@ -7,6 +7,15 @@
 
 let
   tomlFormat = pkgs.formats.toml { };
+  piSecretScanner = ../pi/extensions/pi-secret-guard-scanner.ts;
+  gitSecretGuard = ./hooks/git-secret-guard.mjs;
+  gitSecretHook =
+    action:
+    pkgs.writeShellScript "vibe-git-secret-guard-${action}" ''
+      set -eu
+      export PI_SECRET_SCANNER="${piSecretScanner}"
+      exec ${pkgs.bun}/bin/bun "${gitSecretGuard}" ${action}
+    '';
 
   # Vibe resolves file-tool patterns against absolute paths. Keep this tied to
   # the Home Manager user's home rather than duplicating the macOS path.
@@ -90,6 +99,13 @@ let
 in
 {
   home.packages = [ unstablePkgs.mistral-vibe ];
+
+  # Install the deterministic half of Pi's outbound secret guard as ordinary
+  # Git hooks. This protects commits and pushes even when no agent is running.
+  programs.git.settings.core.hooksPath = "${userOptions.userHome}/.config/git/hooks";
+
+  home.file.".config/git/hooks/pre-commit".source = gitSecretHook "pre-commit";
+  home.file.".config/git/hooks/pre-push".source = gitSecretHook "pre-push";
 
   # Vibe writes credentials, sessions and mutable state under ~/.vibe. Only the
   # declarative config is managed here, so `vibe --setup` remains usable.
