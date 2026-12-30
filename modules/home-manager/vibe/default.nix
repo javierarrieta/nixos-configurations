@@ -17,6 +17,44 @@ let
       exec ${pkgs.bun}/bin/bun "${gitSecretGuard}" ${action} "$@"
     '';
 
+  # core.hooksPath replaces the repository's .git/hooks directory. Install a
+  # wrapper for every standard hook so the non-scanning hooks can still invoke
+  # the repository's original hook instead of silently disappearing.
+  gitHookNames = [
+    "applypatch-msg"
+    "pre-applypatch"
+    "post-applypatch"
+    "pre-commit"
+    "pre-merge-commit"
+    "prepare-commit-msg"
+    "commit-msg"
+    "post-commit"
+    "pre-rebase"
+    "post-checkout"
+    "post-merge"
+    "pre-push"
+    "pre-receive"
+    "update"
+    "proc-receive"
+    "post-receive"
+    "post-update"
+    "reference-transaction"
+    "push-to-checkout"
+    "pre-auto-gc"
+    "post-rewrite"
+    "sendemail-validate"
+    "fsmonitor-watchman"
+    "post-index-change"
+  ];
+  gitHookFiles = builtins.listToAttrs (
+    map (action: {
+      name = ".config/git/hooks/${action}";
+      value = {
+        source = gitSecretHook action;
+      };
+    }) gitHookNames
+  );
+
   # Vibe resolves file-tool patterns against absolute paths. Keep this tied to
   # the Home Manager user's home rather than duplicating the macOS path.
   sopsKeysPath = "${userOptions.userHome}/.config/sops/**";
@@ -102,12 +140,14 @@ in
 
   # Install the deterministic half of Pi's outbound secret guard as ordinary
   # Git hooks. This protects commits and pushes even when no agent is running.
+  # A repository-local core.hooksPath (for example Husky or Lefthook) takes
+  # precedence over this global setting and must chain these hooks itself.
   programs.git.settings.core.hooksPath = "${userOptions.userHome}/.config/git/hooks";
-
-  home.file.".config/git/hooks/pre-commit".source = gitSecretHook "pre-commit";
-  home.file.".config/git/hooks/pre-push".source = gitSecretHook "pre-push";
 
   # Vibe writes credentials, sessions and mutable state under ~/.vibe. Only the
   # declarative config is managed here, so `vibe --setup` remains usable.
-  home.file.".vibe/config.toml".source = tomlFormat.generate "vibe-config.toml" vibeConfig;
+  home.file = {
+    ".vibe/config.toml".source = tomlFormat.generate "vibe-config.toml" vibeConfig;
+  }
+  // gitHookFiles;
 }

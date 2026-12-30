@@ -12,6 +12,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Fixture commits must not run hooks from the developer's global Git config.
+// Otherwise installing this PR's hooks makes the test setup block its own
+// deliberately fake credentials before the behavioral checks can run.
+process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK =
 	process.env.VIBE_GIT_GUARD ??
@@ -76,8 +82,8 @@ function pushLine(
 	return `${localRef} ${localSha} ${remoteRef} ${remoteSha}\n`;
 }
 
-function runHook(cwd, action, input = "", extraEnv = {}) {
-	return spawnSync(BUN, [HOOK, action], {
+function runHook(cwd, action, input = "", extraEnv = {}, hookArgs = []) {
+	return spawnSync(BUN, [HOOK, action, ...hookArgs], {
 		cwd,
 		input,
 		encoding: "utf8",
@@ -190,6 +196,46 @@ check("pre-push validates SOPS metadata from the pushed commit", () => {
 	);
 });
 
+check("pre-push allows a pure rename without rescanning existing lines", () => {
+	const root = initRepo();
+	commitFile(root, "fixture.txt", `${secretLine}\n`, "add fixture");
+	const beforeRename = git(root, ["rev-parse", "HEAD"]);
+	git(root, ["mv", "fixture.txt", "renamed.txt"]);
+	git(root, ["commit", "-qm", "rename fixture"]);
+	const tip = git(root, ["rev-parse", "HEAD"]);
+	assertAllowed(runHook(root, "pre-push", pushLine(tip, beforeRename)));
+});
+
+check("pre-merge-commit blocks a secret in the staged merge", () => {
+	const root = initRepo();
+	git(root, ["checkout", "-qb", "feature"]);
+	commitFile(root, "secret.txt", `${secretLine}\n`, "add secret");
+	git(root, ["checkout", "-q", "main"]);
+	git(root, ["merge", "--no-commit", "--no-ff", "feature"]);
+	assertBlocked(runHook(root, "pre-merge-commit"));
+});
+
+check("pass-through hook forwards arguments and stdin to an existing hook", () => {
+	const root = initRepo();
+	const marker = join(root, "existing-hook-input");
+	const existingHook = join(root, ".git", "hooks", "commit-msg");
+	mkdirSync(dirname(existingHook), { recursive: true });
+	writeFileSync(
+		existingHook,
+		"#!/bin/sh\nprintf '%s' \"$1\" > \"$EXISTING_HOOK_MARKER\"\ncat >> \"$EXISTING_HOOK_MARKER\"\n",
+	);
+	chmodSync(existingHook, 0o755);
+	const result = runHook(
+		root,
+		"commit-msg",
+		"hook stdin",
+		{ EXISTING_HOOK_MARKER: marker },
+		["commit message"],
+	);
+	assertAllowed(result);
+	assert.equal(readFileSync(marker, "utf8"), "commit messagehook stdin");
+});
+
 check("pre-push accepts a clean update in a bare repository", () => {
 	const source = initRepo();
 	const base = git(source, ["rev-parse", "HEAD"]);
@@ -245,6 +291,9 @@ check("Nix hook wrapper forwards Git hook arguments", () => {
 		nix.includes('exec ${pkgs.bun}/bin/bun "${gitSecretGuard}" ${action} "$@"'),
 		"the wrapper must pass the hook's original arguments to the JavaScript dispatcher",
 	);
+	for (const action of ["pre-merge-commit", "commit-msg", "post-checkout", "proc-receive"]) {
+		assert.ok(nix.includes(`"${action}"`), `missing pass-through wrapper for ${action}`);
+	}
 });
 
 for (const directory of temporaryDirectories) {

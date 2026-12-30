@@ -4,6 +4,12 @@
  * The scanner is shared with Pi's tested, SOPS-aware implementation. This
  * wrapper deliberately performs only the deterministic regex/file scan: a Git
  * hook must not depend on an agent session, a model, or an API connection.
+ *
+ * Only the actions below are scanned. The Nix module installs a pass-through
+ * chain wrapper for every other Git hook name, because core.hooksPath
+ * replaces the repository's own .git/hooks entirely -- without those, every
+ * other repository hook (commit-msg, post-checkout, ...) would silently stop
+ * running on the hosts where this is installed.
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -57,7 +63,11 @@ function scan(diff, source, commit = undefined) {
 }
 
 function commitDiff(commit) {
-	return git(["diff-tree", "--root", "-m", "--no-commit-id", "--no-color", "-p", commit]);
+	// -M: without rename detection a pure rename is rendered as a delete plus a
+	// full re-add, which rescans the file's existing lines as new and blocks
+	// pushes that only moved a file. Renamed files with added lines are still
+	// scanned.
+	return git(["diff-tree", "-M", "--root", "-m", "--no-commit-id", "--no-color", "-p", commit]);
 }
 
 function commitsForPush(localSha, remoteSha) {
@@ -80,7 +90,6 @@ function scanPrePush(input) {
 }
 
 function runExistingHook(action, input) {
-	if (action !== "pre-commit" && action !== "pre-push") return;
 	if (process.env.VIBE_GIT_SECRET_GUARD_CHAIN === "1") return;
 
 	const commonDir = git(["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
@@ -103,15 +112,20 @@ function runExistingHook(action, input) {
 const action = process.argv[2];
 let input;
 try {
-	if (action === "pre-commit") {
+	if (action === "pre-commit" || action === "pre-merge-commit") {
+		// pre-merge-commit fires after `git merge` has staged the merge result,
+		// with HEAD still at the pre-merge commit, so the staged diff is exactly
+		// what the merge commit would contain.
 		scan(git(["diff", "--cached", "--no-color"]), "index");
 	} else if (action === "pre-push") {
 		input = readFileSync(0, "utf8");
 		scanPrePush(input);
-	} else {
-		console.error(`git-secret-guard: unknown hook action: ${action ?? "<missing>"}`);
+	} else if (!action) {
+		console.error("git-secret-guard: missing hook action");
 		process.exitCode = 1;
 	}
+	// Every other action is a pass-through wrapper. It must still invoke the
+	// repository's original hook; scanning is only for the actions above.
 } catch (error) {
 	console.error("git-secret-guard: scanner failed; refusing the Git operation");
 	console.error(error instanceof Error ? error.message : String(error));

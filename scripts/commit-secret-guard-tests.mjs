@@ -12,6 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
+// Keep fixture commits independent of hooks installed in the developer's
+// global Git configuration; the tests exercise the scanner, not those hooks.
+process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+
 const SCANNER = process.env.SCANNER_PATH;
 if (!SCANNER) throw new Error("SCANNER_PATH must point at pi-secret-guard-scanner.ts");
 const COMMIT_GUARD = process.env.COMMIT_GUARD_PATH;
