@@ -149,11 +149,11 @@ const HIT_SIGNALS: Array<{ re: RegExp; signal: string }> = [
 	{ re: /\bK10[0-9a-f]{20,}/, signal: "k3s-token" },
 	{ re: /password\s*=/i, signal: "password-assignment" },
 	{ re: /\bpasswd\b/i, signal: "passwd" },
-	{ re: /\btoken\s*=/i, signal: "token-assignment" },
+	{ re: /\btoken\s*=\s*(?:"[^"]*"|'[^']*'|[^\s]+)/i, signal: "token-assignment" },
 	{ re: /\bsecret\s*=/i, signal: "secret-assignment" },
 	{ re: /api[_-]?key/i, signal: "api-key" },
 	{ re: /authorization\s*:/i, signal: "authorization-header" },
-	{ re: /\bbearer\s+\S/i, signal: "bearer-token" },
+	{ re: /\bbearer\s+(?:"[^"]*"|'[^']*'|[^\s]+)/i, signal: "bearer-token" },
 	{ re: /ssh-rsa AAAA/, signal: "ssh-public-key" },
 ];
 
@@ -185,7 +185,7 @@ const ENTROPY_THRESHOLD = 4.0;
 
 /** One match inside a result: where it starts, how long it is, which signal fired. */
 type Hit = { index: number; length: number; signal: string };
-type ScanResult = { hit?: string; veto?: string; hits: Hit[]; suppressed?: Hit[] };
+type ScanResult = { hit?: string; veto?: string; hits: Hit[]; suppressed?: Hit[]; benign?: Hit[] };
 
 /**
  * Why a `classify()` result is not a verdict. The result carries no dedicated field for this,
@@ -233,7 +233,44 @@ type Verdict = {
 	/** Wall time of the `classify()` call, and the wait for a `MAX_CONCURRENT` slot (§2b). */
 	adjudicateMs?: number;
 	queueMs?: number;
+	/** Requested and served classifier identity; null catalog fields mean no lookup occurred. */
+	classifier: ClassifierMetadata;
 };
+
+type ClassifierMetadata = {
+	classifierRequested: string;
+	classifierProvider: string | null;
+	classifierModel: string | null;
+	classifierBaseUrl: string | null;
+	classifierServed: string | null;
+};
+
+type ClassifierLike = { provider?: string; id?: string; baseUrl?: string };
+
+function safeClassifierBaseUrl(value?: string): string | null {
+	if (!value) return null;
+	try {
+		const url = new URL(value);
+		// A route is useful telemetry; userinfo, query parameters and fragments are not.
+		url.username = "";
+		url.password = "";
+		url.search = "";
+		url.hash = "";
+		return url.toString();
+	} catch {
+		return null;
+	}
+}
+
+function classifierMetadata(classifier: ClassifierLike | undefined, served?: string | null): ClassifierMetadata {
+	return {
+		classifierRequested: `${CLASSIFIER_PROVIDER}/${CLASSIFIER_MODEL}`,
+		classifierProvider: classifier?.provider ?? null,
+		classifierModel: classifier?.id ?? null,
+		classifierBaseUrl: safeClassifierBaseUrl(classifier?.baseUrl),
+		classifierServed: served ?? null,
+	};
+}
 
 /** Shannon entropy of a string, in bits per character. */
 function entropy(value: string): number {
@@ -279,21 +316,61 @@ function scanText(text: string): ScanResult {
 	// problem" at every true rate, which makes the accepted trade unmeasurable -- and a veto is
 	// not rare here: every sops file read is one. This is prefilter work, in-process, on bytes
 	// already in memory; it costs no classifier call, which is the thing the veto exists to skip.
-	const hits = collectHits(text);
+	const { hits, benign } = collectHits(text);
 	for (const { re, signal } of VETO_SIGNALS) {
-		if (re.test(text)) return { veto: signal, hits: [], suppressed: hits };
+		if (re.test(text)) return { veto: signal, hits: [], suppressed: hits, benign };
 	}
-	if (CERTIFICATE.test(text) && !PRIVATE_KEY.test(text)) return { veto: "certificate", hits: [], suppressed: hits };
-	return { hit: hits[0]?.signal, hits };
+	if (CERTIFICATE.test(text) && !PRIVATE_KEY.test(text)) return { veto: "certificate", hits: [], suppressed: hits, benign };
+	return { hit: hits[0]?.signal, hits, benign };
 }
 
-/** Every prefilter signal in the text, in offset order. Split out so a veto can count them. */
-function collectHits(text: string): Hit[] {
+/**
+ * Source code often names a credential without containing its value. Only these
+ * non-literal references and explicit placeholders are filtered; literal assignments
+ * still reach the classifier.
+ */
+const SHELL_REFERENCE_SOURCE = String.raw`(?:\$\([^\n]*\)|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\x60[^\x60\n]*\x60|stub-token)`;
+// A quoted reference ends at its closing quote, so trailing command text (`curl -H
+// "Authorization: Bearer $TOKEN" https://...`) is still a benign reference. A bare
+// reference ends at a line end or a shell line continuation (`\\` + newline) -- a
+// lone backslash is not a terminator, because `$TOKEN\suffix` concatenates literal
+// text onto the expansion. Whitespace followed by more text after a bare reference is
+// not filtered either: only a complete line-end reference is benign.
+const BENIGN_TOKEN = new RegExp(
+	String.raw`token\s*=\s*(?:(?:"${SHELL_REFERENCE_SOURCE}"|'${SHELL_REFERENCE_SOURCE}')(?=[\s;|&)]|$)|${SHELL_REFERENCE_SOURCE}(?=["'](?:[\s;|&)]|$)|[ \t]*(?:\\\r?\n|\r?\n|$)))`,
+	"iy",
+);
+const BENIGN_BEARER = new RegExp(
+	String.raw`(?:authorization\s*:\s*)?bearer\s+(?:(?:"${SHELL_REFERENCE_SOURCE}"|'${SHELL_REFERENCE_SOURCE}')(?=[\s;|&)]|$)|${SHELL_REFERENCE_SOURCE}(?=["'](?:[\s;|&)]|$)|[ \t]*(?:\\\r?\n|\r?\n|$|-H\b)))`,
+	"iy",
+);
+
+/** Every prefilter signal in the text, in offset order. Split out so a veto can count them.
+ * `benign` carries the hits dropped by the shell-reference filter so the scan log can
+ * report the suppression rate -- the trade is only measurable if it is counted. */
+function collectHits(text: string): { hits: Hit[]; benign: Hit[] } {
 	const hits: Hit[] = [];
+	const benignHits: Hit[] = [];
 	for (const { re, signal } of HIT_SIGNALS) {
 		// A fresh global copy per pass: `matchAll` inherits `lastIndex` from the regex it
 		// is given, and the module-level regexes are also used bare by `test()`.
 		for (const match of text.matchAll(new RegExp(re.source, `${re.flags.replace("g", "")}g`))) {
+			// Sticky expressions anchor at the hit offset without copying the rest
+			// of the result. A complete shell reference/placeholder is filtered;
+			// extra literal text prevents the match and preserves the hit.
+			const benign =
+				signal === "token-assignment"
+					? BENIGN_TOKEN
+					: signal === "authorization-header" || signal === "bearer-token"
+						? BENIGN_BEARER
+						: undefined;
+			if (benign) {
+				benign.lastIndex = match.index ?? 0;
+				if (benign.test(text)) {
+					benignHits.push({ index: match.index ?? 0, length: match[0].length, signal });
+					continue;
+				}
+			}
 			hits.push({ index: match.index ?? 0, length: match[0].length, signal });
 		}
 	}
@@ -305,7 +382,7 @@ function collectHits(text: string): Hit[] {
 		}
 	}
 	hits.sort((a, b) => a.index - b.index);
-	return hits;
+	return { hits, benign: benignHits };
 }
 
 /**
@@ -500,7 +577,14 @@ export default function (pi: ExtensionAPI) {
 	 */
 	async function adjudicate(ctx: ExtensionContext, text: string, hits: Hit[]): Promise<Verdict> {
 		if (hits.length > MAX_WINDOWS) {
-			return { outcome: "secret", verdict: "budget exceeded", windows: 0, hits: hits.length, budget: "hits" };
+			return {
+				outcome: "secret",
+				verdict: "budget exceeded",
+				windows: 0,
+				hits: hits.length,
+				budget: "hits",
+				classifier: classifierMetadata(undefined, servedModel),
+			};
 		}
 		const windows = windowsFor(text, hits).slice(0, MAX_WINDOWS);
 		const payload = windows.join("\n---\n");
@@ -530,6 +614,7 @@ export default function (pi: ExtensionAPI) {
 				verdict: memoized ? "secret" : "clean",
 				windows: windows.length,
 				cached: true,
+				classifier: classifierMetadata(undefined, modelTag),
 			};
 		}
 		if (admittedThisTurn >= MAX_PER_TURN) {
@@ -539,6 +624,7 @@ export default function (pi: ExtensionAPI) {
 				windows: windows.length,
 				hits: hits.length,
 				budget: "turn",
+				classifier: classifierMetadata(undefined, servedModel),
 			};
 		}
 
@@ -552,6 +638,7 @@ export default function (pi: ExtensionAPI) {
 				windows: windows.length,
 				why: "no classifier model",
 				cause: "no-model",
+				classifier: classifierMetadata(undefined, servedModel),
 			};
 		}
 
@@ -581,6 +668,11 @@ export default function (pi: ExtensionAPI) {
 				{ timeoutMs: TIMEOUT_MS, maxRetries: 0, signal: ctx.signal },
 			);
 
+			const resultServed =
+				typeof result?.model === "string"
+					? `${result.provider ?? classifier.provider}/${result.model}`
+					: null;
+
 			// `classify()` does not throw. A dead endpoint is a *result* carrying
 			// `stopReason: "error"` and empty answers, so this guard is what keeps the
 			// dereference from throwing on exactly the state §7 says must pass.
@@ -594,6 +686,7 @@ export default function (pi: ExtensionAPI) {
 					cause: classifyCause(result),
 					adjudicateMs: Math.round(performance.now() - startedAt),
 					queueMs,
+					classifier: classifierMetadata(classifier, resultServed),
 				};
 			}
 			const secret = answer.probability >= CONFIDENCE;
@@ -603,10 +696,7 @@ export default function (pi: ExtensionAPI) {
 			// keyed against, so the whole cache goes -- and this result is not re-memoised, because
 			// its own key was built from the tag that just went stale. It costs one adjudication
 			// per session to learn the served name; it buys the invalidation.
-			const served =
-				typeof result.model === "string"
-					? `${result.provider ?? classifier.provider}/${result.model}`
-					: modelTag;
+			const served = resultServed ?? modelTag;
 			if (served !== modelTag) {
 				memo.clear();
 				servedModel = served;
@@ -620,6 +710,7 @@ export default function (pi: ExtensionAPI) {
 				probability: answer.probability,
 				adjudicateMs: Math.round(performance.now() - startedAt),
 				queueMs,
+				classifier: classifierMetadata(classifier, served),
 			};
 		} finally {
 			release();
@@ -746,6 +837,10 @@ export default function (pi: ExtensionAPI) {
 					// On a veto this is the evidence the veto threw away.
 					suppressed: scan.suppressed?.length ?? 0,
 					suppressedSignals: scan.suppressed ? [...new Set(scan.suppressed.map((hit) => hit.signal))].sort() : [],
+					// Hits dropped by the benign shell-reference filter, counted for the same reason:
+					// an unrecorded suppression makes the accepted recall trade unmeasurable.
+					benignFiltered: scan.benign?.length ?? 0,
+					benignSignals: scan.benign ? [...new Set(scan.benign.map((hit) => hit.signal))].sort() : [],
 				});
 			} catch {
 				// A log that cannot be written is not a reason to withhold: the scan log is
@@ -785,6 +880,7 @@ export default function (pi: ExtensionAPI) {
 					windows: verdict.windows,
 					verdict: verdict.verdict,
 					probability: verdict.probability ?? null,
+					...verdict.classifier,
 					// The prefilter signal that got this result adjudicated. The adjudicate entry is
 					// what the labelling sample prints, and without the signal the operator is asked to
 					// judge "secret or not" with no pointer to what tripped the prefilter -- the content
@@ -884,6 +980,7 @@ export default function (pi: ExtensionAPI) {
 					windows: 0,
 					verdict: "unavailable",
 					probability: null,
+					...classifierMetadata(undefined, servedModel),
 					provider: dispatched?.provider ?? null,
 					// Not `error`: `error` is a classify result, and criterion 2 measures timeouts over
 					// calls. `throw` says this entry is the detector failing around the call, so the reader

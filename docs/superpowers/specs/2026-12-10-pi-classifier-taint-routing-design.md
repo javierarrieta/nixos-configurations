@@ -670,6 +670,15 @@ veto is a false negative. Everything else that looks secret-shaped is a hit: pri
 key headers, `AGE-SECRET-KEY-`, `AKIA`, `ghp_`, `xox`, `K10` (k3s join tokens),
 `password=`, `passwd`, `token=`, `secret=`, `api[_-]?key`, `Authorization:`, `Bearer `,
 `ssh-rsa AAAA`, and a Shannon-entropy window over base64/hex-looking runs.
+Non-literal shell references (`$token`, `${token}`, `$(...)`, and backtick substitution)
+and the exact `stub-token` test fixture are filtered per match before hits; literal
+assignments still reach the classifier. A quoted reference ends at its closing quote, so
+trailing command text (`curl -H "Authorization: Bearer $TOKEN" https://...`) is filtered;
+a bare reference ends only at a line end or a shell line continuation (backslash + newline),
+so `$TOKEN\suffix` still reaches the classifier. Filtered hits are counted in the scan
+entry (`benignFiltered`, `benignSignals`) without logging content, so the trade is
+measurable. This is not a blanket token veto: other signals in the same result are still
+collected.
 
 **Adjudication.** One call per tool result, over that result's hit windows (±512 B
 around each hit, overlaps merged, budget 8 **hits** — decision 16), `maxRetries: 0`:
@@ -748,6 +757,13 @@ return result.answers.secret.probability >= CONFIDENCE
   : { outcome: "clean" };
 ```
 
+Adjudication entries also carry `classifierRequested`, `classifierProvider`,
+`classifierModel`, `classifierBaseUrl`, and `classifierServed`. These identify the route
+only; classified text and credentials are not logged. Base-URL userinfo, query parameters,
+and fragments are stripped. Null catalog fields mean that the verdict did not perform a
+classifier lookup (for example, a cached or budget verdict), and `classifierServed` is null
+when a failed verdict carries no served model.
+
 **The wire tag is `noul`, not `bool`.** `classify()` takes the public type `bool` and the transport
 maps it to the wire tag (`typesafe-system-one.js`: "public `bool` values mapped to wire-level
 `noul`"). A raw `curl` probe must send `"type": "noul"`; sending `bool` is rejected by the endpoint
@@ -789,6 +805,11 @@ synthetic fixtures, and each fixture was sent whole. The detector sends a ±512-
 around a prefilter hit, which is different text and can change an answer. This is directional
 evidence about a failure mode, **not** a measured false-positive rate — §2b's ≤ 5% still has
 to come from the labelled sample of secret verdicts in real sessions.
+
+**2026-12-30 follow-up:** prompt-only wording probes were not adopted because they
+lowered scores for synthetic credential-shaped literals. The shipped precision fix is
+the per-match shell-reference/placeholder filter above, with regression coverage that
+literal credentials still reach the classifier.
 
 **The first real run, 2026-12-13, corrected the paragraph above.** The probe called `classify()`
 directly on whole files, which bypassed the prefilter. In the pipeline two of those three never
