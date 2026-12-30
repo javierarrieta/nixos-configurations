@@ -1,6 +1,7 @@
 {
   imports = [
     ../../../modules/home-manager/base.nix
+    ../../../modules/home-manager/vibe
   ];
 
   home.stateVersion = "25.11";

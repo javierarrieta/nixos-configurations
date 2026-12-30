@@ -1,12 +1,15 @@
 {
   pkgs,
   unstablePkgs,
+  lib,
   userOptions,
   ...
 }:
 
 let
   tomlFormat = pkgs.formats.toml { };
+  # Coder workspaces get Vibe from their image; HM still owns its configuration.
+  configOnly = userOptions.configOnly or false;
   piSecretScanner = ../pi/extensions/pi-secret-guard-scanner.ts;
   gitSecretGuard = ./hooks/git-secret-guard.mjs;
   gitSecretHook =
@@ -46,13 +49,17 @@ let
     "fsmonitor-watchman"
     "post-index-change"
   ];
-  gitHookFiles = builtins.listToAttrs (
-    map (action: {
-      name = ".config/git/hooks/${action}";
-      value = {
-        source = gitSecretHook action;
-      };
-    }) gitHookNames
+  # Global Git hooks are part of the full module, not the configOnly workspace
+  # configuration, which gets Vibe and its runtime from the workspace image.
+  gitHookFiles = lib.optionalAttrs (!configOnly) (
+    builtins.listToAttrs (
+      map (action: {
+        name = ".config/git/hooks/${action}";
+        value = {
+          source = gitSecretHook action;
+        };
+      }) gitHookNames
+    )
   );
 
   # Vibe resolves file-tool patterns against absolute paths. Keep this tied to
@@ -170,13 +177,17 @@ let
   };
 in
 {
-  home.packages = [ unstablePkgs.mistral-vibe ];
+  # configOnly workspaces already provide Vibe in their image. HM still manages
+  # the configuration without adding Vibe itself to the Home Manager profile.
+  home.packages = lib.optionals (!configOnly) [ unstablePkgs.mistral-vibe ];
 
   # Install the deterministic half of Pi's outbound secret guard as ordinary
   # Git hooks. This protects commits and pushes even when no agent is running.
   # A repository-local core.hooksPath (for example Husky or Lefthook) takes
   # precedence over this global setting and must chain these hooks itself.
-  programs.git.settings.core.hooksPath = "${userOptions.userHome}/.config/git/hooks";
+  programs.git.settings.core.hooksPath = lib.mkIf (
+    !configOnly
+  ) "${userOptions.userHome}/.config/git/hooks";
 
   # Vibe's native agent profile is the portable equivalent of Pi's one-shot
   # review extension. It is opt-in via `/agent reviewer` or `vibe --agent
