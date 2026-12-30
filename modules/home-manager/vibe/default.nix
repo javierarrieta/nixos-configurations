@@ -39,9 +39,9 @@ let
   ];
 
   vibeConfig = {
-    # Match Pi's operator-in-the-loop workflow. Edits may be proposed, but
-    # commands and sensitive reads should remain visible decisions.
-    default_approval_policy = "ask";
+    # Auto-run calls Vibe classifies as safe while keeping risky commands and
+    # sensitive reads as visible decisions.
+    default_approval_policy = "smart-approve";
 
     # Home Manager owns the installed version; Vibe must not mutate itself.
     enable_update_checks = false;
