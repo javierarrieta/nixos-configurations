@@ -6,8 +6,9 @@
  * hook must not depend on an agent session, a model, or an API connection.
  */
 
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 
 const scannerPath = process.env.PI_SECRET_SCANNER;
 if (!scannerPath) {
@@ -28,14 +29,18 @@ function git(args, input = undefined) {
 }
 
 function repoRoot() {
-	return git(["rev-parse", "--show-toplevel"]).trim();
+	try {
+		return git(["rev-parse", "--show-toplevel"]).trim();
+	} catch {
+		return git(["rev-parse", "--absolute-git-dir"]).trim();
+	}
 }
 
-function scan(diff, source) {
+function scan(diff, source, commit = undefined) {
 	if (!diff.trim()) return;
 
 	const root = repoRoot();
-	const options = { root, cwd: root, source };
+	const options = { root, cwd: root, source, commit };
 	const secretFindings = scanDiffForSecrets(diff, options);
 	const fileFindings = scanFileNames(diff);
 
@@ -51,33 +56,58 @@ function scan(diff, source) {
 	}
 }
 
-function emptyTreeDiff(localSha) {
-	// Git's well-known empty-tree object lets a first push include the root
-	// commit's contents instead of comparing against a parent that does not exist.
-	const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-	return git(["diff", "--no-color", `${emptyTree}..${localSha}`]);
+function commitDiff(commit) {
+	return git(["diff-tree", "--root", "-m", "--no-commit-id", "--no-color", "-p", commit]);
 }
 
-function scanPrePush() {
-	const input = readFileSync(0, "utf8");
+function commitsForPush(localSha, remoteSha) {
+	const args = /^0+$/.test(remoteSha)
+		? ["rev-list", localSha, "--not", "--remotes"]
+		: ["rev-list", localSha, `^${remoteSha}`];
+	return git(args).split(/\r?\n/).filter(Boolean);
+}
+
+function scanPrePush(input) {
 	for (const line of input.split(/\r?\n/).filter(Boolean)) {
-		const [, , localSha, remoteSha] = line.trim().split(/\s+/);
+		const [, localSha, , remoteSha] = line.trim().split(/\s+/);
 		if (!localSha || /^0+$/.test(localSha)) continue; // deleting a ref
 
-		const diff = /^0+$/.test(remoteSha)
-			? emptyTreeDiff(localSha)
-			: git(["diff", "--no-color", `${remoteSha}..${localSha}`]);
-		scan(diff, "head");
-		if (process.exitCode) return;
+		for (const commit of commitsForPush(localSha, remoteSha)) {
+			scan(commitDiff(commit), "head", commit);
+			if (process.exitCode) return;
+		}
 	}
 }
 
+function runExistingHook(action, input) {
+	if (action !== "pre-commit" && action !== "pre-push") return;
+	if (process.env.VIBE_GIT_SECRET_GUARD_CHAIN === "1") return;
+
+	const commonDir = git(["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+	const hookPath = resolve(commonDir, "hooks", action);
+	if (!existsSync(hookPath)) return;
+	const stat = statSync(hookPath);
+	if (!stat.isFile() || (stat.mode & 0o111) === 0) return;
+	if (realpathSync(hookPath) === realpathSync(process.argv[1])) return;
+
+	const result = spawnSync(hookPath, process.argv.slice(3), {
+		cwd: process.cwd(),
+		input,
+		env: { ...process.env, VIBE_GIT_SECRET_GUARD_CHAIN: "1" },
+		stdio: input === undefined ? "inherit" : ["pipe", "inherit", "inherit"],
+	});
+	if (result.error) throw result.error;
+	if (result.status !== 0) process.exitCode = result.status ?? 1;
+}
+
+const action = process.argv[2];
+let input;
 try {
-	const action = process.argv[2];
 	if (action === "pre-commit") {
 		scan(git(["diff", "--cached", "--no-color"]), "index");
 	} else if (action === "pre-push") {
-		scanPrePush();
+		input = readFileSync(0, "utf8");
+		scanPrePush(input);
 	} else {
 		console.error(`git-secret-guard: unknown hook action: ${action ?? "<missing>"}`);
 		process.exitCode = 1;
@@ -86,4 +116,14 @@ try {
 	console.error("git-secret-guard: scanner failed; refusing the Git operation");
 	console.error(error instanceof Error ? error.message : String(error));
 	process.exitCode = 1;
+}
+
+if (!process.exitCode) {
+	try {
+		runExistingHook(action, input);
+	} catch (error) {
+		console.error("git-secret-guard: could not run the existing hook; refusing the Git operation");
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exitCode = 1;
+	}
 }

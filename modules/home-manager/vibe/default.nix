@@ -14,7 +14,7 @@ let
     pkgs.writeShellScript "vibe-git-secret-guard-${action}" ''
       set -eu
       export PI_SECRET_SCANNER="${piSecretScanner}"
-      exec ${pkgs.bun}/bin/bun "${gitSecretGuard}" ${action}
+      exec ${pkgs.bun}/bin/bun "${gitSecretGuard}" ${action} "$@"
     '';
 
   # Vibe resolves file-tool patterns against absolute paths. Keep this tied to

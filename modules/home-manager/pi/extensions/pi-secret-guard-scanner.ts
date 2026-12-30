@@ -277,9 +277,12 @@ export interface ScanOptions {
 	/**
 	 * Which version of the repository the SOPS validation must read. Commit
 	 * uses the staged index for ordinary commits and the working tree for
-	 * `commit -a` or a not-yet-run `git add`; push uses HEAD.
+	 * `commit -a` or a not-yet-run `git add`; push uses HEAD unless `commit`
+	 * identifies the tree being pushed.
 	 */
 	source?: "working" | "index" | "head";
+	/** Read this commit's tree instead of HEAD for SOPS validation. */
+	commit?: string;
 }
 
 interface SopsFileMetadata {
@@ -454,7 +457,11 @@ function readSourceFile(absPath: string, options: ScanOptions): string | undefin
 	const root = resolve(options.root);
 	if (!isWithinRoot(root, absPath)) return undefined;
 	const rel = relative(root, absPath).split(sep).join("/");
-	const spec = source === "index" ? `:${rel}` : `HEAD:${rel}`;
+	const spec = options.commit
+		? `${options.commit}:${rel}`
+		: source === "index"
+			? `:${rel}`
+			: `HEAD:${rel}`;
 	try {
 		return execFileSync("git", ["show", spec], {
 			cwd: root,
