@@ -2079,13 +2079,16 @@ console.log("\ndetector: benign shell references and classifier identity");
 	const benign = detectorHarness(REMOTE);
 	await benign.start("startup");
 	benign.setClassifier(CLASSIFIER, classifiedSecret());
-	for (const text of [
+	const benignInputs = [
 		'token="stub-token"',
 		"token=\"$(curl -fsS \"https://ghcr.io/token?scope=repository:''${repo_path}:pull\" | jq -r .token)\"",
 		'token=`printf stub-token`',
 		"Authorization: Bearer $token",
 		"Authorization: Bearer ${token}",
-	]) {
+		"token=$token " + String.fromCharCode(92, 10) + "  --continue",
+		'curl -H "Authorization: Bearer $token" https://api.example.com/v1',
+	];
+	for (const text of benignInputs) {
 		await benign.result("read", textBlock(text));
 	}
 	check(
@@ -2093,6 +2096,29 @@ console.log("\ndetector: benign shell references and classifier identity");
 		benign.classifierCalls().length === 0 && entriesOf(benign, "secret-routing.taint").length === 0,
 		JSON.stringify({ calls: benign.classifierCalls().length, taint: entriesOf(benign, "secret-routing.taint") }),
 	);
+	{
+		const scan = lastScan(benign).data;
+		check(
+			"filtered references are counted in the scan log without logging content",
+			scan.hit === null &&
+				scan.hits === 0 &&
+				scan.benignFiltered === 2 &&
+				scan.benignSignals.includes("authorization-header") &&
+				scan.benignSignals.includes("bearer-token"),
+			JSON.stringify(scan),
+		);
+	}
+	{
+		const h = detectorHarness(REMOTE);
+		await h.start("startup");
+		h.setClassifier(CLASSIFIER, classifiedClean());
+		await h.result("read", textBlock("token=$token" + String.fromCharCode(92) + "literalSuffix"));
+		check(
+			"a backslash does not end a shell reference; literal text after it still reaches the classifier",
+			h.classifierCalls().length === 1,
+			JSON.stringify({ calls: h.classifierCalls().length }),
+		);
+	}
 
 	const literal = detectorHarness(REMOTE);
 	await literal.start("startup");
@@ -2404,6 +2430,18 @@ console.log("\ndetector: the §2b gate fields — adjudicateMs, queueMs, withhel
 		"a stop with the wrong answer shape is neither",
 		(await causeOf({ api: "typesafe-system-one", answers: {}, stopReason: "stop" })) === "shape",
 	);
+	{
+		const h = detectorHarness(REMOTE);
+		await h.start("startup");
+		h.setClassifier(CLASSIFIER, { api: "typesafe-system-one", answers: {}, stopReason: "error", errorMessage: "stub: 503" });
+		await h.result("read", textBlock(SECRET_TEXT));
+		const d = lastAdjudication(h).data;
+		check(
+			"an unavailable result with no served model records null classifierServed",
+			d.verdict === "unavailable" && d.classifierServed === null && d.classifierRequested === "typesafe/jev-latest",
+			JSON.stringify(d),
+		);
+	}
 	{
 		const h = detectorHarness(REMOTE);
 		await h.start("startup");

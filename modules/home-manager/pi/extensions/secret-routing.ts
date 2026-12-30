@@ -178,7 +178,7 @@ const ENTROPY_THRESHOLD = 4.0;
 
 /** One match inside a result: where it starts, how long it is, which signal fired. */
 type Hit = { index: number; length: number; signal: string };
-type ScanResult = { hit?: string; veto?: string; hits: Hit[]; suppressed?: Hit[] };
+type ScanResult = { hit?: string; veto?: string; hits: Hit[]; suppressed?: Hit[]; benign?: Hit[] };
 
 /**
  * Why a `classify()` result is not a verdict. The result carries no dedicated field for this,
@@ -255,7 +255,7 @@ function safeClassifierBaseUrl(value?: string): string | null {
 	}
 }
 
-function classifierMetadata(classifier: ClassifierLike | undefined, served?: string): ClassifierMetadata {
+function classifierMetadata(classifier: ClassifierLike | undefined, served?: string | null): ClassifierMetadata {
 	return {
 		classifierRequested: `${CLASSIFIER_PROVIDER}/${CLASSIFIER_MODEL}`,
 		classifierProvider: classifier?.provider ?? null,
@@ -309,12 +309,12 @@ function scanText(text: string): ScanResult {
 	// problem" at every true rate, which makes the accepted trade unmeasurable -- and a veto is
 	// not rare here: every sops file read is one. This is prefilter work, in-process, on bytes
 	// already in memory; it costs no classifier call, which is the thing the veto exists to skip.
-	const hits = collectHits(text);
+	const { hits, benign } = collectHits(text);
 	for (const { re, signal } of VETO_SIGNALS) {
-		if (re.test(text)) return { veto: signal, hits: [], suppressed: hits };
+		if (re.test(text)) return { veto: signal, hits: [], suppressed: hits, benign };
 	}
-	if (CERTIFICATE.test(text) && !PRIVATE_KEY.test(text)) return { veto: "certificate", hits: [], suppressed: hits };
-	return { hit: hits[0]?.signal, hits };
+	if (CERTIFICATE.test(text) && !PRIVATE_KEY.test(text)) return { veto: "certificate", hits: [], suppressed: hits, benign };
+	return { hit: hits[0]?.signal, hits, benign };
 }
 
 /**
@@ -323,18 +323,27 @@ function scanText(text: string): ScanResult {
  * still reach the classifier.
  */
 const SHELL_REFERENCE_SOURCE = String.raw`(?:\$\([^\n]*\)|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\x60[^\x60\n]*\x60|stub-token)`;
+// A quoted reference ends at its closing quote, so trailing command text (`curl -H
+// "Authorization: Bearer $TOKEN" https://...`) is still a benign reference. A bare
+// reference ends at a line end or a shell line continuation (`\\` + newline) -- a
+// lone backslash is not a terminator, because `$TOKEN\suffix` concatenates literal
+// text onto the expansion. Whitespace followed by more text after a bare reference is
+// not filtered either: only a complete line-end reference is benign.
 const BENIGN_TOKEN = new RegExp(
-	String.raw`token\s*=\s*(?:"${SHELL_REFERENCE_SOURCE}"|'${SHELL_REFERENCE_SOURCE}'|${SHELL_REFERENCE_SOURCE})(?=[ \t]*(?:\\|\r?\n|$))`,
+	String.raw`token\s*=\s*(?:(?:"${SHELL_REFERENCE_SOURCE}"|'${SHELL_REFERENCE_SOURCE}')(?=[\s;|&)]|$)|${SHELL_REFERENCE_SOURCE}(?=["'](?:[\s;|&)]|$)|[ \t]*(?:\\\r?\n|\r?\n|$)))`,
 	"iy",
 );
 const BENIGN_BEARER = new RegExp(
-	String.raw`(?:authorization\s*:\s*)?bearer\s+(?:"${SHELL_REFERENCE_SOURCE}"|'${SHELL_REFERENCE_SOURCE}'|${SHELL_REFERENCE_SOURCE})(?=["']?[ \t]*(?:\\|\r?\n|$|-H\b))`,
+	String.raw`(?:authorization\s*:\s*)?bearer\s+(?:(?:"${SHELL_REFERENCE_SOURCE}"|'${SHELL_REFERENCE_SOURCE}')(?=[\s;|&)]|$)|${SHELL_REFERENCE_SOURCE}(?=["'](?:[\s;|&)]|$)|[ \t]*(?:\\\r?\n|\r?\n|$|-H\b)))`,
 	"iy",
 );
 
-/** Every prefilter signal in the text, in offset order. Split out so a veto can count them. */
-function collectHits(text: string): Hit[] {
+/** Every prefilter signal in the text, in offset order. Split out so a veto can count them.
+ * `benign` carries the hits dropped by the shell-reference filter so the scan log can
+ * report the suppression rate -- the trade is only measurable if it is counted. */
+function collectHits(text: string): { hits: Hit[]; benign: Hit[] } {
 	const hits: Hit[] = [];
+	const benignHits: Hit[] = [];
 	for (const { re, signal } of HIT_SIGNALS) {
 		// A fresh global copy per pass: `matchAll` inherits `lastIndex` from the regex it
 		// is given, and the module-level regexes are also used bare by `test()`.
@@ -350,7 +359,10 @@ function collectHits(text: string): Hit[] {
 						: undefined;
 			if (benign) {
 				benign.lastIndex = match.index ?? 0;
-				if (benign.test(text)) continue;
+				if (benign.test(text)) {
+					benignHits.push({ index: match.index ?? 0, length: match[0].length, signal });
+					continue;
+				}
 			}
 			hits.push({ index: match.index ?? 0, length: match[0].length, signal });
 		}
@@ -363,7 +375,7 @@ function collectHits(text: string): Hit[] {
 		}
 	}
 	hits.sort((a, b) => a.index - b.index);
-	return hits;
+	return { hits, benign: benignHits };
 }
 
 /**
@@ -638,7 +650,7 @@ export default function (pi: ExtensionAPI) {
 			const resultServed =
 				typeof result?.model === "string"
 					? `${result.provider ?? classifier.provider}/${result.model}`
-					: modelTag;
+					: null;
 
 			// `classify()` does not throw. A dead endpoint is a *result* carrying
 			// `stopReason: "error"` and empty answers, so this guard is what keeps the
@@ -663,7 +675,7 @@ export default function (pi: ExtensionAPI) {
 			// keyed against, so the whole cache goes -- and this result is not re-memoised, because
 			// its own key was built from the tag that just went stale. It costs one adjudication
 			// per session to learn the served name; it buys the invalidation.
-			const served = resultServed;
+			const served = resultServed ?? modelTag;
 			if (served !== modelTag) {
 				memo.clear();
 				servedModel = served;
@@ -760,6 +772,10 @@ export default function (pi: ExtensionAPI) {
 					// On a veto this is the evidence the veto threw away.
 					suppressed: scan.suppressed?.length ?? 0,
 					suppressedSignals: scan.suppressed ? [...new Set(scan.suppressed.map((hit) => hit.signal))].sort() : [],
+					// Hits dropped by the benign shell-reference filter, counted for the same reason:
+					// an unrecorded suppression makes the accepted recall trade unmeasurable.
+					benignFiltered: scan.benign?.length ?? 0,
+					benignSignals: scan.benign ? [...new Set(scan.benign.map((hit) => hit.signal))].sort() : [],
 				});
 			} catch {
 				// A log that cannot be written is not a reason to withhold: the scan log is
