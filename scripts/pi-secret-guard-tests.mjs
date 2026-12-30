@@ -2074,6 +2074,66 @@ const detectorHarness = (model = LOCAL, providers = ["local-selfhosted", "typesa
 const SECRET_TEXT = ["ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ", "marker: SUPERSECRETMARKER"].join("\n");
 const textBlock = (text) => [{ type: "text", text }];
 
+console.log("\ndetector: benign shell references and classifier identity");
+{
+	const benign = detectorHarness(REMOTE);
+	await benign.start("startup");
+	benign.setClassifier(CLASSIFIER, classifiedSecret());
+	for (const text of [
+		'token="stub-token"',
+		"token=\"$(curl -fsS \"https://ghcr.io/token?scope=repository:''${repo_path}:pull\" | jq -r .token)\"",
+		'token=`printf stub-token`',
+		"Authorization: Bearer $token",
+		"Authorization: Bearer ${token}",
+	]) {
+		await benign.result("read", textBlock(text));
+	}
+	check(
+		"non-literal shell references and the known stub do not reach the classifier",
+		benign.classifierCalls().length === 0 && entriesOf(benign, "secret-routing.taint").length === 0,
+		JSON.stringify({ calls: benign.classifierCalls().length, taint: entriesOf(benign, "secret-routing.taint") }),
+	);
+
+	const literal = detectorHarness(REMOTE);
+	await literal.start("startup");
+	literal.setClassifier(CLASSIFIER, classifiedClean());
+	await literal.result("read", textBlock('token="abcdefghijklmnopqrstuvwxyz123456"'));
+	await literal.result("read", textBlock("Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456"));
+	await literal.result("read", textBlock('Authorization: Bearer $token\ntoken="abcdefghijklmnopqrstuvwxyz123456"'));
+	await literal.result(
+		"read",
+		textBlock("token=$token aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nAuthorization: Bearer $token bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+	);
+	check(
+		"literal credential-shaped assignments still reach the classifier, including beside a shell reference",
+		literal.classifierCalls().length === 4,
+		JSON.stringify({ calls: literal.classifierCalls().length }),
+	);
+
+	const identified = detectorHarness(REMOTE);
+	await identified.start("startup");
+	identified.setClassifier({ ...CLASSIFIER, baseUrl: "http://u:p@jev.test/v1?format=json" }, classifiedClean(0.02, "jev-latest"));
+	await identified.result("read", textBlock(SECRET_TEXT));
+	const adjudicated = lastAdjudication(identified).data;
+	check(
+		"the ledger names the requested classifier and its route",
+		adjudicated.classifierRequested === "typesafe/jev-latest" &&
+			adjudicated.classifierProvider === "typesafe" &&
+			adjudicated.classifierModel === "jev-latest" &&
+			adjudicated.classifierBaseUrl === "http://jev.test/v1" &&
+			adjudicated.classifierServed === "typesafe/jev-latest",
+		JSON.stringify(adjudicated),
+	);
+	await identified.input();
+	await identified.result("read", textBlock(SECRET_TEXT));
+	const cached = lastAdjudication(identified).data;
+	check(
+		"a cached adjudication retains the requested and served identity",
+		cached.cached === true && cached.classifierRequested === "typesafe/jev-latest" && cached.classifierServed === "typesafe/jev-latest",
+		JSON.stringify(cached),
+	);
+}
+
 console.log("\ndetector: load-time gate and the scan log");
 {
 	// The enable signal is `providers.typesafe` in models.json -- the same file the
