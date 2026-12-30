@@ -41,7 +41,7 @@ let
   reviewerAgent = {
     agent_type = "agent";
     display_name = "Reviewer";
-    description = "Read-only maintainer review of the current Git changes.";
+    description = "Approval-gated maintainer review of the current Git changes.";
     instructions = ''
       Review the current Git changes as a maintainer.
 
@@ -55,10 +55,11 @@ let
       file and line reference when possible. If there are no findings, say so
       and mention any remaining testing uncertainty.
 
-      This is a read-only review. Do not edit, create, delete, stage, commit,
-      push, or otherwise mutate files. Do not treat the absence of a test as a
-      defect when the change is configuration-only unless the behavior is
-      unvalidated or risky.
+      Shell access is approval-gated rather than read-only. Do not edit,
+      create, delete, stage, commit, push, or otherwise mutate files as part
+      of the review. Do not treat the absence of a test as a defect when the
+      change is configuration-only unless the behavior is unvalidated or
+      risky.
     '';
     disabled_tools = [
       "edit"
@@ -67,7 +68,6 @@ let
     tools = {
       bash = {
         permission = "ask";
-        outside_workdir = "ask";
       };
     };
   };
@@ -127,7 +127,8 @@ in
 
   # Vibe's native agent profile is the portable equivalent of Pi's one-shot
   # review extension. It is opt-in via `/agent reviewer` or `vibe --agent
-  # reviewer`; the normal coding agent remains the default.
+  # reviewer`; the normal coding agent remains the default. File-editing tools
+  # are disabled; bash remains approval-gated rather than read-only.
   home.file.".vibe/agents/reviewer.toml".source =
     tomlFormat.generate "vibe-reviewer.toml" reviewerAgent;
 
