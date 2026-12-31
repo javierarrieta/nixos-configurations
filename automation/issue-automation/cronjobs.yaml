@@ -1,0 +1,141 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nixos-issue-triage
+  namespace: hermes-automation
+spec:
+  schedule: "0 9 * * *"
+  timeZone: UTC
+  suspend: true
+  concurrencyPolicy: Forbid
+  activeDeadlineSeconds: 7200
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: trigger
+              image: python:3.12-alpine
+              command: ["python3", "/opt/issue-automation/webhook_trigger.py"]
+              env:
+                - name: MODE
+                  value: triage
+                - name: RUN_ID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.name
+                - name: HERMES_WEBHOOK_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: nixos-issue-automation
+                      key: url
+                - name: HERMES_WEBHOOK_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: nixos-issue-automation
+                      key: secret
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: trigger-script
+                  mountPath: /opt/issue-automation
+                  readOnly: true
+          volumes:
+            - name: trigger-script
+              configMap:
+                name: issue-automation-trigger
+                defaultMode: 0555
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nixos-issue-implement
+  namespace: hermes-automation
+spec:
+  schedule: "0 15 * * *"
+  timeZone: UTC
+  suspend: true
+  concurrencyPolicy: Forbid
+  activeDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: trigger
+              image: python:3.12-alpine
+              command: ["python3", "/opt/issue-automation/webhook_trigger.py"]
+              env:
+                - name: MODE
+                  value: implement
+                - name: RUN_ID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.name
+                - name: HERMES_WEBHOOK_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: nixos-issue-automation
+                      key: url
+                - name: HERMES_WEBHOOK_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: nixos-issue-automation
+                      key: secret
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: trigger-script
+                  mountPath: /opt/issue-automation
+                  readOnly: true
+          volumes:
+            - name: trigger-script
+              configMap:
+                name: issue-automation-trigger
+                defaultMode: 0555
