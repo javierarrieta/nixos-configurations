@@ -1,0 +1,9 @@
+# Auto-trigger hooks for code review
+# Ports pi-review-loop auto-trigger functionality
+
+[[hooks]]
+name = "review-auto-trigger"
+type = "pre_agent"
+match = "*"
+command = "python3 ${PLUGIN_ROOT}/hooks/auto_trigger.py"
+strict = false

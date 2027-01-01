@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "code-review",
+  "version": "1.0.0",
+  "description": "Adversarial, multi-agent code review for Vibe. Ports pi-review and pi-review-loop functionality.",
+  "author": {
+    "name": "javierarrieta"
+  },
+  "license": "MIT",
+  "keywords": ["code-review", "security", "adversarial", "multi-agent"],
+  "extensions": {
+    "ai.mistral.vibe": {
+      "schemaVersion": 1,
+      "displayName": "Code Review",
+      "toolNamespace": "codeReview"
+    }
+  }
+}
