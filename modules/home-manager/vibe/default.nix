@@ -181,6 +181,14 @@ let
       };
     };
   };
+
+  # Keep this binding in let: the module's attribute set is not recursive.
+  # Code review plugin: ports pi-review and pi-review-loop functionality.
+  # Installed as a Vibe plugin under ~/.vibe/plugins/code-review/.
+  codeReviewPlugin = pkgs.runCommand "vibe-code-review-plugin" { } ''
+    mkdir -p $out
+    cp -r ${./plugins/code-review}/. $out/
+  '';
 in
 {
   # configOnly workspaces already provide Vibe in their image. HM still manages
@@ -201,24 +209,15 @@ in
   # are disabled; bash remains approval-gated rather than read-only.
   # Vibe writes credentials, sessions and mutable state under ~/.vibe. Only the
   # declarative config is managed here, so `vibe --setup` remains usable.
-  # Code review plugin: ports pi-review and pi-review-loop functionality.
-  # Installed as a Vibe plugin under ~/.vibe/plugins/code-review/.
-  codeReviewPlugin = pkgs.runCommand "vibe-code-review-plugin" { } ''
-    mkdir -p $out
-    cp -r ${./plugins/code-review}/. $out/
-  '';
-
   home.file = {
     ".vibe/config.toml".source = tomlFormat.generate "vibe-config.toml" vibeConfig;
     ".vibe/agents/reviewer.toml".source = tomlFormat.generate "vibe-reviewer.toml" reviewerAgent;
-  }
-  // gitHookFiles
-  // lib.optionalAttrs (!configOnly) {
     ".vibe/plugins/code-review" = {
       source = codeReviewPlugin;
       force = true;
     };
-  };
+  }
+  // gitHookFiles;
 
   # Vibe reads ~/.vibe/AGENTS.md as its global instructions. Symlink it to the
   # pi local copy so both agents share the same file -- including any local

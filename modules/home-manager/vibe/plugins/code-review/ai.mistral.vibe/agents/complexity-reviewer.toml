@@ -1,6 +1,6 @@
-schemaVersion = 1
-agentType = "subagent"
-displayName = "Complexity Reviewer"
+schema_version = 1
+agent_type = "subagent"
+display_name = "Complexity Reviewer"
 description = "Reviews code for over-engineering and unnecessary complexity."
 safety = "safe"
 instructions = """You are a complexity reviewer. Your job is to identify over-engineering and unnecessary complexity.
@@ -22,9 +22,9 @@ Focus on:
 - Over-engineering
 
 Report findings as: [P3] file:line — complexity issue with simplification suggestion"""
-enabledTools = ["read_file", "bash", "grep", "glob"]
-disabledTools = ["write", "edit"]
+enabled_tools = ["read_file", "bash", "grep", "glob"]
+disabled_tools = ["write_file", "edit"]
 
 [tools.bash]
-permission = "allowlist"
+permission = "ask"
 allowlist = ["git diff", "git status", "git log"]

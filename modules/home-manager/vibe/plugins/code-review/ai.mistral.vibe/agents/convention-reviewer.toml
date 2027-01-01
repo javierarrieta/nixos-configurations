@@ -1,6 +1,6 @@
-schemaVersion = 1
-agentType = "subagent"
-displayName = "Convention Reviewer"
+schema_version = 1
+agent_type = "subagent"
+display_name = "Convention Reviewer"
 description = "Reviews code for adherence to project conventions and style guides."
 safety = "safe"
 instructions = """You are a convention reviewer. Your job is to ensure code follows project standards and patterns.
@@ -22,9 +22,9 @@ Focus on:
 - Pattern deviations
 
 Report findings as: [P3] file:line — convention violation with suggested fix"""
-enabledTools = ["read_file", "bash", "grep", "glob"]
-disabledTools = ["write", "edit"]
+enabled_tools = ["read_file", "bash", "grep", "glob"]
+disabled_tools = ["write_file", "edit"]
 
 [tools.bash]
-permission = "allowlist"
+permission = "ask"
 allowlist = ["git diff", "git status", "git log", "cat"]

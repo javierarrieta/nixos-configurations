@@ -1,10 +1,10 @@
 ---
 name: adversarial-review
 description: >-
-  Adversarial code review of current changes. Spawns parallel specialist reviewers
-  (intent, correctness, security, conventions, blast-radius, complexity), then runs
-  a refutation pass to filter false positives. Invoke with /adversarial-review or
-  when asked to "review before commit".
+  Adversarial code review of current changes with specialist reviewers and a
+  refutation pass. One-shot is the default; pass --loop for up to 7 rounds.
+  Invoke with /code-review:adversarial-review or
+  /code-review:adversarial-review --loop.
 ---
 
 # Adversarial Code Review
@@ -12,18 +12,27 @@ description: >-
 Review the **current uncommitted changes** with multiple specialized lenses, then
 adversarially refute findings to filter false positives.
 
+## Modes
+
+- `/code-review:adversarial-review`: perform one review and refutation pass.
+- `/code-review:adversarial-review --loop`: repeat review passes for up to **7 rounds**, stopping early when no issues remain.
+
 ## Quick Start
 
-When invoked, follow this workflow:
+1. **Establish the complete diff**: Run `git diff HEAD` for staged and unstaged tracked changes. Also run `git ls-files --others --exclude-standard` and read every listed untracked file so new files are included.
+2. **Spawn reviewers in batches**: Use at most two concurrent subagents and at most four living subagents total. Collect findings before starting the next batch.
+3. **Refutation pass**: Have reviewers challenge each other's findings.
+4. **Report**: Synthesize only the surviving, risk-scored issues.
 
-1. **Establish the diff**: Run `git diff HEAD` to see staged + unstaged changes
-2. **Spawn reviewers**: Launch parallel subagents for each review lens
-3. **Refutation pass**: Have reviewers challenge each other's findings
-4. **Report**: Synthesize only the surviving, risk-scored issues
+## Loop behavior
+
+Without `--loop`, perform one review/refutation pass and report the result.
+
+With `--loop`, repeat complete review/refutation passes for up to **7 rounds**. Stop early when a round reports **no issues found**, and stop immediately on user interruption. Do not start a round beyond the limit.
 
 ## Review Lenses
 
-Spawn these subagents in parallel:
+Use these lenses in batches that respect the delegation limits:
 
 | Lens | Focus | Agent |
 |------|-------|-------|
@@ -36,11 +45,10 @@ Spawn these subagents in parallel:
 
 ## Refutation Pass
 
-After initial findings, spawn a refutation reviewer to challenge each finding:
+After initial findings, spawn `code-review:refutation-reviewer` with all candidate findings:
 
-- Spawn `code-review:refutation-reviewer` with all candidate findings
-- Each finding must survive adversarial challenge
-- Drop false positives and duplicates
+- Each finding must survive adversarial challenge.
+- Drop false positives and duplicates.
 
 ## Output Format
 
@@ -59,4 +67,5 @@ Verdict: <"No blocking issues" | "<n> blocking issues">
 
 ## Usage
 
-Invoke with `/adversarial-review` or ask to "review before commit".
+Invoke `/code-review:adversarial-review` for one shot, or
+`/code-review:adversarial-review --loop` for iterative review.

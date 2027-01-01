@@ -22,12 +22,6 @@ TRIGGER_PATTERNS = [
     r"\bwhat\s+could\s+go\s+wrong\b",
 ]
 
-EXIT_PATTERNS = [
-    r"no\s+(issues|bugs)\s+found",
-    r"looks\s+good",
-    r"all\s+good",
-]
-
 
 def should_trigger(prompt: str) -> bool:
     """Check if the prompt matches any trigger pattern."""
@@ -56,12 +50,11 @@ def main():
     if should_trigger(prompt):
         # Output a suggestion (non-blocking)
         suggestion = {
-            "decision": "suggest",
-            "message": "Detected review trigger. Consider running /adversarial-review to check your changes.",
-            "metadata": {
-                "plugin": "code-review",
-                "skill": "adversarial-review",
-            },
+            "system_message": (
+                "Detected review trigger. Consider "
+                "/code-review:adversarial-review --loop for iterative review, "
+                "or /code-review:adversarial-review for one shot."
+            ),
         }
         print(json.dumps(suggestion))
 
