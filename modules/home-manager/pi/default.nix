@@ -1028,9 +1028,9 @@ let
       }
     ) piExtensionNames
   );
-  # The declared copy of the global agent instructions. Linked by neither
-  # home.file nor activation -- see the AGENTS.md block in the activation entry
-  # for why it is seeded rather than owned.
+  # The declared copy of the global agent instructions. pi seeds its local copy
+  # via activation (seed-once, editable); Vibe reads that same local copy through
+  # a symlink at ~/.vibe/AGENTS.md created in the activation script below.
   piAgentsMdFile = ./AGENTS.md;
 
 in
@@ -1202,6 +1202,17 @@ in
           elif ! cmp -s "$_pi_agents_local" "$_pi_agents_declared"; then
             _pi_agents_drift="$(diff "$_pi_agents_declared" "$_pi_agents_local" | grep -c '^[<>]' || true)"
             echo "piAgentConfig: $_pi_agents_local differs from the declared copy by ''${_pi_agents_drift} line(s); local file kept. Land the lesson with cp $_pi_agents_local modules/home-manager/pi/AGENTS.md, or accept the flake with cp $_pi_agents_declared $_pi_agents_local" >&2
+          fi
+
+          # Vibe reads ~/.vibe/AGENTS.md as its global instructions. Symlink it to
+          # the pi local copy so both agents share the same file -- including any
+          # local edits that have drifted from the declared source. Created here
+          # (not home.file) because the target is a runtime path, not a store path,
+          # and because it must be ordered after the seeding above.
+          _vibe_agents="${config.home.homeDirectory}/.vibe/AGENTS.md"
+          if [ -z "''${DRY_RUN:-}" ]; then
+            mkdir -p "$(dirname "$_vibe_agents")"
+            ln -sfn "$_pi_agents_local" "$_vibe_agents"
           fi
 
           # Unmanaged skills must not be present. A SKILL.md backed by no flake
