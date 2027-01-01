@@ -1,9 +1,20 @@
+"""
+Tests for the code-review Vibe plugin.
+
+Requires Python 3.11+ for tomllib. On older Python versions,
+install tomli: pip install tomli
+"""
+
 import json
 import subprocess
 import sys
-import tomllib
 import unittest
 from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
 
 
 VIBE_DIR = Path(__file__).resolve().parents[1]

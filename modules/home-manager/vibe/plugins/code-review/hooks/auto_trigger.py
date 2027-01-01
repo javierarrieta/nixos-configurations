@@ -36,16 +36,11 @@ def main():
     # Read hook input from stdin
     try:
         data = json.load(sys.stdin)
-    except:
+    except json.JSONDecodeError:
         sys.exit(0)
 
-    # Extract the prompt/text
+    # Extract the prompt/text from the hook input
     prompt = data.get("prompt", "") or data.get("text", "")
-    tool_name = data.get("tool", "")
-
-    # Only check agent prompts, not tool calls
-    if tool_name and tool_name != "agent":
-        sys.exit(0)
 
     if should_trigger(prompt):
         # Output a suggestion (non-blocking)
