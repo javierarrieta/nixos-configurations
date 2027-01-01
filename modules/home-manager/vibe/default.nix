@@ -1,4 +1,5 @@
 {
+  config,
   pkgs,
   unstablePkgs,
   lib,
@@ -216,14 +217,12 @@ in
   # NOTE: this creates a dependency of the vibe module on the pi module. If the
   # pi module is ever removed or renamed, this activation entry breaks. Tracked
   # in a GitHub issue.
-  home.activation.vibeAgentsMd =
-    lib.hm.dag.entryAfter [ "piAgentConfig" ]
-      ''
-        _vibe_agents="${config.home.homeDirectory}/.vibe/AGENTS.md"
-        _pi_agents="${config.home.homeDirectory}/.pi/agent/AGENTS.md"
-        if [ -z "''${DRY_RUN:-}" ]; then
-          mkdir -p "$(dirname "$_vibe_agents")"
-          ln -sfn "$_pi_agents" "$_vibe_agents"
-        fi
-      '';
+  home.activation.vibeAgentsMd = lib.hm.dag.entryAfter [ "piAgentConfig" ] ''
+    _vibe_agents="${config.home.homeDirectory}/.vibe/AGENTS.md"
+    _pi_agents="${config.home.homeDirectory}/.pi/agent/AGENTS.md"
+    if [ -z "''${DRY_RUN:-}" ]; then
+      mkdir -p "$(dirname "$_vibe_agents")"
+      ln -sfn "$_pi_agents" "$_vibe_agents"
+    fi
+  '';
 }
