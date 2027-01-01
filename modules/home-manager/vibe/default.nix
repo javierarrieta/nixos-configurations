@@ -205,4 +205,25 @@ in
     ".vibe/agents/reviewer.toml".source = tomlFormat.generate "vibe-reviewer.toml" reviewerAgent;
   }
   // gitHookFiles;
+
+  # Vibe reads ~/.vibe/AGENTS.md as its global instructions. Symlink it to the
+  # pi local copy so both agents share the same file -- including any local
+  # edits that have drifted from the declared source. The target is a runtime
+  # path created by the pi module's activation, so this must be ordered after
+  # piAgentConfig. home.file cannot express this: its sources must be Nix store
+  # paths, not runtime home-directory paths.
+  #
+  # NOTE: this creates a dependency of the vibe module on the pi module. If the
+  # pi module is ever removed or renamed, this activation entry breaks. Tracked
+  # in a GitHub issue.
+  home.activation.vibeAgentsMd =
+    lib.hm.dag.entryAfter [ "piAgentConfig" ]
+      ''
+        _vibe_agents="${config.home.homeDirectory}/.vibe/AGENTS.md"
+        _pi_agents="${config.home.homeDirectory}/.pi/agent/AGENTS.md"
+        if [ -z "''${DRY_RUN:-}" ]; then
+          mkdir -p "$(dirname "$_vibe_agents")"
+          ln -sfn "$_pi_agents" "$_vibe_agents"
+        fi
+      '';
 }
