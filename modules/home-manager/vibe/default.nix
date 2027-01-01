@@ -127,6 +127,11 @@ let
   };
 
   vibeConfig = {
+    # Vibe scans each skill root one level deep. Home Manager links the
+    # superpowers collection at ~/.agents/skills/superpowers, so search its
+    # child directories to expose each skill, including brainstorming.
+    skill_paths = [ "${userOptions.userHome}/.agents/skills/superpowers" ];
+
     # Auto-run calls Vibe classifies as safe while keeping risky commands and
     # sensitive reads as visible decisions.
     default_approval_policy = "smart-approve";
