@@ -181,6 +181,14 @@ let
       };
     };
   };
+
+  # Keep this binding in let: the module's attribute set is not recursive.
+  # Code review plugin: ports pi-review and pi-review-loop functionality.
+  # Installed as a Vibe plugin under ~/.vibe/plugins/code-review/.
+  codeReviewPlugin = pkgs.runCommand "vibe-code-review-plugin" { } ''
+    mkdir -p $out
+    cp -r ${./plugins/code-review}/. $out/
+  '';
 in
 {
   # configOnly workspaces already provide Vibe in their image. HM still manages
@@ -204,6 +212,10 @@ in
   home.file = {
     ".vibe/config.toml".source = tomlFormat.generate "vibe-config.toml" vibeConfig;
     ".vibe/agents/reviewer.toml".source = tomlFormat.generate "vibe-reviewer.toml" reviewerAgent;
+    ".vibe/plugins/code-review" = {
+      source = codeReviewPlugin;
+      force = true;
+    };
   }
   // gitHookFiles;
 
